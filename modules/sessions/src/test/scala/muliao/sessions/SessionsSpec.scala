@@ -204,6 +204,36 @@ object SessionsSpec extends ZIOSpecDefault:
         )
       }
     },
+    test("等批准、等回答时来了新信：取消挂着的调用，文字不说成用户发的（#1428）") {
+      fresh { req =>
+        val texts = userTexts(req)
+        if texts.exists(_.contains("新信")) then Script.Say(List(text("知道了")))
+        else if texts.exists(_.contains("要批准")) then Script.Say(List(call("a1", "approve_me", "{}")))
+        else Script.Say(List(call("q1", "ask_user", """{"questions":[{"question":"?","header":"h","options":[{"label":"A"},{"label":"B"}]}]}""")))
+      } { (_, p, _) =>
+        def cancelled(alice: AgentId, text: String) =
+          for
+            id    <- userSession(alice, text)
+            _     <- eventually("挂起")(stateOf(id))(_ == WorkState.Waiting)
+            _     <- say(id, "新信")
+            _     <- eventually("回答完")(timeline(id))(_.exists(_.parts.exists(_.text.contains("知道了"))))
+            _     <- idle(id)
+            tl    <- timeline(id)
+          yield tl.flatMap(_.parts.flatMap(_.call)).flatMap(_.result.map(_.text))
+        for
+          alice    <- agent("alice")
+          approval <- cancelled(alice, "要批准")
+          question <- cancelled(alice, "帮我选")
+          ok       <- p.approvals.get
+        yield assertTrue(
+          approval == List(Driver.approvalDeclined),
+          question == List(Driver.questionDeclined),
+          ok.isEmpty,
+          !(approval ++ question).exists(_.contains("用户没有批准")),
+          !(approval ++ question).exists(_.contains("用户发来"))
+        )
+      }
+    },
     test("ask_user 只在用户在等时可用") {
       fresh { req =>
         if userTexts(req).exists(_.contains("ask_user 用不了")) then Script.Say(List(text("那我自己定")))

@@ -225,19 +225,22 @@ private[sessions] final class Driver(
       case _                         => ZIO.logWarning(s"会话 ${id.value}：$message")
     }
 
-  /** 来了新信，没答复的提问与批准当作没答复。 */
+  /** 来了新信，没答复的提问与批准当作没答复。来信可能是用户、评论、触发器或委派回报，文字不归到用户（#1428）。 */
   private def decline(id: SessionId, cs: List[Call]): IO[AppError, Unit] =
     for
       t <- now
       _ <- db.write(ZIO.foreachDiscard(cs) { c =>
              val note = c.status match
-               case CallStatus.Suspended(_: Pause.Approval, _) => "[用户没有批准（改发了新消息，见下），没有执行。]"
-               case _                                          => "[用户没有回答这个问题，而是发来了新消息（见下）。]"
+               case CallStatus.Suspended(_: Pause.Approval, _) => Driver.approvalDeclined
+               case _                                          => Driver.questionDeclined
              CallTx.finish(c, CallResult.error(note), t)
            } *> touched(id, t))
     yield ()
 
 private[sessions] object Driver:
+  val approvalDeclined = "[没有执行：等批准期间这个会话来了新消息（见下），批准已取消，用户没有作答；要执行就重新调用。]"
+  val questionDeclined = "[问题已取消：等回答期间这个会话来了新消息（见下），用户没有作答；还要问就重新调用。]"
+
   val layer: ZLayer[Kernel & Slots & Doorbell & Mailbox & Delegations & Requests & Compaction & CallRunner & Resources, Nothing, Driver] =
     ZLayer.scoped(
       for
