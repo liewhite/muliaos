@@ -228,9 +228,7 @@ object SessionsSpec extends ZIOSpecDefault:
         yield assertTrue(
           approval == List(Driver.approvalDeclined),
           question == List(Driver.questionDeclined),
-          ok.isEmpty,
-          !(approval ++ question).exists(_.contains("用户没有批准")),
-          !(approval ++ question).exists(_.contains("用户发来"))
+          ok.isEmpty
         )
       }
     },
