@@ -258,8 +258,8 @@ object BoardTools:
       val b = by(ctx)
       run(issueId(in.issueId).flatMap(id => board.comment(b, id, in.body).map(id -> _))) {
         case (id, Nil) if !b.inIssue.contains(id) =>
-          s"已评论 #${id.value}；但没投给任何 agent：这个 issue 现在没有 agent 在处理（已结束、未开始、指派给用户或在等上游），评论只留在时间线上。" +
-            "要某个 agent 处理，就 issue_update 把它改成 in_progress 并指派给它，或另建 issue。"
+          s"已评论 #${id.value}；但没投给任何 agent，评论只留在时间线上：只有 in_progress、指派给 agent、上游都已结束的 issue 才有 agent 在处理。" +
+            "要某个 agent 处理，就 issue_update 让它满足这三条（在等上游的要等上游结束），或另建 issue。"
         case (id, _) => s"已评论 #${id.value}"
       }
     }
