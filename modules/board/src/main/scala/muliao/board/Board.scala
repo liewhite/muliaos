@@ -25,7 +25,9 @@ trait Board:
   /** 建一批（可以互相依赖，任一项不合法整批不建）。返回按输入顺序的编号。 */
   def create(by: By, drafts: List[Draft]): IO[AppError, List[IssueId]]
   def update(by: By, id: IssueId, p: Patch): IO[AppError, Unit]
-  def comment(by: By, id: IssueId, text: String): IO[AppError, Unit]
+
+  /** 评论。返回投给了哪些 agent（空：没投给任何会话，见 [[Rules.recipients]]）。 */
+  def comment(by: By, id: IssueId, text: String): IO[AppError, List[AgentId]]
 
   /** 审核通过：改成 done。 */
   def approve(id: IssueId): IO[AppError, Unit]
@@ -130,8 +132,8 @@ object Board:
         _    <- dispatch(by, down, evs)
       yield ()
 
-    /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言）。 */
-    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None): Tx[Unit] =
+    /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言），返回投给了谁（投不进的也算，时间线上有记）。 */
+    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None): Tx[List[AgentId]] =
       for
         st     <- Repo.statuses(issue.dependsOn)
         waiting = Rules.waitingOn(issue, st.get)
@@ -145,7 +147,7 @@ object Board:
                    record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).unit
                  }
              }
-      yield ()
+      yield targets
 
     /** 状态的「结束与否」变了：在每个下游记一条动态并投递（最后一个上游结束时下游收到第一封信）。 */
     private def cascade(by: By, before: IssueStatus, after: Issue): Tx[Unit] =
@@ -165,8 +167,8 @@ object Board:
         yield ()
       }.unit
 
-    /** 改一个 issue 的通用流程：校验、写回、记动态、下游、交给用户的通知、投递。 */
-    private def apply(by: By, before: Issue, after0: Issue, activities: List[Activity], also: Option[AgentId] = None): Tx[Unit] =
+    /** 改一个 issue 的通用流程：校验、写回、记动态、下游、交给用户的通知、投递。返回投给了谁。 */
+    private def apply(by: By, before: Issue, after0: Issue, activities: List[Activity], also: Option[AgentId] = None): Tx[List[AgentId]] =
       ZIO.when(activities.nonEmpty) {
         for
           t    <- now
@@ -175,9 +177,9 @@ object Board:
           evs  <- record(after.id, by.actor, activities)
           _    <- cascade(by, before.status, after)
           _    <- handover(by, Some(before), after)
-          _    <- dispatch(by, after, evs, also)
-        yield ()
-      }.unit
+          to   <- dispatch(by, after, evs, also)
+        yield to
+      }.map(_.getOrElse(Nil))
 
     // ---- 读 ----
 
@@ -331,11 +333,11 @@ object Board:
         yield ()
       )
 
-    def comment(by: By, id: IssueId, text: String): IO[AppError, Unit] =
+    def comment(by: By, id: IssueId, text: String): IO[AppError, List[AgentId]] =
       for
-        _ <- ZIO.fail(AppError.invalid("评论不能为空")).when(text.trim.isEmpty)
-        _ <- db.write(Repo.require(id).flatMap(i => apply(by, i, i, List(Activity.Commented(text)))))
-      yield ()
+        _  <- ZIO.fail(AppError.invalid("评论不能为空")).when(text.trim.isEmpty)
+        to <- db.write(Repo.require(id).flatMap(i => apply(by, i, i, List(Activity.Commented(text)))))
+      yield to
 
     private def reviewed(i: Issue): IO[AppError, Unit] = ZIO.fromEither(Rules.reviewable(i)).mapError(AppError.conflict)
 

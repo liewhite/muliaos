@@ -343,6 +343,43 @@ object BoardSpec extends ZIOSpecDefault:
           )
       ))
     },
+    test("工具：评论在没人处理的 issue 上时结果说明没投给任何 agent；投给了处理人、或在 issue 自己的会话里评论时不提示") {
+      val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      ZIO.scoped(fresh { req =>
+        val last = lastUserText(req)
+        if isAgent(req, "bob") then
+          if last.contains("【自评】") && last.contains("建了这个 issue") then Script.Say(List(call("b1", "issue_comment", """{"issue_id":2,"body":"开工"}""")))
+          else
+            if last.startsWith("已评论") then seen.add(s"bob:$last"): Unit
+            Script.Say(List(text("好")))
+        else if !isAgent(req, "alice") then Script.Say(List(text("好")))
+        else if last.contains("评论两条") then Script.Say(List(call("a1", "issue_comment", """{"issue_id":1,"body":"又发现个问题"}""")))
+        else if last.startsWith("已评论 #1") then
+          seen.add(s"alice:$last")
+          Script.Say(List(call("a2", "issue_comment", """{"issue_id":2,"body":"补充一点"}""")))
+        else
+          if last.startsWith("已评论") then seen.add(s"alice:$last"): Unit
+          Script.Say(List(text("完")))
+      }(
+        for
+          alice <- agent("alice")
+          bob   <- agent("bob")
+          b     <- board
+          _     <- b.create(By.user, List(draft("做完了", alice, status = IssueStatus.Done, assignee = Some(bob)), draft("在做【自评】", alice, assignee = Some(bob))))
+          _     <- eventually("bob 评论过")(ZIO.succeed(seen.toArray.toList))(_.exists(_.toString.startsWith("bob:")))
+          s     <- userSession(alice, "评论两条")
+          _     <- eventually("alice 做完")(timeline(s))(_.exists(_.parts.exists(_.text.contains("完"))))
+          ls2   <- eventually("bob 收到补充")(letters(2, bob))(_.exists(_.contains("补充一点")))
+        yield
+          val out = seen.toArray.toList.map(_.toString)
+          assertTrue(
+            out.exists(o => o.startsWith("alice:已评论 #1；但没投给任何 agent") && o.contains("issue_update")),
+            out.contains("alice:已评论 #2"),
+            out.contains("bob:已评论 #2"),
+            ls2.nonEmpty
+          )
+      ))
+    },
     test("HTTP：建、看、改、评论、通过（过时的 409）、列表筛选、删除") {
       ZIO.scoped(fresh(_ => Script.Say(List(text("好"))))(
         for

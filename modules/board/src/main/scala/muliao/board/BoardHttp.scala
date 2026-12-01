@@ -23,7 +23,7 @@ final case class BoardHttp(board: Board):
           .flatMap(ids => board.show(ids.head))
       ),
       BoardApi.update.secured((id, p) => patch(p).flatMap(board.update(By.user, id, _)) *> board.show(id)),
-      BoardApi.comment.secured((id, c) => board.comment(By.user, id, c.body)),
+      BoardApi.comment.secured((id, c) => board.comment(By.user, id, c.body).unit),
       BoardApi.approve.secured(board.approve),
       BoardApi.sendBack.secured((id, r) => board.sendBack(id, r.reason)),
       BoardApi.stop.secured((id, s) => ZIO.fromEither(Halt.make(s.status, s.message)).mapError(AppError.invalid).flatMap(board.stop(By.user, id, _))),

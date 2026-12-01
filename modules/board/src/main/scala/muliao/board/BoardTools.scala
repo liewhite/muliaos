@@ -142,7 +142,7 @@ object BoardTools:
 
   val IssueCommentDef = ToolDef[RunContext, CommentIn](
     "issue_comment",
-    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里。评论投给正在处理它的 agent；没人处理时，用户的评论投给 owner。",
+    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里。评论投给正在处理它的 agent；没人处理时，用户的评论投给 owner，agent 的评论不投给谁（结果会说明）。",
     Access.Write,
     Scheduling.Ordered
   )
@@ -253,7 +253,16 @@ object BoardTools:
       run(patch.flatMap((id, p) => board.update(by(ctx), id, p).as(id)))(id => s"已更新 #${id.value}")
     }
 
-    val issueComment = IssueCommentDef { (in, ctx) => run(issueId(in.issueId).flatMap(id => board.comment(by(ctx), id, in.body).as(id)))(id => s"已评论 #${id.value}") }
+    // 在别处评论却没投给任何会话时说明，免得评论者以为对方会看到（#1549）；在这个 issue 自己的会话里评论是记录自己的进展，不提示。
+    val issueComment = IssueCommentDef { (in, ctx) =>
+      val b = by(ctx)
+      run(issueId(in.issueId).flatMap(id => board.comment(b, id, in.body).map(id -> _))) {
+        case (id, Nil) if !b.inIssue.contains(id) =>
+          s"已评论 #${id.value}；但没投给任何 agent：这个 issue 现在没有 agent 在处理（已结束、未开始、指派给用户或在等上游），评论只留在时间线上。" +
+            "要某个 agent 处理，就 issue_update 把它改成 in_progress 并指派给它，或另建 issue。"
+        case (id, _) => s"已评论 #${id.value}"
+      }
+    }
 
     val issueStop = IssueStopDef { (in, ctx) =>
       run(
