@@ -73,18 +73,20 @@ private[sessions] object ModelView:
   /** 带上的用户原话：总共不超过这么多字，从最近的往前取。 */
   val saidCharsTotal: Int = 12000
 
-  /** `entries` 含压缩点之前用户亲手发的来信（调用方取好）时，摘要会带上它们的原文。 */
-  def window(entries: List[Entry]): Cut =
+  /** `entries`：最近压缩点及之后的各条；`earlier`：压缩点之前的来信（带条目号，按先后），其中用户亲手发的原样附在摘要后。 */
+  def window(entries: List[Entry], earlier: List[(Long, Letter)]): Cut =
     entries.reverseIterator.collectFirst { case Entry(_, _, c: EntryBody.Compaction, _, _) => c } match
       case Some(c) =>
-        val said = entries.collect { case Entry(id, _, EntryBody.Mail(l), _, _) if id < c.from && l.source == Source.User && l.text.trim.nonEmpty => l.text }
+        val said = earlier.collect { case (id, l) if id < c.from && l.source == Source.User && l.text.trim.nonEmpty => l.text }
         val kept = recentSaid(said)
         Cut(Some(Summary(c.summary, kept, said.size - kept.size)), entries.filter(e => e.id >= c.from && !e.body.isInstanceOf[EntryBody.Compaction]))
       case None => Cut(None, entries.filterNot(_.body.isInstanceOf[EntryBody.Compaction]))
 
   /** 从最近的往前取，单条截到 [[saidCharsEach]]，累计不超过 [[saidCharsTotal]]；结果按时间先后。 */
   def recentSaid(texts: List[String]): List[String] =
-    val newest = texts.reverse.map(t => if t.length <= saidCharsEach then t else t.take(saidCharsEach) + "…（后略）")
+    val newest = texts.reverse.map(t =>
+      if t.codePointCount(0, t.length) <= saidCharsEach then t else t.substring(0, t.offsetByCodePoints(0, saidCharsEach)) + "…（后略）"
+    )
     val totals = newest.scanLeft(0)(_ + _.length).tail
     newest.zip(totals).takeWhile(_._2 <= saidCharsTotal).map(_._1).reverse
 

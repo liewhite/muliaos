@@ -37,7 +37,8 @@ tool calls it returns, and repeats until the model stops calling tools.
 - **Interjecting.** Messages you send while a run is in progress are given to the model before its next request.
 - **Stopping** a session keeps everything produced so far, stops the threads it opened, kills its background jobs and drops what it was waiting for.
 - **Context compaction.** When the previous request exceeded the configured threshold, older messages are summarised and the run
-  continues with the summary plus the most recent steps. The original messages stay visible in the UI.
+  continues with the summary plus the most recent steps; messages you sent yourself before that point are attached verbatim after
+  the summary (up to a length cap). The original messages stay visible in the UI.
 
 **Who receives the answer** depends on the source: if you are waiting, you get a push notification when the answer is ready;
 a delegated task answers the delegating agent; sessions opened by triggers do not notify you unless the agent calls `notify_user`.

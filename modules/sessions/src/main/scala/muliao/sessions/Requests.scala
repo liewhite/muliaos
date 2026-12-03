@@ -100,8 +100,9 @@ private[sessions] final case class Requests(
       entries <- Decode.entries(rows)
       // 压缩点之前的来信：摘要要原样带上其中用户亲手发的
       before  <- db.read(Repo.entriesBefore(id, EntryKind.Letter, from)).flatMap(Decode.entries)
-      all      = before ++ last.toList ++ entries.filter(e => last.forall(_.id != e.id))
-      cut      = ModelView.window(all.sortBy(_.id))
+      letters  = before.collect { case Entry(i, _, EntryBody.Mail(l), _, _) => i -> l }
+      all      = last.toList ++ entries.filter(e => last.forall(_.id != e.id))
+      cut      = ModelView.window(all.sortBy(_.id), letters)
       calls   <- db.read(Repo.callsOfSession(id)).flatMap(Decode.calls).map(_.groupBy(_.entryId))
       att     <- attachments(cut.entries, calls)
     yield Window(cut.summary, cut.entries, calls, att)

@@ -428,28 +428,29 @@ object SessionsSpec extends ZIOSpecDefault:
       )
     },
     test("压缩后的摘要原样带上压缩点之前用户亲手发的消息：别的来源不带，单条截断，总量从最近的往前取") {
-      def mail(id: Long, s: Source, t: String) = Entry(id, None, EntryBody.Mail(Letter(s, t)), 0L, 0L)
       val each    = ModelView.saidCharsEach
-      val entries = List(
-        mail(1L, Source.User, "最早的目标"),
-        mail(2L, Source.Trigger(TriggerName.wrap("daily")), "定时任务的话"),
-        mail(3L, Source.User, "长" * (each + 10)),
-        mail(4L, Source.User, "  "),
-        Entry(5L, None, EntryBody.Compaction("摘要", 6L), 0L, 0L),
-        mail(6L, Source.User, "压缩点之后")
+      val earlier = List(
+        1L -> Letter(Source.User, "最早的目标"),
+        2L -> Letter(Source.Trigger(TriggerName.wrap("daily")), "定时任务的话"),
+        3L -> Letter(Source.User, "😀" * (each + 10)), // 按字符截断，不切开 emoji
+        4L -> Letter(Source.User, "  ")
       )
-      val cut  = ModelView.window(entries)
-      val full = (1 to 20).map(i => s"$i" + "x" * (each - 10)).toList
-      val kept = ModelView.recentSaid(full)
+      val entries = List(Entry(5L, None, EntryBody.Compaction("摘要", 6L), 0L, 0L), Entry(6L, None, EntryBody.Mail(Letter(Source.User, "压缩点之后")), 0L, 0L))
+      val cut     = ModelView.window(entries, earlier)
+      val full    = (1 to 20).map(i => 100L + i -> Letter(Source.User, s"$i" + "x" * (each - 10))).toList
+      val many    = ModelView.window(entries.map(e => e.copy(body = e.body match { case _: EntryBody.Compaction => EntryBody.Compaction("摘要", 200L); case b => b })), full)
+      val kept    = many.summary.map(_.said).getOrElse(Nil)
       assertTrue(
-        cut.summary.map(_.said).contains(List("最早的目标", "长" * each + "…（后略）")),
+        cut.summary.map(_.said).contains(List("最早的目标", "😀" * each + "…（后略）")),
         cut.summary.map(_.omitted).contains(0),
         cut.entries.map(_.id) == List(6L),
         cut.summary.exists(s => ModelView.summaryText(s).contains("【用户原话 1】\n最早的目标")),
         !cut.summary.exists(s => ModelView.summaryText(s).contains("定时任务的话")),
-        kept.last == full.last && kept.size < full.size && kept == full.takeRight(kept.size),
+        kept.nonEmpty && kept.size < full.size && kept == full.map(_._2.text).takeRight(kept.size), // 从最近的往前取，按先后排
         kept.map(_.length).sum <= ModelView.saidCharsTotal,
-        ModelView.window(entries.take(4)).summary.isEmpty
+        many.summary.map(_.omitted).contains(full.size - kept.size),
+        many.summary.exists(s => ModelView.summaryText(s).contains(s"更早的 ${full.size - kept.size} 条没带上")),
+        ModelView.window(entries.drop(1), earlier).summary.isEmpty
       )
     },
     test("删除：忙时拒绝；thread 保留；删 agent 前会话要空闲") {
