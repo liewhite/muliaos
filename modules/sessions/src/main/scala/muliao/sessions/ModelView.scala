@@ -60,19 +60,45 @@ private[sessions] object Decode:
 private[sessions] object ModelView:
 
   /** 压缩点切出的窗口：最近一个压缩点的摘要，和它之后的各条（不含压缩点本身）。 */
-  final case class Cut(summary: Option[String], entries: List[Entry])
+  final case class Cut(summary: Option[Summary], entries: List[Entry])
 
+  /** 压缩点的摘要，连同压缩点之前用户亲手发的消息原文（由代码原样带上，不经模型转述，免得连压几次后用户的话走样）。
+    * `said` 按时间先后，只留最近的若干条（见 [[recentSaid]]）；`omitted` 是更早而没带上的条数。
+    */
+  final case class Summary(text: String, said: List[String], omitted: Int)
+
+  /** 带上的用户原话：单条超过这么多字截断。 */
+  val saidCharsEach: Int = 1200
+
+  /** 带上的用户原话：总共不超过这么多字，从最近的往前取。 */
+  val saidCharsTotal: Int = 12000
+
+  /** `entries` 含压缩点之前用户亲手发的来信（调用方取好）时，摘要会带上它们的原文。 */
   def window(entries: List[Entry]): Cut =
     entries.reverseIterator.collectFirst { case Entry(_, _, c: EntryBody.Compaction, _, _) => c } match
-      case Some(c) => Cut(Some(c.summary), entries.filter(e => e.id >= c.from && !e.body.isInstanceOf[EntryBody.Compaction]))
-      case None    => Cut(None, entries.filterNot(_.body.isInstanceOf[EntryBody.Compaction]))
+      case Some(c) =>
+        val said = entries.collect { case Entry(id, _, EntryBody.Mail(l), _, _) if id < c.from && l.source == Source.User && l.text.trim.nonEmpty => l.text }
+        val kept = recentSaid(said)
+        Cut(Some(Summary(c.summary, kept, said.size - kept.size)), entries.filter(e => e.id >= c.from && !e.body.isInstanceOf[EntryBody.Compaction]))
+      case None => Cut(None, entries.filterNot(_.body.isInstanceOf[EntryBody.Compaction]))
+
+  /** 从最近的往前取，单条截到 [[saidCharsEach]]，累计不超过 [[saidCharsTotal]]；结果按时间先后。 */
+  def recentSaid(texts: List[String]): List[String] =
+    val newest = texts.reverse.map(t => if t.length <= saidCharsEach then t else t.take(saidCharsEach) + "…（后略）")
+    val totals = newest.scanLeft(0)(_ + _.length).tail
+    newest.zip(totals).takeWhile(_._2 <= saidCharsTotal).map(_._1).reverse
 
   /** 附件：上传记录与内容。 */
   final case class Attachments(uploads: Map[FileId, UploadRow], bytes: Map[String, Chunk[Byte]], path: String => Path):
     def shas: Set[String] = uploads.values.map(_.sha256).toSet
 
-  def summaryText(summary: String): String =
-    s"[之前的对话已压缩，下面是摘要；原文仍保存在会话里，需要细节可用 session_read 读本会话。]\n$summary"
+  def summaryText(s: Summary): String =
+    val head = s"[之前的对话已压缩，下面是摘要；原文仍保存在会话里，需要细节可用 session_read 读本会话。]\n${s.text}"
+    if s.said.isEmpty then head
+    else
+      val more  = if s.omitted > 0 then s"（更早的 ${s.omitted} 条没带上，要看用 session_read）" else ""
+      val quote = s.said.zipWithIndex.map((t, i) => s"【用户原话 ${i + 1}】\n$t").mkString("\n\n")
+      s"$head\n\n[压缩点之前用户亲手发的消息，平台按时间先后原样附上$more：]\n$quote"
 
   /** 来信给模型看的文字：非用户来源的标明来源。 */
   def letterText(l: Letter): String =
@@ -108,7 +134,7 @@ private[sessions] object ModelView:
   private final case class U(parts: Chunk[UserPart])   extends Side
   private final case class A(parts: Chunk[ReplyPart])  extends Side
 
-  def messages(summary: Option[String], entries: List[Entry], calls: Map[Long, List[Call]], a: Attachments): Chunk[Message] =
+  def messages(summary: Option[Summary], entries: List[Entry], calls: Map[Long, List[Call]], a: Attachments): Chunk[Message] =
     val sides: List[Side] = summary.map(s => U(Chunk(UserPart.Text(summaryText(s))))).toList ++ entries.flatMap { e =>
       e.body match
         case EntryBody.Context(t) => List(U(Chunk(UserPart.Text(t))))

@@ -380,7 +380,8 @@ object SessionsSpec extends ZIOSpecDefault:
           reqs.size == 4, // 一、二、压缩、三
           userTexts(reqs(2)).last.startsWith("[平台请求：压缩上下文]"),
           userTexts(last).head.contains("摘要：前面聊了一和二"),
-          !userTexts(last).exists(_.contains("一\n")) && !userTexts(last).contains("一"),
+          userTexts(last).head.contains("【用户原话 1】\n一\n\n【用户原话 2】\n二"), // 用户原话由平台原样附在摘要后
+          !userTexts(last).tail.exists(_.contains("一")),                     // 压缩点之前的原文不再单独发
           userTexts(last).contains("三"),
           tl.count(_.kind == "compaction") == 1,
           tl.exists(i => i.kind == "letter" && i.text.contains("一")),
@@ -422,8 +423,33 @@ object SessionsSpec extends ZIOSpecDefault:
         Compaction.plan(w, 1, 215L).contains(Compaction.Batch(4L, true)),      // 10+100+100 放得下，再加一步就超
         Compaction.plan(w, 1, 5L).contains(Compaction.Batch(3L, true)),        // 一步都放不下也至少压一步
         Compaction.plan(w, 2, 1000000L).contains(Compaction.Batch(5L, false)),
-        Compaction.plan(w.copy(summary = Some("s" * 200)), 1, 215L).contains(Compaction.Batch(3L, true)),
+        Compaction.plan(w.copy(summary = Some(ModelView.Summary("s" * 200, Nil, 0))), 1, 215L).contains(Compaction.Batch(3L, true)),
         Compaction.plan(w.copy(entries = entries.take(2)), 1, 1000L).isEmpty
+      )
+    },
+    test("压缩后的摘要原样带上压缩点之前用户亲手发的消息：别的来源不带，单条截断，总量从最近的往前取") {
+      def mail(id: Long, s: Source, t: String) = Entry(id, None, EntryBody.Mail(Letter(s, t)), 0L, 0L)
+      val each    = ModelView.saidCharsEach
+      val entries = List(
+        mail(1L, Source.User, "最早的目标"),
+        mail(2L, Source.Trigger(TriggerName.wrap("daily")), "定时任务的话"),
+        mail(3L, Source.User, "长" * (each + 10)),
+        mail(4L, Source.User, "  "),
+        Entry(5L, None, EntryBody.Compaction("摘要", 6L), 0L, 0L),
+        mail(6L, Source.User, "压缩点之后")
+      )
+      val cut  = ModelView.window(entries)
+      val full = (1 to 20).map(i => s"$i" + "x" * (each - 10)).toList
+      val kept = ModelView.recentSaid(full)
+      assertTrue(
+        cut.summary.map(_.said).contains(List("最早的目标", "长" * each + "…（后略）")),
+        cut.summary.map(_.omitted).contains(0),
+        cut.entries.map(_.id) == List(6L),
+        cut.summary.exists(s => ModelView.summaryText(s).contains("【用户原话 1】\n最早的目标")),
+        !cut.summary.exists(s => ModelView.summaryText(s).contains("定时任务的话")),
+        kept.last == full.last && kept.size < full.size && kept == full.takeRight(kept.size),
+        kept.map(_.length).sum <= ModelView.saidCharsTotal,
+        ModelView.window(entries.take(4)).summary.isEmpty
       )
     },
     test("删除：忙时拒绝；thread 保留；删 agent 前会话要空闲") {

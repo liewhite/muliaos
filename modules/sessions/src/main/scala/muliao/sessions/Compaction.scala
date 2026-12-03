@@ -85,7 +85,7 @@ private[sessions] object Compaction:
     val replies = w.entries.collect { case e @ Entry(_, _, _: EntryBody.Reply, _, _) => e.id }.toVector
     Option.when(replies.size >= 2) {
       val last       = replies.size - keep.max(1).min(replies.size - 1) // 最终切点在 replies 里的下标（≥ 1）
-      val base       = w.summary.fold(0L)(_.length.toLong)
+      val base       = w.summary.fold(0L)(ModelView.summaryText(_).length.toLong)
       val sizes      = w.entries.map(e => e.id -> chars(e, w.calls.getOrElse(e.id, Nil)))
       def before(cut: Long): Long = base + sizes.collect { case (i, n) if i < cut => n }.sum
       val fitting    = (1 to last).takeWhile(k => before(replies(k)) <= limit).lastOption.getOrElse(1)

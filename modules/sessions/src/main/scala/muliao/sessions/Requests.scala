@@ -30,7 +30,7 @@ private[sessions] final case class Kit(
 private[sessions] final case class McpTools(tools: List[Tool[RunContext, Nothing]], problems: List[String])
 
 /** 给模型看的窗口：最近压缩点的摘要、它之后的各条、其中的调用、用到的附件。 */
-private[sessions] final case class Window(summary: Option[String], entries: List[Entry], calls: Map[Long, List[Call]], attachments: ModelView.Attachments):
+private[sessions] final case class Window(summary: Option[ModelView.Summary], entries: List[Entry], calls: Map[Long, List[Call]], attachments: ModelView.Attachments):
   def messages: Chunk[Message] = ModelView.messages(summary, entries, calls, attachments)
 
 /** 请求模型：准备一次运行的 [[Kit]]（资源、模型、工具、MCP）、组装请求窗口、带退避重试地请求并实时展示、记用量。 */
@@ -98,7 +98,9 @@ private[sessions] final case class Requests(
       from     = last.collect { case Entry(_, _, EntryBody.Compaction(_, f), _, _) => f }.getOrElse(0L)
       rows    <- db.read(Repo.entriesFrom(id, from))
       entries <- Decode.entries(rows)
-      all      = last.toList ++ entries.filter(e => last.forall(_.id != e.id))
+      // 压缩点之前的来信：摘要要原样带上其中用户亲手发的
+      before  <- db.read(Repo.entriesBefore(id, EntryKind.Letter, from)).flatMap(Decode.entries)
+      all      = before ++ last.toList ++ entries.filter(e => last.forall(_.id != e.id))
       cut      = ModelView.window(all.sortBy(_.id))
       calls   <- db.read(Repo.callsOfSession(id)).flatMap(Decode.calls).map(_.groupBy(_.entryId))
       att     <- attachments(cut.entries, calls)

@@ -301,6 +301,10 @@ private[sessions] object Repo:
   def entriesFrom(session: SessionId, from: Long): Read[List[EntryRow]] =
     Sql.run(entries.filter(e => e.sessionId == lift(session) && e.id >= lift(from)).sortBy(_.id)).orInternal
 
+  /** `before` 之前这种的各条，按先后。 */
+  def entriesBefore(session: SessionId, kind: EntryKind, before: Long): Read[List[EntryRow]] =
+    Sql.run(entries.filter(e => e.sessionId == lift(session) && e.kind == lift(kind) && e.id < lift(before)).sortBy(_.id)).orInternal
+
   /** 这些会话里在 [from, to) 之间开始的来信与回复。 */
   def messagesBetween(ids: List[SessionId], from: Long, to: Long): Read[List[EntryRow]] =
     Sql.run(
