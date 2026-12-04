@@ -30,6 +30,23 @@ object ToolSpecSpec extends ZIOSpecDefault:
   final case class Pick(state: RunState = RunState.Running, job: JobId)
   given Schema[Pick] = DeriveSchema.gen[Pick]
 
+  /** 叫停后能进的状态。 */
+  enum Halt:
+    case Backlog, Cancelled
+  given Schema[Halt] = DeriveSchema.gen[Halt]
+
+  /** 带
+    * 两行说明的参数。
+    */
+  final case class Stop(@description("叫停后的状态") status: Halt, other: Halt = Halt.Backlog)
+  given Schema[Stop] = DeriveSchema.gen[Stop]
+
+  /** 任何一层 JSON 对象里重复的键。 */
+  def duplicateKeys(j: Json): List[String] = j match
+    case Json.Obj(fs) => fs.groupBy(_._1).collect { case (k, vs) if vs.size > 1 => k }.toList ++ fs.toList.flatMap(f => duplicateKeys(f._2))
+    case Json.Arr(xs) => xs.toList.flatMap(duplicateKeys)
+    case _            => Nil
+
   val PickDef = ToolDef[ToolContext, Pick]("pick", "", Access.Read, display = in => Display.Terminal(Some(s"job ${in.job.value}")))
 
   final case class Ctx(agent: AgentId, session: SessionId, call: CallId) extends ToolContext
@@ -105,6 +122,17 @@ object ToolSpecSpec extends ZIOSpecDefault:
         ok == ToolOutcome.text("finished:3"),
         badCase.isLeft,
         badId.isLeft
+      )
+    },
+    test("字段说明替换类型说明，不出重复键；scaladoc 说明去掉注释记号（#1645）") {
+      val schema = ToolArgs.jsonSchema(summon[Schema[Stop]])
+      val props  = schema.get(zio.json.ast.JsonCursor.field("properties").isObject).toOption.get
+      def field(n: String) = props.fields.find(_._1 == n).map(_._2).get
+      assertTrue(
+        duplicateKeys(schema).isEmpty,
+        field("status") == parse("""{"type":"string","enum":["Backlog","Cancelled"],"description":"叫停后的状态"}"""),
+        field("other") == parse("""{"type":"string","enum":["Backlog","Cancelled"],"description":"叫停后能进的状态。","default":"Backlog"}"""),
+        schema.asObject.flatMap(_.get("description")).contains(Json.Str("带 两行说明的参数。"))
       )
     },
     test("展示由参数算出；参数解不开（还在生成、写错）时是原文") {

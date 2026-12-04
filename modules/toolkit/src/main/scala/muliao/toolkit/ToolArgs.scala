@@ -40,13 +40,24 @@ object ToolArgs:
     case t: Schema.Transform[?, ?, ?]    => unwrap(t.schema)
     case other                           => other
 
+  /** 说明注解的正文。zio-schema 的 `DeriveSchema` 会把类型上的 scaladoc 原样（连 `/** */`）当成说明，这里去掉注释记号。 */
   private def descriptionOf(annotations: Chunk[Any]): Option[String] =
-    annotations.collectFirst { case d: description => d.text }
+    annotations.collectFirst { case d: description => stripDocComment(d.text) }.filter(_.nonEmpty)
+
+  private[toolkit] def stripDocComment(text: String): String =
+    val t = text.trim
+    if !t.startsWith("/**") then t
+    else
+      t.stripPrefix("/**").stripSuffix("*/").linesIterator
+        .map(_.trim.stripPrefix("*").trim)
+        .filter(_.nonEmpty)
+        .mkString(" ")
 
   private def obj(fields: (String, Json)*): Json = Json.Obj(Chunk.fromIterable(fields))
 
+  /** 设说明：已有的（类型自带的）被替换，字段说明比类型说明具体；JSON 对象里重复的键会被上游拒绝（#1645）。 */
   private def withDescription(j: Json, d: Option[String]): Json = (j, d) match
-    case (Json.Obj(fs), Some(text)) => Json.Obj(fs :+ ("description" -> Json.Str(text)))
+    case (Json.Obj(fs), Some(text)) => Json.Obj(fs.filterNot(_._1 == "description") :+ ("description" -> Json.Str(text)))
     case _                          => j
 
   private def toJson(schema: Schema[?], desc: Option[String]): Json =
