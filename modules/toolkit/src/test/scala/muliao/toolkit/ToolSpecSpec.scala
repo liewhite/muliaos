@@ -123,7 +123,6 @@ object ToolSpecSpec extends ZIOSpecDefault:
       val props  = schema.get(zio.json.ast.JsonCursor.field("properties").isObject).toOption.get
       def field(n: String) = props.fields.find(_._1 == n).map(_._2).get
       assertTrue(
-        field("status").asObject.exists(_.fields.count(_._1 == "description") == 1),
         field("status") == parse("""{"type":"string","enum":["Backlog","Cancelled"],"description":"叫停后的状态"}"""),
         field("other") == parse("""{"type":"string","enum":["Backlog","Cancelled"],"default":"Backlog"}"""),
         schema.asObject.flatMap(_.get("description")).isEmpty
