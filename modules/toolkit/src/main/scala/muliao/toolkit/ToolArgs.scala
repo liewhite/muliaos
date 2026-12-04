@@ -40,25 +40,18 @@ object ToolArgs:
     case t: Schema.Transform[?, ?, ?]    => unwrap(t.schema)
     case other                           => other
 
-  /** 说明注解的正文。zio-schema 的 `DeriveSchema` 会把类型上的 scaladoc 原样（连 `/** */`）当成说明，这里去掉注释记号。 */
+  /** 给模型看的说明只认显式 `@description`：zio-schema 的 `DeriveSchema` 还会把类型上的 scaladoc 原样（以 doc 注释开头记号起头）包成同一种注解，那是写给开发者的，不进 schema。 */
   private def descriptionOf(annotations: Chunk[Any]): Option[String] =
-    annotations.collectFirst { case d: description => stripDocComment(d.text) }.filter(_.nonEmpty)
-
-  private[toolkit] def stripDocComment(text: String): String =
-    val t = text.trim
-    if !t.startsWith("/**") then t
-    else
-      t.stripPrefix("/**").stripSuffix("*/").linesIterator
-        .map(_.trim.stripPrefix("*").trim)
-        .filter(_.nonEmpty)
-        .mkString(" ")
+    annotations.collectFirst { case d: description if !d.text.startsWith("/**") => d.text }
 
   private def obj(fields: (String, Json)*): Json = Json.Obj(Chunk.fromIterable(fields))
 
-  /** 设说明：已有的（类型自带的）被替换，字段说明比类型说明具体；JSON 对象里重复的键会被上游拒绝（#1645）。 */
-  private def withDescription(j: Json, d: Option[String]): Json = (j, d) match
-    case (Json.Obj(fs), Some(text)) => Json.Obj(fs.filterNot(_._1 == "description") :+ ("description" -> Json.Str(text)))
-    case _                          => j
+  /** 给对象设一个键，已有的同名键被替换：JSON 对象里重复的键会被上游拒绝（#1645），外层（字段）的说明比类型自带的具体。 */
+  private def put(j: Json, key: String, v: Option[Json]): Json = (j, v) match
+    case (Json.Obj(fs), Some(value)) => Json.Obj(fs.filterNot(_._1 == key) :+ (key -> value))
+    case _                           => j
+
+  private def withDescription(j: Json, d: Option[String]): Json = put(j, "description", d.map(Json.Str(_)))
 
   private def toJson(schema: Schema[?], desc: Option[String]): Json =
     val body = unwrap(schema) match
@@ -67,9 +60,7 @@ object ToolArgs:
           val d       = descriptionOf(f.annotations)
           val default = f.annotations.collectFirst { case fieldDefaultValue(v) => v }
           val base    = toJson(f.schema, d)
-          val withDefault = (base, default) match
-            case (Json.Obj(fs), Some(v)) => encodeDefault(f.schema, v).fold(base)(dv => Json.Obj(fs :+ ("default" -> dv)))
-            case _                       => base
+          val withDefault = put(base, "default", default.flatMap(encodeDefault(f.schema, _)))
           f.name.toString -> withDefault
         }
         val required = r.fields.filterNot(f => f.optional || isOptional(f.schema)).map(f => Json.Str(f.name.toString))
