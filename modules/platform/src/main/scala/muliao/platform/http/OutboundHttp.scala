@@ -12,7 +12,9 @@ final case class HttpSettings(
     userAgent: String = HttpSettings.defaultUserAgent,
     /** 建立连接的超时 */
     connectTimeoutSeconds: Int = 15,
-    /** [[OutboundHttp.send]] 整个请求（含读完响应体）的超时；也是任何请求连接上没有数据的最长等待（兜底，调用方自己的时限应更短） */
+    /** [[OutboundHttp.send]] 整个请求（含读完响应体）的超时；也是任何请求连接上没有数据的最长等待（兜底：没有自己时限的调用方如推送以它为准；模型回复流实际取它与
+      * `models.idle_timeout_seconds` 中较小的）
+      */
     requestTimeoutSeconds: Int = 300
 ) derives JsonCodec
 
