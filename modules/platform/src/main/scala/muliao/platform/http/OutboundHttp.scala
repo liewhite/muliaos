@@ -12,7 +12,7 @@ final case class HttpSettings(
     userAgent: String = HttpSettings.defaultUserAgent,
     /** 建立连接的超时 */
     connectTimeoutSeconds: Int = 15,
-    /** [[OutboundHttp.send]] 整个请求（含读完响应体）的超时 */
+    /** [[OutboundHttp.send]] 整个请求（含读完响应体）的超时；也是任何请求连接上没有数据的最长等待（兜底，调用方自己的时限应更短） */
     requestTimeoutSeconds: Int = 300
 ) derives JsonCodec
 
@@ -42,7 +42,11 @@ object OutboundHttp:
 
   val layer: ZLayer[HttpSettings & SystemProxy, Throwable, OutboundHttp] =
     ZLayer.makeSome[HttpSettings & SystemProxy, OutboundHttp](
-      ZLayer.fromFunction((s: HttpSettings) => ZClient.Config.default.connectionTimeout(s.connectTimeoutSeconds.seconds)),
+      // zio-http 默认连接 50 秒没有数据就关（Channel closed）：模型首字前常超过 50 秒，等多久由调用方自己定（模型回复流 180 秒），
+      // 这里只留一个不短于任何调用方时限的兜底（#1685）
+      ZLayer.fromFunction((s: HttpSettings) =>
+        ZClient.Config.default.connectionTimeout(s.connectTimeoutSeconds.seconds).idleTimeout(s.requestTimeoutSeconds.seconds)
+      ),
       Client.live,
       // 客户端只在进程退出（或测试的 scope 结束）时关：不用 Netty 默认的 2 秒安静期，关得快（#898，测试里每个用例省约 2 秒）
       ZLayer.succeed(zio.http.netty.NettyConfig.defaultWithFastShutdown),

@@ -51,7 +51,7 @@ Outbound HTTP (model providers, web tools, push, speech). Requests follow the ma
 |---|---|---|
 | `user_agent` | `"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) muliao/0.1"` | User-Agent header |
 | `connect_timeout_seconds` | `15` | Connection timeout |
-| `request_timeout_seconds` | `300` | Timeout for a whole request including reading the response |
+| `request_timeout_seconds` | `300` | Timeout for a whole request including reading the response; also the longest a connection may stay silent (a backstop, e.g. waiting for a model's first token) |
 
 ## `[vault]`
 

@@ -51,7 +51,7 @@ muliao 只读一个 TOML 文件，路径在命令行给出（`muliao serve <文�
 |---|---|---|
 | `user_agent` | `"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) muliao/0.1"` | User-Agent 请求头 |
 | `connect_timeout_seconds` | `15` | 建连超时 |
-| `request_timeout_seconds` | `300` | 整个请求（含读完响应）的超时 |
+| `request_timeout_seconds` | `300` | 整个请求（含读完响应）的超时；也是连接上没有数据的最长等待（兜底，如等模型首字） |
 
 ## `[vault]`
 
