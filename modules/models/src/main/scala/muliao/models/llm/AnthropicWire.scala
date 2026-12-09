@@ -105,10 +105,22 @@ object AnthropicWire extends Wire:
       model: String,
       id: Option[String],
       usage: Map[String, Long],
-      stopReason: Option[String]
+      stopReason: Option[String],
+      /** `stop_reason` 为 `refusal` 时随附的 `stop_details`（类别与说明，可能为空） */
+      stopDetails: Json
   )
 
-  def initial: State = State(Emitted.from(ReplyBuilder.empty), Map.empty, "", None, Map.empty, None)
+  def initial: State = State(Emitted.from(ReplyBuilder.empty), Map.empty, "", None, Map.empty, None, Json.Null)
+
+  /** 安全分类器拒答（https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals）：
+    * HTTP 200 正常结束，但上下文里有触发内容时，不重置上下文接着请求会一直被拒。当作永久失败交给运行失败的流程，让用户看得到，而不是存成一条空回复无声结束（#1880）。
+    */
+  private def refused(details: Json): AppError =
+    val category    = details.at("category").str.fold("")(c => s"，类别 $c")
+    val explanation = details.at("explanation").str.fold("")(e => s"：$e")
+    AppError.External(
+      s"模型的安全分类器拒绝了这次回复（stop_reason=refusal$category）$explanation。上下文里有触发它的内容，接着在这个会话里发消息多半还会被拒；换个会话（或新建 issue）继续，避开触发它的那段内容。"
+    )
 
   /** 流内 error 事件的类型是否暂时性。契约外的类型（如中转站上游空闲超时）一律当作中途断流。 */
   private val permanentErrors =
@@ -157,7 +169,10 @@ object AnthropicWire extends Wire:
           }
         case "message_delta" =>
           // message_delta 的用量是到此为止的累计，覆盖 message_start 里的同名字段
-          ok(fresh.copy(stopReason = v.at("delta").at("stop_reason").str.orElse(fresh.stopReason), usage = fresh.usage ++ usageOf(v.at("usage"))))
+          val details = Seq(v.at("delta").at("stop_details"), v.at("stop_details")).find(_ != Json.Null).getOrElse(fresh.stopDetails)
+          ok(fresh.copy(stopReason = v.at("delta").at("stop_reason").str.orElse(fresh.stopReason), stopDetails = details, usage = fresh.usage ++ usageOf(v.at("usage"))))
+        case "message_stop" if fresh.stopReason.contains("refusal") =>
+          Left(refused(fresh.stopDetails))
         case "message_stop" =>
           // 没有参数的调用不发 input_json_delta
           val shown = fresh.emitted.parts.map[ShownPart] {

@@ -121,6 +121,26 @@ object ModelsSpec extends ZIOSpecDefault:
           c <- decode(OpenAiResponsesWire, sse("""{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow"}}}""")).flip
         yield assertTrue(a.isTransient, !b.isTransient, c.isTransient)
       },
+      test("安全分类器拒答（stop_reason=refusal）：永久失败、带上类别与说明，不当一条空回复") {
+        val start = """{"type":"message_start","message":{"model":"m","id":"x","usage":{}}}"""
+        val think = Seq(
+          """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}""",
+          """{"type":"content_block_stop","index":0}"""
+        )
+        val refusal =
+          """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"declined"}},"usage":{"output_tokens":5}}"""
+        val bare = """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null}},"usage":{}}"""
+        val stop = """{"type":"message_stop"}"""
+        for
+          a <- decode(AnthropicWire, sse((start +: think) ++ Seq(refusal, stop)*)).flip
+          b <- decode(AnthropicWire, sse(start, bare, stop)).flip
+        yield assertTrue(
+          !a.isTransient,
+          a.message.contains("refusal，类别 cyber）：declined"),
+          !b.isTransient,
+          b.message.contains("refusal）。")
+        )
+      },
       test("事件对不上已有的段：协议错误") {
         for e <- decode(AnthropicWire, sse("""{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"x"}}""")).flip
         yield assertTrue(!e.isTransient, e.message.contains("不合协议"))
