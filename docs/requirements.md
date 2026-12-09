@@ -78,7 +78,7 @@ muliao 是跑在用户自己一台 Mac 上的个人多 agent 助手平台：用�
 - **定时唤醒**：`wake_me`（一个会话至多一个，再约就替换，可取消）。
 - **agent 管理**：`list_agents`、`get_agent`、`create_agent`、`delete_agent`。
 - **secret**：`vault_set`（缺省加密存入，新建时可选明文保存不保密的配置；值不进会话记录与日志）。
-- **看板**：`issue_list`、`issue_show`、`issue_create`（可一次建一批互相依赖的）、`issue_update`、`issue_comment`、`issue_stop`。
+- **看板**：`issue_list`、`issue_show`（可只看最近 N 条动态）、`issue_create`（可一次建一批互相依赖的）、`issue_update`、`issue_comment`、`issue_stop`。
 - **触发器**：`trigger_kinds`、`trigger_list`、`trigger_create`、`trigger_update`、`trigger_run`、`trigger_delete`。
 - **工作历史**：`history_append`、`history_search`、`activity_overview`（某天的活动汇总）、`session_read`（读一个会话的时间线，可按标签和正则筛选）。
 - **网页**（配置了才有）：`web_search`、`web_fetch`（抓取服务失败时直连再抓一次）。

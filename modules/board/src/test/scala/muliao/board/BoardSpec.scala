@@ -314,7 +314,10 @@ object BoardSpec extends ZIOSpecDefault:
               """{"issues":[{"key":"b","title":"B","owner":"alice","status":"in_progress","assignee":"bob","depends_on_keys":["a"]},{"key":"a","title":"A","owner":"alice","status":"in_progress","assignee":"bob","priority":"high"}]}""")))
           else if last.startsWith("已建") then Script.Say(List(call("t2", "issue_list", """{"statuses":["in_progress"],"assignee":"bob"}""")))
           else if last.startsWith("[") then Script.Say(List(call("t3", "issue_show", """{"issue_id":1}""")))
-          else if last.startsWith("# Issue #1") then
+          else if last.startsWith("# Issue #1") && last.contains("只列最近") then Script.Say(List(call("t3d", "issue_show", """{"issue_id":1,"recent":0}""")))
+          else if last.startsWith("# Issue #1") then Script.Say(List(call("t3b", "issue_comment", """{"issue_id":1,"body":"近况"}""")))
+          else if last.startsWith("已评论 #1") then Script.Say(List(call("t3c", "issue_show", """{"issue_id":1,"recent":1}""")))
+          else if last.contains("recent 要 ≥ 1") then
             Script.Say(List(call("t4", "issue_create", """{"title":"x","owner":"alice","issues":[{"title":"y","owner":"alice"}]}""")))
           else if last.contains("给了 issues") then Script.Say(List(call("t5", "issue_update", """{"issue_id":1,"status":"doing"}""")))
           else Script.Say(List(text("完")))
@@ -329,6 +332,7 @@ object BoardSpec extends ZIOSpecDefault:
           val out  = seen.toArray.toList.map(_.toString)
           val list = out.find(_.startsWith("[")).flatMap(_.fromJson[zio.json.ast.Json].toOption)
           val show = out.find(_.startsWith("# Issue #1")).getOrElse("")
+          val tail = out.find(s => s.startsWith("# Issue #1") && s.contains("只列最近")).getOrElse("")
           assertTrue(
             out.exists(_ == "已建：#1（in_progress）B；#2（in_progress）A"),
             all.find(_.id == iid(1)).exists(_.dependsOn == List(iid(2))),
@@ -337,6 +341,12 @@ object BoardSpec extends ZIOSpecDefault:
             show.contains("依赖：#2 (in_progress) | 在等：#2"),
             show.contains("## 动态\n- ["),
             show.contains("alice 建了这个 issue"),
+            !show.contains("只列最近"),
+            tail.contains("## 动态\n（共 2 条，只列最近 1 条，省掉更早的 1 条）\n- ["),
+            tail.contains("近况"),
+            !tail.contains("建了这个 issue"),
+            tail.contains("依赖：#2 (in_progress)"),
+            out.exists(_.contains("recent 要 ≥ 1")),
             out.exists(_.contains("给了 issues 就不要再给单项的 title、owner")),
             out.exists(_.contains("参数 `status`")),
             all.size == 2

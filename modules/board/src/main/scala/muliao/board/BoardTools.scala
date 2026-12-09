@@ -37,8 +37,11 @@ object BoardTools:
   )
   given Schema[ListIn] = DeriveSchema.gen[ListIn]
 
-  final case class IssueRef(@fieldName("issue_id") @description("issue 号") issueId: Long)
-  given Schema[IssueRef] = DeriveSchema.gen[IssueRef]
+  final case class ShowIn(
+      @fieldName("issue_id") @description("issue 号") issueId: Long,
+      @description("只看最近这么多条动态（描述、依赖照常给，省掉的条数在动态开头注明）；不给就看全部") recent: Option[Int] = None
+  )
+  given Schema[ShowIn] = DeriveSchema.gen[ShowIn]
 
   final case class ItemIn(
       @description("这一项在本批里的名字，别的项在 depends_on_keys 里引用它，如 `api`") key: Option[String] = None,
@@ -115,9 +118,9 @@ object BoardTools:
     display = _ => Display.JsonData
   )
 
-  val IssueShowDef = ToolDef[RunContext, IssueRef](
+  val IssueShowDef = ToolDef[RunContext, ShowIn](
     "issue_show",
-    "看一个 issue 的全部：描述、依赖（在等哪些）、被谁依赖（blocks）、处理它的会话、完整时间线（评论与每个改动）。",
+    "看一个 issue：描述、依赖（在等哪些）、被谁依赖（blocks）、处理它的会话、时间线（评论与每个改动；默认全部，长期 issue 只想看近况时给 recent 只看最近几条）。",
     Access.Read,
     display = _ => Display.Markdown
   )
@@ -196,12 +199,14 @@ object BoardTools:
 
     def links(ls: List[IssueLink]): String = if ls.isEmpty then "无" else ls.map(l => s"#${l.id.value} (${l.status.label})").mkString(", ")
 
-    def show(d: IssueDetail): String =
+    def show(d: IssueDetail, recent: Option[Int]): String =
       val s       = d.summary
+      val kept    = recent.fold(d.events)(d.events.takeRight)
+      val omitted = d.events.size - kept.size
       val waiting = if s.waitingOn.isEmpty then "无" else s.waitingOn.map(w => s"#${w.value}").mkString(" ")
       val sessions =
         if d.sessions.isEmpty then "" else "\n处理它的会话：" + d.sessions.map(v => s"${v.agentName}（${v.state}，${v.session.value}）").mkString("，")
-      val events = d.events.map { e =>
+      val events = kept.map { e =>
         val head = s"- [${time.format(Instant.ofEpochMilli(e.at))}] ${e.actor} ${e.text}"
         e.comment.fold(head)(c => head + "：\n" + c.linesIterator.map("  " + _).mkString("\n"))
       }
@@ -212,9 +217,12 @@ object BoardTools:
          |${if d.description.trim.isEmpty then "（没有描述）" else d.description}
          |
          |## 动态
-         |${events.mkString("\n")}""".stripMargin
+         |${(Option.when(omitted > 0)(s"（共 ${d.events.size} 条，只列最近 ${kept.size} 条，省掉更早的 $omitted 条）").toList ++ events).mkString("\n")}""".stripMargin
 
-    val issueShow = IssueShowDef { (in, _) => run(issueId(in.issueId).flatMap(board.show))(show) }
+    val issueShow = IssueShowDef { (in, _) =>
+      val recent = ZIO.foreach(in.recent)(n => if n >= 1 then ZIO.succeed(n) else ZIO.fail(AppError.invalid(s"recent 要 ≥ 1，收到 $n；看全部就不给")))
+      run(recent.zip(issueId(in.issueId)).flatMap((r, id) => board.show(id).map(_ -> r)))(show.tupled)
+    }
 
     def draft(i: ItemIn): IO[AppError, Draft] =
       for
