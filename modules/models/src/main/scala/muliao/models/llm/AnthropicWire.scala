@@ -120,6 +120,11 @@ object AnthropicWire extends Wire:
       s"模型的安全分类器拒绝了这次回复（stop_reason=refusal$category）$explanation。上下文里有触发它的内容，接着在这个会话里发消息多半还会被拒；换个会话（或新建 issue）继续，避开触发它的那段内容。"
     )
 
+  /** 说要调工具（stop_reason=tool_use）却没有一个 tool_use 块：中转站把工具调用块丢了（#1896）。存下来就是一条只有思考的回复、运行无声结束，
+    * 当作中途断流重试。
+    */
+  private val lostToolCall: AppError = AppError.Unavailable("模型的回复说要调工具（stop_reason=tool_use），流里却没有工具调用块，按中途断流重试")
+
   /** 流内 error 事件的类型是否暂时性。契约外的类型（如中转站上游空闲超时）一律当作中途断流。 */
   private val permanentErrors =
     Set("invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large", "billing_error")
@@ -171,6 +176,8 @@ object AnthropicWire extends Wire:
           val reason = v.at("delta").at("stop_reason").str
           if reason.contains("refusal") then Left(refused(v.at("delta").at("stop_details")))
           else ok(fresh.copy(stopReason = reason.orElse(fresh.stopReason), usage = fresh.usage ++ usageOf(v.at("usage"))))
+        case "message_stop" if fresh.stopReason.contains("tool_use") && !fresh.emitted.parts.exists { case _: ReplyPart.ToolCall => true; case _ => false } =>
+          Left(lostToolCall)
         case "message_stop" =>
           // 没有参数的调用不发 input_json_delta
           val shown = fresh.emitted.parts.map[ShownPart] {

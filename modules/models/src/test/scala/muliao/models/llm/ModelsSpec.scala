@@ -141,6 +141,18 @@ object ModelsSpec extends ZIOSpecDefault:
           b.message.contains("refusal）。")
         )
       },
+      test("stop_reason=tool_use 却没有工具调用块：暂时性失败（按断流重试），不当一条只有思考的回复") {
+        val start = """{"type":"message_start","message":{"model":"m","id":"x","usage":{}}}"""
+        val think = Seq(
+          """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}""",
+          """{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}""",
+          """{"type":"content_block_stop","index":0}"""
+        )
+        val toolUse = """{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":717}}"""
+        val stop    = """{"type":"message_stop"}"""
+        for e <- decode(AnthropicWire, sse((start +: think) ++ Seq(toolUse, stop)*)).flip
+        yield assertTrue(e.isTransient, e.message.contains("tool_use"))
+      },
       test("事件对不上已有的段：协议错误") {
         for e <- decode(AnthropicWire, sse("""{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"x"}}""")).flip
         yield assertTrue(!e.isTransient, e.message.contains("不合协议"))
