@@ -79,7 +79,7 @@ sh deploy/service.sh install
 
 This writes `~/Library/LaunchAgents/com.muliao.scala.plist` and loads it. launchd starts muliao now and at every login, and
 restarts it if it exits. The service runs `app/current/muliao serve ~/.muliao-scala/config.toml`. Commands started by agents get
-the `PATH` written into the plist (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and the system directories).
+the `PATH` written into the plist (`~/.local/bin`, `~/.cargo/bin`, `~/.foundry/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and the system directories).
 
 Check that it is healthy:
 

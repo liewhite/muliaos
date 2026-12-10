@@ -33,7 +33,7 @@ case ${1:?usage: deploy/service.sh install | uninstall} in
   <dict>
     <!-- agent 的命令与本地 MCP server（如 npx）从这里找程序 -->
     <key>PATH</key>
-    <string>$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.foundry/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

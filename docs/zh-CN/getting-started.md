@@ -74,7 +74,7 @@ sh deploy/service.sh install
 
 它写 `~/Library/LaunchAgents/com.muliao.scala.plist` 并加载：launchd 现在就启动 muliao，之后每次登录都启动，进程退出会自动拉起。
 服务运行的是 `app/current/muliao serve ~/.muliao-scala/config.toml`。agent 起的命令用 plist 里写的 `PATH`
-（`~/.local/bin`、`~/.cargo/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 和系统目录）。
+（`~/.local/bin`、`~/.cargo/bin`、`~/.foundry/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 和系统目录）。
 
 确认服务正常：
 
