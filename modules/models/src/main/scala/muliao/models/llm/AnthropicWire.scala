@@ -174,10 +174,10 @@ object AnthropicWire extends Wire:
           // message_delta 的用量是到此为止的累计，覆盖 message_start 里的同名字段
           // 拒答时 stop_details 与 stop_reason 同在这条事件里，整条回复都不要，当场失败
           val reason = v.at("delta").at("stop_reason").str
+          // tool_use 块都排在 message_delta 之前，说要调工具却一个没有也当场失败
           if reason.contains("refusal") then Left(refused(v.at("delta").at("stop_details")))
+          else if reason.contains("tool_use") && !fresh.emitted.parts.exists(_.isInstanceOf[ReplyPart.ToolCall]) then Left(lostToolCall)
           else ok(fresh.copy(stopReason = reason.orElse(fresh.stopReason), usage = fresh.usage ++ usageOf(v.at("usage"))))
-        case "message_stop" if fresh.stopReason.contains("tool_use") && !fresh.emitted.parts.exists { case _: ReplyPart.ToolCall => true; case _ => false } =>
-          Left(lostToolCall)
         case "message_stop" =>
           // 没有参数的调用不发 input_json_delta
           val shown = fresh.emitted.parts.map[ShownPart] {
