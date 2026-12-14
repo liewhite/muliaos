@@ -108,7 +108,7 @@ private[sessions] object SessionTools:
 
   val WakeMeDef = ToolDef[RunContext, WakeIn](
     "wake_me",
-    "约一个时间把这个会话叫醒：到时 note 作为事件投到这里，你接着做。一个会话至多一个，再约就替换；cancel=true 取消。期间会话处于等待中。约好后结束这一轮回答。",
+    "约一个时间把这个会话叫醒：到时 note 作为事件投到这里，你接着做。一个会话至多一个，再约就替换；cancel=true 取消。期间会话处于等待中。约好后结束这一轮回答。\n不用它等的：后台任务（background）和 report_back 的委派结束时结果自己回到这里，不用再约；在 issue 会话里等别的 issue 结束，用 issue_update 给本 issue 设 depends_on，上游结束（done 或 cancelled）时动态自动投到这里。",
     Access.Write,
     Scheduling.Ordered
   )
