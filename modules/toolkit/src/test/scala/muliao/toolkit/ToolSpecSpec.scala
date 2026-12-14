@@ -118,6 +118,10 @@ object ToolSpecSpec extends ZIOSpecDefault:
         badId.isLeft
       )
     },
+    test("同一个参数写两遍：报「写了不止一次」，不说类型不对（#1986）") {
+      for e <- tool.invoke(parse("""{"key":"k","value":"v","key":"k"}"""), ctx).either
+      yield assertTrue(e.left.toOption.exists(_.toString.contains("写了不止一次")))
+    },
     test("说明只认 @description，类型的 scaladoc 不进 schema，不出重复键（#1645）") {
       val schema = ToolArgs.jsonSchema(summon[Schema[Stop]])
       val props  = schema.get(zio.json.ast.JsonCursor.field("properties").isObject).toOption.get

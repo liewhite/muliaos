@@ -37,7 +37,7 @@ private[models] object JsonPath:
       case Json.Obj(fs) => Json.Obj(fs.filterNot(_._1 == key) :+ (key -> v))
       case other        => other
 
-    /** 对象（含嵌套）里重复的键只留最后一个，与 JSON.parse 一致；zio-json 解析时原样保留重复键。 */
+    /** 对象（含嵌套）里重复的键只留最后一个的值（位置随最后一次出现）；zio-json 解析时原样保留重复键。 */
     def lastKeyWins: Json = j match
       case Json.Obj(fs) => Json.Obj(fs.reverse.distinctBy(_._1).reverse.map((k, v) => k -> v.lastKeyWins))
       case Json.Arr(xs) => Json.Arr(xs.map(_.lastKeyWins))

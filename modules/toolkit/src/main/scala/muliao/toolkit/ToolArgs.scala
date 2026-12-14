@@ -21,6 +21,7 @@ object ToolArgs:
     val problem =
       if reason.contains("missing") then "缺少这个必填参数"
       else if reason.contains("extra field") then "没有这个参数"
+      else if reason.contains("duplicate") then "这个参数写了不止一次" // zio-schema 的重复字段错误（#1986）
       else "类型或取值不对"
     val where = if path.isEmpty then "参数整体" else s"参数 `$path`"
     s"$where：$problem。请对照参数说明改了再调用。"
