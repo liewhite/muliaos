@@ -91,8 +91,9 @@ object AnthropicWire extends Wire:
     case ReplyPart.Reasoning(Seal(Protocol.Anthropic, b)) => Chunk.single(b)
     case _: ReplyPart.Reasoning                            => Chunk.empty // 别家协议的思考不发
     case ReplyPart.ToolCall(id, name, args, _) =>
-      // 参数不是 JSON 对象（模型生成坏了，执行时已按「请重试」处理）时发空对象：Anthropic 只收对象
-      val input = parse(args).toOption.collect { case o: Json.Obj => o }.getOrElse(Json.Obj())
+      // 参数不是 JSON 对象（模型生成坏了，执行时已按「请重试」处理）时发空对象：Anthropic 只收对象。
+      // 模型偶尔把同一个键写两遍（执行时已按参数错误返回），原样发回会让以后每一轮都 400「declares field more than once」（#1986）
+      val input = parse(args).toOption.collect { case o: Json.Obj => o.lastKeyWins }.getOrElse(Json.Obj())
       Chunk.single(obj("type" -> s("tool_use"), "id" -> s(id), "name" -> s(name), "input" -> input))
   }
 

@@ -203,6 +203,14 @@ object ModelsSpec extends ZIOSpecDefault:
           body.at("max_tokens").long.contains(AnthropicWire.DefaultMaxTokens.toLong)
         )
       },
+      test("Anthropic：历史工具调用参数里重复的键（含嵌套）只发最后一个，免得整个会话 400（#1986）") {
+        val args = """{"path":"a","edits":[{"old":"x","old":"y"}],"path":"b"}"""
+        val req  = ModelRequest("", Chunk.empty, Chunk(Message.Assistant(Chunk(ReplyPart.ToolCall("c1", "edit_file", args)))))
+        val input = AnthropicWire.body("m", req, None).at("messages").arr(0).at("content").arr(0).at("input")
+        assertTrue(
+          input.toJson == """{"edits":[{"old":"y"}],"path":"b"}"""
+        )
+      },
       test("OpenAI：工具结果在前、推理项与编号原样回传、别家思考不发、只要以前各轮的推理、带缓存键") {
         val item      = obj("type" -> s("reasoning"), "id" -> s("rs_1"), "summary" -> arr(Nil), "encrypted_content" -> s("enc"))
         val foreign   = ReplyPart.Reasoning(Seal(Protocol.Anthropic, obj("type" -> s("thinking"), "signature" -> s("sig别家"))))
