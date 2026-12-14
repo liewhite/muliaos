@@ -148,5 +148,5 @@ final class Render(names: AgentId => String, zone: ZoneId):
     s"""issue #${i.id.value}（${i.title}）还是 in_progress、指派给你，但这个会话已经空闲，也没有在等的事（后台任务、委派回报、唤醒）。请表态：
        |- 做完了：issue_comment 记结果，再 issue_update 设 in_review 指派 user（有下游依赖它时设 done，下游才会开始）；
        |- 只有用户能处理：设 blocked、指派 user，评论写清要用户做什么；
-       |- 还要等别的事：等别的 issue 结束就 issue_update 给本 issue 设 depends_on（上游结束时自动投到这里）；等后台任务、report_back 的委派，结果自己会回来；其余要隔段时间再看的用 wake_me。
+       |- 还要等别的事：等别的 issue 结束就 issue_update 给本 issue 设 depends_on（上游 done 或 cancelled 时自动投到这里）；等后台任务、report_back 的委派，结果自己会回来；其余要隔段时间再看的用 wake_me。
        |这条只提醒一次；之后有新动态才会再投到这里。""".stripMargin
