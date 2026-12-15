@@ -133,7 +133,7 @@ object Sessions:
     import parts.kernel.*
 
     def start(p: SessionPorts): IO[AppError, Unit] =
-      val own = Contribution(tools = SessionTools.all(delegations, control, waits, workStates, agents, zone))
+      val own = Contribution(tools = SessionTools.all(delegations, control, waits, workStates, agents, requests.models, zone))
       ports.settle(p.copy(contributions = own :: p.contributions)) *> driver.start *> clock.start
 
     val agentHook: AgentHook = AgentHook("会话", control.agentCleanup, control.agentBusy)
@@ -144,7 +144,7 @@ object Sessions:
     def issueSessions(issues: List[IssueId]): IO[AppError, List[IssueSession]] =
       if issues.isEmpty then ZIO.succeed(Nil)
       else
-        db.read(Repo.issueSessions(issues)).flatMap(ZIO.foreach(_)(SessionInfo.decode)).map(_.collect { case SessionInfo(id, agent, Origin.Issue(i), _, _, _, _, _) =>
+        db.read(Repo.issueSessions(issues)).flatMap(ZIO.foreach(_)(SessionInfo.decode)).map(_.collect { case SessionInfo(id, agent, Origin.Issue(i), _, _, _, _, _, _) =>
           IssueSession(i, agent, id)
         })
     def info(id: SessionId)          = kernel.info(id)
@@ -222,7 +222,7 @@ object Sessions:
         ns     <- agents.names(rows.map(_.agentId))
         infos  <- ZIO.foreach(rows)(SessionInfo.decode)
       yield infos.map(i =>
-        SessionSummary(i.id, i.agent, ns(i.agent), i.title, i.origin, st.getOrElse(i.id, WorkState.Idle), unread(i.id), i.createdAt, i.updatedAt)
+        SessionSummary(i.id, i.agent, ns(i.agent), i.title, i.origin, st.getOrElse(i.id, WorkState.Idle), unread(i.id), i.createdAt, i.updatedAt, i.model.map(_.toString))
       )
 
     def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int, origins: List[OriginKind]): IO[AppError, SessionPage] =

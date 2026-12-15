@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
+import muliao.models.llm.ModelRef
 import zio.Chunk
 import zio.json.*
 import zio.json.ast.Json
@@ -61,12 +62,12 @@ final case class Letter(
 /** 来信寄往哪里。 */
 enum Address:
   case To(session: SessionId)
-  /** 新开一个会话（用户新建、触发器）；issue 会话与 thread 由下面两种按键找或开 */
-  case Fresh(agent: AgentId, origin: Origin.User.type | Origin.Trigger, title: String)
+  /** 新开一个会话（用户新建、触发器）；issue 会话与 thread 由下面两种按键找或开。`model`：会话定死用的模型（不给跟 agent 配置走） */
+  case Fresh(agent: AgentId, origin: Origin.User.type | Origin.Trigger, title: String, model: Option[ModelRef] = None)
   /** 某 agent 处理某 issue 的会话：有就续写，没有就新开 */
   case IssueOf(agent: AgentId, issue: IssueId, title: String)
-  /** 发起会话下某 agent 的某个 thread：有就续聊，没有就新开 */
-  case ThreadOf(requester: SessionId, agent: AgentId, name: ThreadName)
+  /** 发起会话下某 agent 的某个 thread：有就续聊，没有就新开。`model` 只在新开时定死；已有的 thread 模型不同就拒绝 */
+  case ThreadOf(requester: SessionId, agent: AgentId, name: ThreadName, model: Option[ModelRef] = None)
 
 /** 某 agent 处理某 issue 的会话。 */
 final case class IssueSession(issue: IssueId, agent: AgentId, session: SessionId)

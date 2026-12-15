@@ -51,8 +51,10 @@ private[sessions] final case class Requests(
     for
       i     <- info(id)
       r     <- resources.forRun(i.agent)
-      model <- ZIO.fromEither(ModelRef.parse(r.profile.model)).mapError(AppError.invalid)
-      _     <- ZIO.foreachDiscard(models.problem(model.toString))(p => ZIO.fail(AppError.invalid(s"agent 的模型 $model 用不了：$p")))
+      (model, whose) <- i.model match
+                          case Some(m) => ZIO.succeed(m -> "会话指定的")
+                          case None    => ZIO.fromEither(ModelRef.parse(r.profile.model)).mapBoth(AppError.invalid, _ -> "agent 的")
+      _     <- ZIO.foreachDiscard(models.problem(model.toString))(p => ZIO.fail(AppError.invalid(s"${whose}模型 $model 用不了：$p")))
       ws    <- paths.ensureWorkspace(i.agent)
       builtin <- ports.tools.map(_.filter(t => r.tools(t.spec.name)))
       conn    <- connectMcp(i, r, ws)
@@ -183,3 +185,10 @@ private[sessions] final case class Shown(run: RunId, slot: Slot)
 
 private[sessions] object Requests:
   val layer: URLayer[Kernel & Files & Resources & Models & McpConnector & Vault & ResourcePaths, Requests] = ZLayer.derive[Requests]
+
+  /** 建会话时指定的模型（用户新建、委派开 thread）：空白等于没给；给了就要是配置里有的服务商。 */
+  def pin(models: Models, raw: Option[String]): IO[AppError, Option[ModelRef]] =
+    ZIO.foreach(raw.map(_.trim).filter(_.nonEmpty)) { m =>
+      ZIO.foreachDiscard(models.problem(m))(p => ZIO.fail(AppError.invalid(s"模型 $m 用不了：$p"))) *>
+        ZIO.fromEither(ModelRef.parse(m)).mapError(AppError.invalid)
+    }

@@ -161,7 +161,7 @@ object Assembly:
     ).routes ++
       VaultHttp(env.get[Grants], env.get[AssetStore]).routes ++
       ModelsHttp.routes(env.get[Models], opt.transcriber) ++
-      SessionsHttp(env.get[Sessions], env.get[SessionConsole], env.get[Files], env.get[Agents]).routes ++
+      SessionsHttp(env.get[Sessions], env.get[SessionConsole], env.get[Files], env.get[Agents], env.get[Models]).routes ++
       WorkspaceHttp(env.get[Browse], env.get[Jobs], env.get[Pages], env.get[ScriptGrants]).routes ++
       NotificationsHttp(env.get[Notifications]).routes ++
       BoardHttp(env.get[Board]).routes ++

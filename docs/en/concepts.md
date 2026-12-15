@@ -77,6 +77,7 @@ the exit code and the last lines come back to the session as an event. Jobs can 
 `delegate_task` hands work to an agent in a named **thread** (the same agent and thread name continue the same conversation).
 By default the answer goes straight to you; with `report_back` it comes back to the delegating session as an event.
 `ask_agent` waits for the answer and returns it as the tool result. An agent can delegate to itself to run a side task in parallel.
+Both accept `model` to pick the model of a new thread (e.g. several threads, one model each, cross-reviewing the same change); the new-session page can also "pick a model". The model is fixed when the session is created; without one the session follows the agent's configuration.
 
 ## Issue board
 

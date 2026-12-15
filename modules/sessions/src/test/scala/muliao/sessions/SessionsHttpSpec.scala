@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
+import muliao.models.llm.Models
 import muliao.platform.events.ChangeBus
 import muliao.platform.server.{Auth, HttpServer, ServerSettings}
 import muliao.resources.agents.Agents
@@ -41,7 +42,7 @@ object SessionsHttpSpec extends ZIOSpecDefault:
       finally lines.close()
     }
 
-  private def server: ZIO[Scope & Sessions & SessionConsole & Files & Agents & ChangeBus, Throwable, Client] =
+  private def server: ZIO[Scope & Sessions & SessionConsole & Files & Agents & Models & ChangeBus, Throwable, Client] =
     for
       http     <- ZLayer.derive[SessionsHttp].build.map(_.get[SessionsHttp])
       bus      <- ZIO.service[ChangeBus]
@@ -84,7 +85,7 @@ object SessionsHttpSpec extends ZIOSpecDefault:
                    usage <- c.call("GET", "/api/usage?from=0&to=99999999999999")
                    del   <- c.call("DELETE", s"/api/sessions/${id.value}")
                    gone  <- c.call("GET", s"/api/sessions/${id.value}")
-                 yield (file, items, dl, ls, hit, miss, ev, busy, st, det, usage, del, gone)).provideSomeEnvironment[Scope](_ ++ env)
+                 yield (file, items, dl, ls, hit, miss, ev, busy, st, det, usage, del, gone)).provideSomeEnvironment[Scope](_ ++ env ++ ZEnvironment[Models](m))
                ))
         (file, items, dl, ls, hit, miss, ev, busy, st, det, usage, del, gone) = out
         reqs <- m.requests
@@ -111,6 +112,35 @@ object SessionsHttpSpec extends ZIOSpecDefault:
           lines.head.agentName == "alice",
           del.status == 204,
           gone.status == 404
+        )
+    },
+    test("新建会话时指定模型：用它跑、列表里带着；配置里没有的服务商被拒（#2031）") {
+      for
+        d <- dirs
+        m <- fakeModels(_ => Script.Say(List(text("好"))))
+        p <- probe
+        out <- ZIO.scoped(layer(d, m).build.flatMap(env =>
+                 (for
+                   _     <- start(p)
+                   alice <- agent("alice")
+                   c     <- server
+                   mk    <- c.call("POST", "/api/sessions", Some(NewSession(alice, "审一下", model = Some(" fake:other ")).toJson))
+                   id     = mk.body.fromJson[Created].toOption.get.id
+                   _     <- idle(id)
+                   tl    <- c.call("GET", s"/api/sessions/${id.value}/timeline")
+                   ls    <- c.call("GET", "/api/sessions")
+                   bad   <- c.call("POST", "/api/sessions", Some(NewSession(alice, "审一下", model = Some("nope:x")).toJson))
+                 yield (tl, ls, bad)).provideSomeEnvironment[Scope](_ ++ env ++ ZEnvironment[Models](m))
+               ))
+        (tl, ls, bad) = out
+      yield
+        val models = tl.body.fromJson[List[TimelineItem]].toOption.get.map(_.entry).collect { case EntryView.Reply(_, m, _, _) => m }
+        val page   = ls.body.fromJson[SessionPage].toOption.get
+        assertTrue(
+          models == List("fake:other"),
+          page.items.map(_.model) == List(Some("fake:other")),
+          bad.status == 400,
+          bad.body.contains("nope:x")
         )
     }
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(60.seconds)

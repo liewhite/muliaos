@@ -288,6 +288,7 @@ object SessionView:
           div(
             cls := "flex items-center justify-center gap-2",
             child <-- d.map(x => Ui.appLink(Route.agent(x.summary.agent).url)(Ui.chip(x.summary.agentName, Tone.Accent)())),
+            child.maybe <-- d.map(_.summary.model.map(m => Ui.chip(Format.modelLabel(m), look = ChipLook.Secondary)(title := "建会话时指定的模型"))),
             span(cls := "text-xs text-muted", child.text <-- d.map(x => Format.time(x.summary.createdAt)))
           ),
           child.maybe <-- d.map(x =>

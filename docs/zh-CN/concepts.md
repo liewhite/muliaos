@@ -63,6 +63,7 @@ agent 只拿到权限允许的工具。工具列表只由权限和配置的 MCP 
 
 `delegate_task` 把活交给某个 agent 的具名 **thread**（同一 agent、同名 thread 就是续聊）。默认回答直接推给你；带 `report_back` 时回答作为事件交回发起的会话。
 `ask_agent` 等对方回答，作为工具结果返回。agent 也可以委派给自己，并行做旁支任务。
+两者都可带 `model` 指定新 thread 用的模型（如开几个 thread、各用一个模型交叉审查同一份改动）；新会话页也能「指定模型」。模型在会话建好时定死，不指定就跟 agent 的配置走。
 
 ## issue 看板
 

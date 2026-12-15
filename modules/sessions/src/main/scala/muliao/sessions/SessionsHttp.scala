@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
+import muliao.models.llm.Models
 import muliao.platform.AppError
 import muliao.platform.server.{Endpoints, Route}
 import muliao.resources.agents.Agents
@@ -11,7 +12,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 /** 本领域的 HTTP 接口：会话列表与搜索、详情、时间线、实时事件、发消息、上传下载附件、停止、重试、压缩、删除、已读、答复、用量。 */
-final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files: Files, agents: Agents):
+final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files: Files, agents: Agents, models: Models):
   import Endpoints.*
 
   private def view(e: LiveEvent, d: Timeline.Shows): LiveView = e match
@@ -32,9 +33,10 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
 
   private def create(req: NewSession): IO[AppError, Created] =
     for
-      _ <- agents.requireActive(req.agent)
+      _     <- agents.requireActive(req.agent)
+      model <- Requests.pin(models, req.model)
       d <- sessions
-             .deliver(Address.Fresh(req.agent, Origin.User, Titles.of(req.text)), Letter(Source.User, req.text, Chunk.fromIterable(req.files), Some(ReplyTo.User)))
+             .deliver(Address.Fresh(req.agent, Origin.User, Titles.of(req.text), model), Letter(Source.User, req.text, Chunk.fromIterable(req.files), Some(ReplyTo.User)))
              .someOrFail(AppError.Internal("新建会话失败"))
     yield Created(d.session)
 

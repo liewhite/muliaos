@@ -129,7 +129,9 @@ final case class SessionSummary(
     state: WorkState,
     unread: Boolean,
     createdAt: Long,
-    updatedAt: Long
+    updatedAt: Long,
+    /** 建会话时指定的模型 `<服务商>:<模型名>`；没指定（跟 agent 配置走）为空 */
+    model: Option[String] = None
 ) derives JsonCodec, Schema
 
 /** 一页会话；`next` 是取下一页时的 `before`。运行中、等待中的总在第一页最前。 */
@@ -137,7 +139,8 @@ final case class SessionPage(items: List[SessionSummary], next: Option[Long]) de
 
 final case class FileView(id: FileId, name: String, mediaType: String, size: Long) derives JsonCodec, Schema
 
-final case class NewSession(agent: AgentId, text: String, files: List[FileId] = Nil) derives JsonCodec, Schema
+/** `model`：这个会话用的模型 `<服务商>:<模型名>`，建好后不变；不给就跟 agent 配置走。 */
+final case class NewSession(agent: AgentId, text: String, files: List[FileId] = Nil, model: Option[String] = None) derives JsonCodec, Schema
 
 final case class MessageIn(text: String, files: List[FileId] = Nil) derives JsonCodec, Schema
 

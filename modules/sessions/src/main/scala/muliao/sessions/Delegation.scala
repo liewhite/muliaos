@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
+import muliao.models.llm.ModelRef
 import muliao.platform.AppError
 import muliao.platform.db.Tx
 import muliao.resources.agents.{AgentRecord, Agents}
@@ -28,31 +29,40 @@ final case class ThreadView(thread: ThreadName, agent: String, session: SessionI
 private[sessions] final case class Delegations(kernel: Kernel, mailbox: Mailbox, waits: Waits, states: States, doorbell: Doorbell, agents: Agents):
   import kernel.*
 
-  private def address(requester: RunContext, target: AgentRecord, name: ThreadName): Address = Address.ThreadOf(requester.session, target.id, name)
+  private def address(requester: RunContext, target: AgentRecord, name: ThreadName, model: Option[ModelRef]): Address =
+    Address.ThreadOf(requester.session, target.id, name, model)
 
   private def source(requester: RunContext): Source = Source.Delegation(requester.session, requester.agentName)
 
-  /** 交给 `target` 的 thread `name`，回答推送给用户、不回给发起方。返回 thread 会话。 */
-  def notifyUser(requester: RunContext, target: AgentRecord, name: ThreadName, task: String): IO[AppError, SessionId] =
+  /** 交给 `target` 的 thread `name`，回答推送给用户、不回给发起方。`model` 只在新开 thread 时定死。返回 thread 会话。 */
+  def notifyUser(requester: RunContext, target: AgentRecord, name: ThreadName, task: String, model: Option[ModelRef]): IO[AppError, SessionId] =
     for
       _ <- agents.requireActive(target.id)
       t <- now
       d <- db.write(
              mailbox
-               .deliverTx(address(requester, target, name), Letter(source(requester), task, replyTo = Some(ReplyTo.User)), None, t)
+               .deliverTx(address(requester, target, name, model), Letter(source(requester), task, replyTo = Some(ReplyTo.User)), None, t)
                .someOrFail(AppError.Internal("投递委派失败"))
            )
       _ <- doorbell.ring(d.session)
     yield d.session
 
-  /** 交给 `target` 的 thread `name`，结局按 `mode` 交回发起方；`Report` 时发起会话因此等待中（`heartbeat` 给出时定期投检查）。 */
-  def track(requester: RunContext, target: AgentRecord, name: ThreadName, task: String, mode: TrackedMode, heartbeat: Option[Duration]): IO[AppError, Tracked] =
+  /** 交给 `target` 的 thread `name`，结局按 `mode` 交回发起方；`Report` 时发起会话因此等待中（`heartbeat` 给出时定期投检查）。`model` 同 [[notifyUser]]。 */
+  def track(
+      requester: RunContext,
+      target: AgentRecord,
+      name: ThreadName,
+      task: String,
+      mode: TrackedMode,
+      heartbeat: Option[Duration],
+      model: Option[ModelRef]
+  ): IO[AppError, Tracked] =
     for
       _ <- agents.requireActive(target.id)
       t <- now
       tracked <- db.write(
                    for
-                     at <- mailbox.locateTx(address(requester, target, name), source(requester), t)
+                     at <- mailbox.locateTx(address(requester, target, name, model), source(requester), t)
                      d  <- Repo.insertDelegation(DelegationRow(DelegationId.wrap(0L), requester.session, at.row.id, mode, None, None, false, None, t))
                      _  <- mailbox.enqueueTx(at.row, Letter(source(requester), task, replyTo = Some(ReplyTo.Delegation(d))), None, t)
                      _ <- mode match

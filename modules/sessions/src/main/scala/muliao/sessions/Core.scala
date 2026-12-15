@@ -1,7 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
-import muliao.models.llm.ReplyBuilder
+import muliao.models.llm.{ModelRef, ReplyBuilder}
 import muliao.platform.{AppError, GeneralSettings}
 import muliao.platform.db.{Database, Read, Tx, TxHooks}
 import muliao.platform.events.ChangeBus
@@ -21,7 +21,9 @@ final case class SessionInfo(
     /** 运行做完了、还没收尾（见 [[Delegations.settleTx]]） */
     settleDue: Boolean,
     createdAt: Long,
-    updatedAt: Long
+    updatedAt: Long,
+    /** 建会话时指定的模型（建好后不变）；没有就每次运行跟 agent 配置走 */
+    model: Option[ModelRef]
 ):
   def userWaiting: Boolean = pendingReply.contains(ReplyTo.User)
 
@@ -30,7 +32,8 @@ private[sessions] object SessionInfo:
     for
       origin  <- ZIO.fromEither(origin(r)).mapError(e => AppError.Internal(s"会话 ${r.id.value} 的来源记录坏了：$e"))
       pending <- Decode.replyTos(r.pendingReply)
-    yield SessionInfo(r.id, r.agentId, origin, r.title, pending, r.settleDue, r.createdAt, r.updatedAt)
+      model   <- ZIO.foreach(r.model)(m => ZIO.fromEither(ModelRef.parse(m)).mapError(e => AppError.Internal(s"会话 ${r.id.value} 记的模型坏了：$e")))
+    yield SessionInfo(r.id, r.agentId, origin, r.title, pending, r.settleDue, r.createdAt, r.updatedAt, model)
 
   /** 从库里的种类、引用（触发器名 / issue 号 / thread 名）、发起会话还原来源。 */
   private def origin(r: SessionRow): Either[String, Origin] = (r.origin, r.originRef) match
@@ -40,13 +43,13 @@ private[sessions] object SessionInfo:
     case (OriginKind.Thread, Some(n))  => ThreadName.make(n).map(Origin.Thread(r.parentId, _))
     case (k, None)                     => Left(s"${k.label} 没有引用")
 
-  def row(id: SessionId, agent: AgentId, origin: Origin, title: String, now: Long): SessionRow =
+  def row(id: SessionId, agent: AgentId, origin: Origin, title: String, model: Option[ModelRef], now: Long): SessionRow =
     val (ref, parent) = origin match
       case Origin.User         => (None, None)
       case Origin.Trigger(n)   => (Some(n.value), None)
       case Origin.Issue(i)     => (Some(i.value.toString), None)
       case Origin.Thread(p, n) => (Some(n.value), p)
-    SessionRow(id, agent, origin.kind, ref, parent, title, "[]", false, now, now)
+    SessionRow(id, agent, origin.kind, ref, parent, title, "[]", false, now, now, model.map(_.toString))
 
 /** 本领域各部分共用的底子：库、「数据变了」广播、实时事件、接进来的东西、配置，以及读会话基本信息。 */
 private[sessions] final case class Kernel(db: Database, bus: ChangeBus, live: LiveHub, ports: Ports, settings: SessionSettings, general: GeneralSettings):

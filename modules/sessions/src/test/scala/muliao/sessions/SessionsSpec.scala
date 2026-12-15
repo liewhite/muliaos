@@ -293,6 +293,43 @@ object SessionsSpec extends ZIOSpecDefault:
         )
       }
     },
+    test("会话级模型：委派开 thread 时定死模型，同名 thread 换模型被拒，配置里没有的服务商被拒（#2031）") {
+      fresh { req =>
+        val last = lastUserText(req)
+        def delegate(id: String, model: String) =
+          Script.Say(List(call(id, "delegate_task", s"""{"agent":"bob","task":"审一下","thread":"r1","model":"$model"}""")))
+        if isAgent(req, "bob") then Script.Say(List(text("bob 审完")))
+        else if last == "开" then delegate("m1", "fake:other")
+        else if last == "换" then delegate("m2", "fake:third")
+        else if last == "坏" then delegate("m3", "nope:x")
+        else Script.Say(List(text("好")))
+      } { (_, _, _) =>
+        for
+          alice <- agent("alice")
+          _     <- agent("bob")
+          id    <- userSession(alice, "开")
+          r1    <- eventually("thread r1")(console.flatMap(_.list(None, None, None, 50)))(_.items.exists(threadName(_).contains("r1")))
+                     .map(_.items.find(threadName(_).contains("r1")).get)
+          _     <- idle(r1.id) *> idle(id)
+          tlR1  <- timeline(r1.id)
+          tlOwn <- timeline(id)
+          _     <- say(id, "换") *> idle(id)
+          _     <- say(id, "坏") *> idle(id)
+          calls <- timeline(id).map(_.flatMap(_.parts.flatMap(_.call)))
+          sumOwn <- console.flatMap(_.detail(id)).map(_.summary)
+        yield
+          def replyModels(tl: List[TimelineItem]) = tl.map(_.entry).collect { case EntryView.Reply(_, m, _, _) => m }.distinct
+          assertTrue(
+            r1.model.contains("fake:other"),
+            replyModels(tlR1) == List("fake:other"),
+            replyModels(tlOwn) == List("fake:m"),
+            sumOwn.model.isEmpty,
+            calls.size == 3,
+            calls(1).result.exists(r => r.isError && r.text.contains("fake:third") && r.text.contains("换个 thread 名")),
+            calls(2).result.exists(r => r.isError && r.text.contains("nope:x"))
+          )
+      }
+    },
     test("停止：保存已生成的部分，逐层停下 thread，丢弃排队的信") {
       fresh { req =>
         if isAgent(req, "bob") then Script.Hang(List(text("bob 想到一半")))

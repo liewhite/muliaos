@@ -37,7 +37,7 @@ object SessionList:
     case WorkState.Waiting => "border-l-4 border-accent/40"
     case WorkState.Idle    => ""
 
-  /** 一张会话卡片；`withAgent` 时（置顶区）带上 agent 名与它现在配置的模型。 */
+  /** 一张会话卡片；`withAgent` 时（置顶区）带上 agent 名与它现在配置的模型；会话指定了模型的显示指定的。 */
   private def card(id: SessionId, s: Signal[SessionSummary], withAgent: Boolean, models: Signal[Map[AgentId, String]]): HtmlElement =
     Ui.linkCard(Route.session(id).url, Router.location.map(_.route.contains(Route.session(id))))(
       cls <-- s.map(x => stateCard(x.state)),
@@ -59,7 +59,9 @@ object SessionList:
           div(
             cls := "mt-1 flex flex-wrap gap-1.5",
             children <-- s.combineWith(models).map { (x, ms) =>
-              (Option.when(withAgent)(x.agentName).toList ++ Option.when(withAgent)(ms.get(x.agent)).flatten.toList ++ List(originTag(x.origin.kind)))
+              // 会话指定了模型就总显示它；没指定的只在置顶区显示 agent 现在配置的
+              val model = x.model.map(Format.modelName).orElse(Option.when(withAgent)(ms.get(x.agent)).flatten)
+              (Option.when(withAgent)(x.agentName).toList ++ model.toList ++ List(originTag(x.origin.kind)))
                 .map(t => Ui.chip(t, look = ChipLook.Secondary)()) ++
                 (x.state match
                   case WorkState.Running => List(Ui.chip("运行中", Tone.Accent)())

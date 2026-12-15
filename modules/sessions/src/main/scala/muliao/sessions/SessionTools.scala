@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.{AgentName, SessionId, ThreadName, WorkState}
+import muliao.models.llm.Models
 import muliao.resources.agents.Agents
 import muliao.platform.AppError
 import muliao.toolkit.*
@@ -32,19 +33,24 @@ private[sessions] object SessionTools:
   final case class AskUserIn(@description("1–4 个问题，一次问完") questions: List[QuestionIn])
   given Schema[AskUserIn] = DeriveSchema.gen[AskUserIn]
 
+  private inline val ModelParam =
+    "这个 thread 用的模型 `<服务商>:<模型名>`（如让几个模型各开一个 thread 交叉审查）；只在新开 thread 时定，之后不变，同名 thread 已用别的模型开过会报错；不给就跟对方 agent 的配置走"
+
   final case class DelegateIn(
       @description("目标 agent 名（list_agents 查）；可以是你自己：开一个新的你做旁支任务") agent: AgentName,
       @description("自成一体的任务说明：对方只看得到这个 thread 里的内容") task: String,
       @description("thread 名，如 weekly-report；同一个 agent 同名即续聊（带着之前的上下文），不相关的事用新名字") thread: ThreadName,
       @fieldName("report_back") @description("true：回答作为事件交回你这里（期间你处于等待中）；false：回答直接推送给用户，不回给你") reportBack: Boolean = false,
-      @fieldName("heartbeat_seconds") @description("仅 report_back：每隔多少秒给你投一条它在做什么的检查（不填不检查）") heartbeatSeconds: Option[Double] = None
+      @fieldName("heartbeat_seconds") @description("仅 report_back：每隔多少秒给你投一条它在做什么的检查（不填不检查）") heartbeatSeconds: Option[Double] = None,
+      @description(ModelParam) model: Option[String] = None
   )
   given Schema[DelegateIn] = DeriveSchema.gen[DelegateIn]
 
   final case class AskAgentIn(
       @description("目标 agent 名；可以是你自己") agent: AgentName,
       @description("自成一体的请求：对方只看得到这个 thread 里的内容") message: String,
-      @description("thread 名；同名续聊") thread: ThreadName
+      @description("thread 名；同名续聊") thread: ThreadName,
+      @description(ModelParam) model: Option[String] = None
   )
   given Schema[AskAgentIn] = DeriveSchema.gen[AskAgentIn]
 
@@ -116,7 +122,15 @@ private[sessions] object SessionTools:
   /** 本领域工具的静态定义（进全部内置工具目录）。 */
   val specs: List[ToolSpec] = List(AskUserDef, DelegateTaskDef, AskAgentDef, ListThreadsDef, StopThreadDef, WakeMeDef).map(_.spec)
 
-  def all(delegations: Delegations, control: Control, waits: Waits, states: States, agents: Agents, zone: java.time.ZoneId): List[Tool[RunContext, Pause]] =
+  def all(
+      delegations: Delegations,
+      control: Control,
+      waits: Waits,
+      states: States,
+      agents: Agents,
+      models: Models,
+      zone: java.time.ZoneId
+  ): List[Tool[RunContext, Pause]] =
 
     val askUser = AskUserDef { (in, ctx) =>
       val bad =
@@ -138,10 +152,11 @@ private[sessions] object SessionTools:
       val name = in.thread
       for
         target <- agents.resolve(in.agent.value).mapError(fail)
+        model  <- Requests.pin(models, in.model).mapError(fail)
         hb      = in.heartbeatSeconds.map(s => Duration.fromMillis((s * 1000).toLong.max(1000)))
         done    = (thread: SessionId, back: String) => s"已交给 ${target.name.value} 的 thread「${name.value}」（会话 ${thread.value}）。$back"
-        text <- (if in.reportBack then delegations.track(ctx, target, name, in.task, TrackedMode.Report, hb).map(t => done(t.thread, "回答会作为事件交回这里。"))
-                 else delegations.notifyUser(ctx, target, name, in.task).map(done(_, "回答会推送给用户，不回给你。"))).mapError(fail)
+        text <- (if in.reportBack then delegations.track(ctx, target, name, in.task, TrackedMode.Report, hb, model).map(t => done(t.thread, "回答会作为事件交回这里。"))
+                 else delegations.notifyUser(ctx, target, name, in.task, model).map(done(_, "回答会推送给用户，不回给你。"))).mapError(fail)
       yield ToolOutcome.text(text)
     }
 
@@ -149,7 +164,8 @@ private[sessions] object SessionTools:
       val name = in.thread
       for
         target <- agents.resolve(in.agent.value).mapError(fail)
-        out    <- delegations.track(ctx, target, name, in.message, TrackedMode.Ask, None).mapError(fail)
+        model  <- Requests.pin(models, in.model).mapError(fail)
+        out    <- delegations.track(ctx, target, name, in.message, TrackedMode.Ask, None, model).mapError(fail)
       yield ToolOutcome.Suspended(Pause.AwaitThread(out.delegation, name, target.name))
     }
 

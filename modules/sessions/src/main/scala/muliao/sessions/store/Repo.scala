@@ -18,7 +18,8 @@ final case class SessionRow(
     pendingReply: String,
     settleDue: Boolean,
     createdAt: Long,
-    updatedAt: Long
+    updatedAt: Long,
+    model: Option[String]
 )
 
 final case class InboxRow(id: Long, sessionId: SessionId, letter: String, dedupeKey: Option[String], createdAt: Long)

@@ -1,6 +1,7 @@
 package muliao.sessions
 
 import muliao.contract.*
+import muliao.models.llm.ModelRef
 import muliao.platform.AppError
 import muliao.platform.db.Tx
 import muliao.resources.agents.Agents
@@ -38,10 +39,10 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
 
   private def requireActive(to: Address): IO[AppError, Unit] =
     val agent = to match
-      case Address.To(id)            => info(id).map(_.agent)
-      case Address.Fresh(a, _, _)    => ZIO.succeed(a)
-      case Address.IssueOf(a, _, _)  => ZIO.succeed(a)
-      case Address.ThreadOf(_, a, _) => ZIO.succeed(a)
+      case Address.To(id)               => info(id).map(_.agent)
+      case Address.Fresh(a, _, _, _)    => ZIO.succeed(a)
+      case Address.IssueOf(a, _, _)     => ZIO.succeed(a)
+      case Address.ThreadOf(_, a, _, _) => ZIO.succeed(a)
     agent.flatMap(agents.requireActive).unit
 
   /** 在写事务里投信（和别的写一起提交时用）。不按门铃：调用方提交后自己按。 */
@@ -61,26 +62,31 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
 
   /** 找到或新开目标会话，并检查这个来源能不能往里写。 */
   def locateTx(to: Address, source: Source, t: Long): Tx[Located] =
-    def fresh(agent: AgentId, origin: Origin, title: String): Tx[Located] =
-      val row = SessionInfo.row(Ids.session, agent, origin, title, t)
+    def fresh(agent: AgentId, origin: Origin, title: String, model: Option[ModelRef]): Tx[Located] =
+      val row = SessionInfo.row(Ids.session, agent, origin, title, model, t)
       Repo.insertSession(row).as(Located(row, created = true))
     def existing(row: SessionRow): Tx[Located] =
       SessionInfo.decode(row).flatMap(i => ZIO.fromEither(Source.mayWrite(source, i.origin)).mapError(AppError.forbidden)).as(Located(row, created = false))
     to match
       case Address.To(id) =>
         Repo.session(id).someOrFail(AppError.notFound(s"会话 ${id.value} 不存在（可能已删除）")).flatMap(existing)
-      case Address.Fresh(agent, origin, title) => fresh(agent, origin, title)
+      case Address.Fresh(agent, origin, title, model) => fresh(agent, origin, title, model)
       case Address.IssueOf(agent, issue, title) =>
         Repo.issueSession(agent, issue).flatMap {
           case Some(row) => existing(row)
-          case None      => fresh(agent, Origin.Issue(issue), title)
+          case None      => fresh(agent, Origin.Issue(issue), title, None)
         }
-      case Address.ThreadOf(requester, agent, name) =>
+      case Address.ThreadOf(requester, agent, name, model) =>
         Repo.session(requester).someOrFail(AppError.notFound(s"发起会话 ${requester.value} 不存在")) *>
           Repo.thread(requester, agent, name).flatMap {
-            case Some(row) => existing(row)
-            case None      => fresh(agent, Origin.Thread(Some(requester), name), name.value)
+            case Some(row) => ZIO.foreachDiscard(model.filterNot(m => row.model.contains(m.toString)))(m => ZIO.fail(modelTaken(name, row, m))) *> existing(row)
+            case None      => fresh(agent, Origin.Thread(Some(requester), name), name.value, model)
           }
+
+  /** 同名 thread 已按别的模型开过：模型建好后不变，要换模型就换 thread 名。 */
+  private def modelTaken(name: ThreadName, row: SessionRow, wanted: ModelRef): AppError =
+    val now = row.model.getOrElse("agent 配置的模型")
+    AppError.conflict(s"thread「${name.value}」已经开过，用的是 $now；模型只在新开 thread 时定，要用 $wanted 就换个 thread 名")
 
   /** 把排队的信取进时间线（下一次请求模型前），并记下回答去向。返回取进来的信。 */
   def takeMail(id: SessionId, run: RunId, t: Long): Tx[List[Letter]] =
