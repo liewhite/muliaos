@@ -54,16 +54,21 @@ final class TranscriptView:
       extra = "self-stretch"
     )(ToolDetail.view(c))
 
+  /** 开出的 thread：一行小卡片，状态、thread 名、agent、模型（指定的高亮，没指定的是 agent 现在配置的）、时间；窄屏只留状态、名字和模型。 */
   private def threadLink(t: SessionSummary): HtmlElement =
     Ui.appLink(Route.session(t.id).url)(
-      cls := "flex items-center gap-2 self-start rounded-lg px-2 py-1 text-sm hover:bg-surface-hover",
-      Icon("GitBranch", "size-3.5 shrink-0 text-muted"),
-      span(cls := "truncate font-medium", t.origin match
+      cls := "flex max-w-full min-w-0 items-center gap-2 self-start rounded-lg border border-separator px-2.5 py-1 text-sm hover:bg-surface-hover",
+      t.state match
+        case WorkState.Running => Ui.spinner("spinner--sm spinner--accent")
+        case WorkState.Waiting => span(aria.label := "等待中", Icon("Hourglass", "size-3.5 shrink-0 text-muted"))
+        case WorkState.Idle    => Icon("GitBranch", "size-3.5 shrink-0 text-muted"),
+      span(cls := "min-w-12 truncate font-medium", t.origin match
         case Origin.Thread(_, name) => name.value
         case _                      => "thread"),
-      span(cls := "truncate text-muted", t.agentName),
+      span(cls := "hidden min-w-0 truncate text-muted sm:inline", t.agentName),
+      ModelTag.of(t),
       Option.when(t.unread)(span(cls := "size-2 shrink-0 rounded-full bg-accent", aria.label := "未读")),
-      span(cls := "ml-auto shrink-0 text-xs text-muted", Format.time(t.updatedAt))
+      span(cls := "ml-auto hidden shrink-0 pl-2 text-xs text-muted sm:inline", Format.time(t.updatedAt))
     )
 
   /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。 */

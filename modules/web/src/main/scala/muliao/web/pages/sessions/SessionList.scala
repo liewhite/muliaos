@@ -59,10 +59,11 @@ object SessionList:
           div(
             cls := "mt-1 flex flex-wrap gap-1.5",
             children <-- s.combineWith(models).map { (x, ms) =>
-              // 会话指定了模型就总显示它；没指定的只在置顶区显示 agent 现在配置的
-              val model = x.model.map(Format.modelName).orElse(Option.when(withAgent)(ms.get(x.agent)).flatten)
-              (Option.when(withAgent)(x.agentName).toList ++ model.toList ++ List(originTag(x.origin.kind)))
+              // 会话指定了模型就总显示它（强调色，同 ModelTag）；没指定的只在置顶区显示 agent 现在配置的
+              val agentModel = Option.when(withAgent && x.model.isEmpty)(ms.get(x.agent)).flatten
+              (Option.when(withAgent)(x.agentName).toList ++ agentModel.toList ++ List(originTag(x.origin.kind)))
                 .map(t => Ui.chip(t, look = ChipLook.Secondary)()) ++
+                x.model.map(_ => ModelTag.of(x)).toList ++
                 (x.state match
                   case WorkState.Running => List(Ui.chip("运行中", Tone.Accent)())
                   case WorkState.Waiting => List(Ui.chip("等待中")())
