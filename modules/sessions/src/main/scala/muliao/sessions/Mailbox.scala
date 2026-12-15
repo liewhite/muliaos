@@ -79,13 +79,15 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
       case Address.ThreadOf(requester, agent, name, model) =>
         Repo.session(requester).someOrFail(AppError.notFound(s"发起会话 ${requester.value} 不存在")) *>
           Repo.thread(requester, agent, name).flatMap {
-            case Some(row) => ZIO.foreachDiscard(model.filterNot(m => row.model.contains(m.toString)))(m => ZIO.fail(modelTaken(name, row, m))) *> existing(row)
+            case Some(row) =>
+              SessionInfo.decode(row).flatMap(i => ZIO.foreachDiscard(model.filterNot(m => i.model.contains(m)))(m => ZIO.fail(modelTaken(name, i.model, m)))) *>
+                existing(row)
             case None      => fresh(agent, Origin.Thread(Some(requester), name), name.value, model)
           }
 
   /** 同名 thread 已按别的模型开过：模型建好后不变，要换模型就换 thread 名。 */
-  private def modelTaken(name: ThreadName, row: SessionRow, wanted: ModelRef): AppError =
-    val now = row.model.getOrElse("agent 配置的模型")
+  private def modelTaken(name: ThreadName, current: Option[ModelRef], wanted: ModelRef): AppError =
+    val now = current.fold("agent 配置的模型")(_.toString)
     AppError.conflict(s"thread「${name.value}」已经开过，用的是 $now；模型只在新开 thread 时定，要用 $wanted 就换个 thread 名")
 
   /** 把排队的信取进时间线（下一次请求模型前），并记下回答去向。返回取进来的信。 */
