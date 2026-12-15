@@ -34,7 +34,7 @@ private[sessions] object SessionTools:
   given Schema[AskUserIn] = DeriveSchema.gen[AskUserIn]
 
   private inline val ModelParam =
-    "这个 thread 用的模型 `<服务商>:<模型名>`（如让几个模型各开一个 thread 交叉审查）；只在新开 thread 时定，之后不变，同名 thread 已用别的模型开过会报错；不给就跟对方 agent 的配置走"
+    "这个 thread 用的模型 `<服务商>:<模型名>`（如让几个模型各开一个 thread 交叉审查）；只在新开 thread 时定，之后不变，同名 thread 已用别的模型开过会报错；不给就跟对方 agent 的配置走。不知道确切名字时先随便写一个这家服务商的，写错会报错并列出它的全部模型名"
 
   final case class DelegateIn(
       @description("目标 agent 名（list_agents 查）；可以是你自己：开一个新的你做旁支任务") agent: AgentName,

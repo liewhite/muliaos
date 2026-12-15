@@ -186,9 +186,19 @@ private[sessions] final case class Shown(run: RunId, slot: Slot)
 private[sessions] object Requests:
   val layer: URLayer[Kernel & Files & Resources & Models & McpConnector & Vault & ResourcePaths, Requests] = ZLayer.derive[Requests]
 
-  /** 建会话时指定的模型（用户新建、委派开 thread）：空白等于没给；给了就要是配置里有的服务商。 */
+  /** 建会话时指定的模型（用户新建、委派开 thread）：空白等于没给；给了就要是配置里有的服务商，且模型名在服务商返回的列表里
+    * （模型会话建好后不变，写错要到运行时才 400、还得换 thread 名，所以在这里拦下并列出可用的名字）。
+    * 列表查不到（超时、网络）时只按服务商校验放行，不因此挡住委派。
+    */
   def pin(models: Models, raw: Option[String]): IO[AppError, Option[ModelRef]] =
     ZIO.foreach(raw.map(_.trim).filter(_.nonEmpty)) { m =>
-      ZIO.foreachDiscard(models.problem(m))(p => ZIO.fail(AppError.invalid(s"模型 $m 用不了：$p"))) *>
-        ZIO.fromEither(ModelRef.parse(m)).mapError(AppError.invalid)
+      for
+        _   <- ZIO.foreachDiscard(models.problem(m))(p => ZIO.fail(AppError.invalid(s"模型 $m 用不了：$p")))
+        ref <- ZIO.fromEither(ModelRef.parse(m)).mapError(AppError.invalid)
+        _ <- models.listModels(ref.provider).option.flatMap {
+               case Some(names) if names.nonEmpty && !names.contains(ref.model) =>
+                 ZIO.fail(AppError.invalid(s"服务商 ${ref.provider} 没有模型 ${ref.model}；它的模型有：${names.sorted.mkString("、")}"))
+               case _ => ZIO.unit
+             }
+      yield ref
     }
