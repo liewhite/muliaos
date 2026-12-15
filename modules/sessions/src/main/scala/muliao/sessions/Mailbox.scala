@@ -65,11 +65,15 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
     def fresh(agent: AgentId, origin: Origin, title: String, model: Option[ModelRef]): Tx[Located] =
       val row = SessionInfo.row(Ids.session, agent, origin, title, model, t)
       Repo.insertSession(row).as(Located(row, created = true))
-    def existing(row: SessionRow): Tx[Located] =
-      SessionInfo.decode(row).flatMap(i => ZIO.fromEither(Source.mayWrite(source, i.origin)).mapError(AppError.forbidden)).as(Located(row, created = false))
+    /** 已有的会话：这个来源能往里写，`check` 再对解码后的信息做地址自己的检查。 */
+    def existing(row: SessionRow, check: SessionInfo => IO[AppError, Unit] = _ => ZIO.unit): Tx[Located] =
+      SessionInfo
+        .decode(row)
+        .flatMap(i => ZIO.fromEither(Source.mayWrite(source, i.origin)).mapError(AppError.forbidden) *> check(i))
+        .as(Located(row, created = false))
     to match
       case Address.To(id) =>
-        Repo.session(id).someOrFail(AppError.notFound(s"会话 ${id.value} 不存在（可能已删除）")).flatMap(existing)
+        Repo.session(id).someOrFail(AppError.notFound(s"会话 ${id.value} 不存在（可能已删除）")).flatMap(existing(_))
       case Address.Fresh(agent, origin, title, model) => fresh(agent, origin, title, model)
       case Address.IssueOf(agent, issue, title) =>
         Repo.issueSession(agent, issue).flatMap {
@@ -79,9 +83,7 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
       case Address.ThreadOf(requester, agent, name, model) =>
         Repo.session(requester).someOrFail(AppError.notFound(s"发起会话 ${requester.value} 不存在")) *>
           Repo.thread(requester, agent, name).flatMap {
-            case Some(row) =>
-              SessionInfo.decode(row).flatMap(i => ZIO.foreachDiscard(model.filterNot(m => i.model.contains(m)))(m => ZIO.fail(modelTaken(name, i.model, m)))) *>
-                existing(row)
+            case Some(row) => existing(row, i => ZIO.foreachDiscard(model.filterNot(i.model.contains))(m => ZIO.fail(modelTaken(name, i.model, m))))
             case None      => fresh(agent, Origin.Thread(Some(requester), name), name.value, model)
           }
 

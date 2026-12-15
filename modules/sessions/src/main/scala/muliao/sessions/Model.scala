@@ -66,7 +66,7 @@ enum Address:
   case Fresh(agent: AgentId, origin: Origin.User.type | Origin.Trigger, title: String, model: Option[ModelRef] = None)
   /** 某 agent 处理某 issue 的会话：有就续写，没有就新开 */
   case IssueOf(agent: AgentId, issue: IssueId, title: String)
-  /** 发起会话下某 agent 的某个 thread：有就续聊，没有就新开。`model` 只在新开时定死；已有的 thread 模型不同就拒绝 */
+  /** 发起会话下某 agent 的某个 thread：有就续聊，没有就新开。`model` 只在新开时定死；给了且与已有 thread 的不同就拒绝，没给就沿用原来的 */
   case ThreadOf(requester: SessionId, agent: AgentId, name: ThreadName, model: Option[ModelRef])
 
 /** 某 agent 处理某 issue 的会话。 */
