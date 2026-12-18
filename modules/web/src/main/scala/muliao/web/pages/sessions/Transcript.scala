@@ -39,12 +39,13 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   // 不然转圈的动画每跳都从头开始、展开的详情不停重建（#2162）。
 
   /** 一次调用。详情只在这次调用的数据变了（参数长了、有了结果）时重画，「原文」切换记在页面里。 */
-  private def toolBlock(id: CallId, call: Signal[CallView], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+  private def toolBlock(first: CallView, call: Signal[CallView], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+    val id     = first.id
     val status = call.combineWith(ctx).map((c, x) => toolStatus(c, live, x.runActive)).distinct
     collapsible(
       s"tool:$id",
       Seq[Modifier[HtmlElement]](
-        span(cls := "font-mono text-foreground", child.text <-- call.map(_.name).distinct),
+        span(cls := "font-mono text-foreground", first.name),
         span(
           cls := "ml-auto flex gap-2 whitespace-nowrap text-xs",
           span(cls := "tabular-nums", child.text <-- now.combineWith(call, status).map((n, c, st) => spanLabel(List(c), _ => st == ToolStatus.Running, n).getOrElse("")).distinct),
@@ -57,25 +58,26 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   /** 开出的 thread：一行小卡片，状态、thread 名、agent、模型（指定的高亮，没指定的是 agent 现在配置的）、时间；窄屏只留状态、名字和模型。
     * 卡片按会话编号只建一次，各项随数据单独更新（运行中的 thread 更新时间一直在变，整张重建会让转圈从头开始）。
     */
-  private def threadLink(id: SessionId, t: Signal[SessionSummary]): HtmlElement =
-    Ui.appLink(Route.session(id).url)(
+  private def threadLink(first: SessionSummary, t: Signal[SessionSummary]): HtmlElement =
+    Ui.appLink(Route.session(first.id).url)(
       cls := "flex max-w-full min-w-0 items-center gap-2 self-start rounded-lg border border-separator px-2.5 py-1 text-sm hover:bg-surface-hover",
       child <-- t.map(_.state).distinct.map {
         case WorkState.Running => Ui.spinner("spinner--sm spinner--accent")
         case WorkState.Waiting => span(aria.label := "等待中", Icon("Hourglass", "size-3.5 shrink-0 text-muted"))
         case WorkState.Idle    => Icon("GitBranch", "size-3.5 shrink-0 text-muted")
       },
-      span(cls := "min-w-12 truncate font-medium", child.text <-- t.map(_.origin match
+      // 名字、agent、模型在同一个会话里不变
+      span(cls := "min-w-12 truncate font-medium", first.origin match
         case Origin.Thread(_, name) => name.value
-        case _                      => "thread").distinct),
-      span(cls := "hidden min-w-0 truncate text-muted sm:inline", child.text <-- t.map(_.agentName).distinct),
-      child <-- t.distinctBy(x => (x.model, x.agent)).map(ModelTag.of),
+        case _                      => "thread"),
+      span(cls := "hidden min-w-0 truncate text-muted sm:inline", first.agentName),
+      ModelTag.of(first),
       child.maybe <-- t.map(_.unread).distinct.map(u => Option.when(u)(span(cls := "size-2 shrink-0 rounded-full bg-accent", aria.label := "未读"))),
       span(cls := "ml-auto hidden shrink-0 pl-2 text-xs text-muted sm:inline", child.text <-- t.map(x => Format.time(x.updatedAt)).distinct)
     )
 
   private def threadLinks(threads: Signal[List[SessionSummary]]): Modifier[HtmlElement] =
-    children <-- threads.splitSeq(_.id)(t => threadLink(t.now().id, t))
+    children <-- threads.splitSeq(_.id)(t => threadLink(t.now(), t))
 
   /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。
     * 组内的调用按编号复用（新步骤只加一行），转圈只在「有没有在跑」变了时加上或去掉。
@@ -100,7 +102,7 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
       )(
         div(
           cls := "flex flex-col gap-2",
-          children <-- calls.splitSeq(_.id)(c => toolBlock(c.now().id, c, live, ctx))
+          children <-- calls.splitSeq(_.id)(c => toolBlock(c.now(), c, live, ctx))
         )
       ),
       child.maybe <-- calls.map(_.flatMap(sharedFile)).distinct.map(Attachments.list(_)),
