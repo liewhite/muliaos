@@ -146,7 +146,6 @@ object SessionView:
 
   def view(id: SessionId): HtmlElement =
     val bottom     = new FollowBottom
-    val transcript = new TranscriptView
     val draft      = Var("")
     val uploads    = new Uploads
     val action     = new Action
@@ -188,12 +187,11 @@ object SessionView:
       send(Some(content)).foreach(ok => if !ok then draft.set(content))
     })
 
-    val answer: (Long, CallId, AnswerIn) => Future[Unit] = (entry, call, a) => Http.call(SessionsApi.answer)(CallAnswer(id, entry, call, a))
+    val transcript = new TranscriptView((entry, call, a) => Http.call(SessionsApi.answer)(CallAnswer(id, entry, call, a)))
     val ctx = detail
       .map(_.data)
-      .map(d => (d.flatMap(_.run).exists(_.state == RunState.Running), d.map(_.threads).getOrElse(Nil)))
+      .map(d => TranscriptCtx(id, d.flatMap(_.run).exists(_.state == RunState.Running), d.map(_.threads).getOrElse(Nil)))
       .distinct
-      .map((active, threads) => TranscriptCtx(id, active, threads, answer))
 
     val summary = detail.map(_.data.map(_.summary))
     val parent  = summary.map(_.flatMap(_.origin match
@@ -313,7 +311,7 @@ object SessionView:
                 live = true,
                 ctx
               ),
-              child.maybe <-- t.combineWith(ctx).map((items, c) => transcript.unlinkedThreads(items, c))
+              transcript.unlinkedThreads(t, ctx)
             )
           },
           div(cls := "flex flex-col gap-3", children <-- d.map(_.queued).splitSeq(_.id)(q => transcript.queued(q.now()))),

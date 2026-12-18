@@ -14,19 +14,16 @@ import Model.*
   * @param runActive 最近一次运行还在进行（没有结果的调用是在执行，而不是没做完）
   * @param threads   这个会话开出的 thread（委派），按调用参数里的 agent 与 thread 名对上
   */
-final case class TranscriptCtx(
-    session: SessionId,
-    runActive: Boolean,
-    threads: List[SessionSummary],
-    answer: (Long, CallId, AnswerIn) => Future[Unit]
-):
+final case class TranscriptCtx(session: SessionId, runActive: Boolean, threads: List[SessionSummary]):
   /** 委派调用开出（或续写）的 thread。 */
   def threadOf(c: CallView): Option[SessionSummary] = c.display match
     case Display.Delegate(agent, thread) => threads.find(t => t.origin == Origin.Thread(Some(session), thread) && t.agentName == agent.value)
     case _                               => None
 
-/** 会话时间线怎么画。展开状态按条目的键记在页面里：数据刷新、条目重画都不会把展开的收起来。 */
-final class TranscriptView:
+/** 会话时间线怎么画。展开状态按条目的键记在页面里：数据刷新、条目重画都不会把展开的收起来。
+  * @param answer 答复在等用户的调用（条目号、调用、答复）
+  */
+final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   private val expanded = mutable.Map.empty[String, Var[Boolean]]
   private def open(key: String): Var[Boolean] = expanded.getOrElseUpdate(key, Var(false))
 
@@ -57,22 +54,28 @@ final class TranscriptView:
       extra = "self-stretch"
     )(child <-- call.distinct.map(ToolDetail.view(_, open(s"raw:$id"))))
 
-  /** 开出的 thread：一行小卡片，状态、thread 名、agent、模型（指定的高亮，没指定的是 agent 现在配置的）、时间；窄屏只留状态、名字和模型。 */
-  private def threadLink(t: SessionSummary): HtmlElement =
-    Ui.appLink(Route.session(t.id).url)(
+  /** 开出的 thread：一行小卡片，状态、thread 名、agent、模型（指定的高亮，没指定的是 agent 现在配置的）、时间；窄屏只留状态、名字和模型。
+    * 卡片按会话编号只建一次，各项随数据单独更新（运行中的 thread 更新时间一直在变，整张重建会让转圈从头开始）。
+    */
+  private def threadLink(id: SessionId, t: Signal[SessionSummary]): HtmlElement =
+    Ui.appLink(Route.session(id).url)(
       cls := "flex max-w-full min-w-0 items-center gap-2 self-start rounded-lg border border-separator px-2.5 py-1 text-sm hover:bg-surface-hover",
-      t.state match
+      child <-- t.map(_.state).distinct.map {
         case WorkState.Running => Ui.spinner("spinner--sm spinner--accent")
         case WorkState.Waiting => span(aria.label := "等待中", Icon("Hourglass", "size-3.5 shrink-0 text-muted"))
-        case WorkState.Idle    => Icon("GitBranch", "size-3.5 shrink-0 text-muted"),
-      span(cls := "min-w-12 truncate font-medium", t.origin match
+        case WorkState.Idle    => Icon("GitBranch", "size-3.5 shrink-0 text-muted")
+      },
+      span(cls := "min-w-12 truncate font-medium", child.text <-- t.map(_.origin match
         case Origin.Thread(_, name) => name.value
-        case _                      => "thread"),
-      span(cls := "hidden min-w-0 truncate text-muted sm:inline", t.agentName),
-      ModelTag.of(t),
-      Option.when(t.unread)(span(cls := "size-2 shrink-0 rounded-full bg-accent", aria.label := "未读")),
-      span(cls := "ml-auto hidden shrink-0 pl-2 text-xs text-muted sm:inline", Format.time(t.updatedAt))
+        case _                      => "thread").distinct),
+      span(cls := "hidden min-w-0 truncate text-muted sm:inline", child.text <-- t.map(_.agentName).distinct),
+      child <-- t.distinctBy(x => (x.model, x.agent)).map(ModelTag.of),
+      child.maybe <-- t.map(_.unread).distinct.map(u => Option.when(u)(span(cls := "size-2 shrink-0 rounded-full bg-accent", aria.label := "未读"))),
+      span(cls := "ml-auto hidden shrink-0 pl-2 text-xs text-muted sm:inline", child.text <-- t.map(x => Format.time(x.updatedAt)).distinct)
     )
+
+  private def threadLinks(threads: Signal[List[SessionSummary]]): Modifier[HtmlElement] =
+    children <-- threads.splitSeq(_.id)(t => threadLink(t.now().id, t))
 
   /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。
     * 组内的调用按编号复用（新步骤只加一行），转圈只在「有没有在跑」变了时加上或去掉。
@@ -101,20 +104,20 @@ final class TranscriptView:
         )
       ),
       child.maybe <-- calls.map(_.flatMap(sharedFile)).distinct.map(Attachments.list(_)),
-      children <-- calls.combineWith(ctx).map((cs, x) => cs.flatMap(x.threadOf).distinctBy(_.id)).distinct.map(_.map(threadLink))
+      threadLinks(calls.combineWith(ctx).map((cs, x) => cs.flatMap(x.threadOf).distinctBy(_.id)))
     )
 
   // ---- 提问与批准 ----
 
   /** 在等用户的调用是待办卡片（[[CallAsks]]，与通知页同一个）；答复过的留下结果。 */
-  private def waiting(entry: Long, c: CallView, ctx: TranscriptCtx): Option[HtmlElement] =
-    CallAsks.card(c, Todo.Place.InSession, ctx.answer(entry, c.id, _))
+  private def waiting(entry: Long, c: CallView): Option[HtmlElement] =
+    CallAsks.card(c, Todo.Place.InSession, answer(entry, c.id, _))
 
   private def note(icon: String, text: String): HtmlElement =
     div(cls := "flex items-center gap-1.5 self-start text-xs text-muted", Icon(icon, "size-3.5"), text)
 
-  private def askBlock(entry: Long, c: CallView, ctx: TranscriptCtx): HtmlElement =
-    waiting(entry, c, ctx).getOrElse(
+  private def askBlock(entry: Long, c: CallView): HtmlElement =
+    waiting(entry, c).getOrElse(
       c.result match
         case Some(r) if !r.isError => div(cls := "flex max-w-[88%] flex-col gap-1.5 self-start rounded-2xl border border-dashed border-separator px-3.5 py-2.5 text-sm whitespace-pre-wrap", r.text)
         case Some(r)               => note("CircleHelp", r.text.linesIterator.nextOption().getOrElse("没有回答这些问题"))
@@ -122,8 +125,8 @@ final class TranscriptView:
     )
 
   /** 要批准的调用：在等时是待办卡片；批准或拒绝后显示决定、工具与参数。 */
-  private def approvalBlock(entry: Long, c: CallView, ctx: TranscriptCtx): HtmlElement =
-    waiting(entry, c, ctx).getOrElse {
+  private def approvalBlock(entry: Long, c: CallView): HtmlElement =
+    waiting(entry, c).getOrElse {
       val stateText = c.state match
         case CallState.Approved              => "已批准"
         case CallState.ApprovedAlways        => "已始终允许"
@@ -132,7 +135,7 @@ final class TranscriptView:
       div(
         cls := "flex flex-col gap-2 self-stretch rounded-xl border border-separator bg-surface p-3",
         div(cls := "flex items-center gap-1.5 text-sm", Icon("ShieldCheck", "size-4 shrink-0 text-muted"), span(stateText), span(cls := "font-mono text-muted", c.name)),
-        ToolDetail.view(c)
+        ToolDetail.view(c, open(s"raw:${c.id}"))
       )
     }
 
@@ -163,7 +166,8 @@ final class TranscriptView:
 
   // ---- 一块 ----
 
-  def block(key: String, b: Block, live: Boolean, ctx: TranscriptCtx): HtmlElement = b match
+  /** 一块的样子。只有工具调用组要随会话信息（thread、运行状态）变，所以只有它拿 ctx。 */
+  private def block(key: String, b: Block, live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement = b match
     case Block.Context(text, _) =>
       collapsible(key, span(cls := "truncate", "本次运行的上下文"), lead = Icon("Info", "size-3.5 shrink-0"))(pre(cls := Ui.CodeBlock, text))
     case Block.Letter(f, text, files, _) => userBubble(text, files, fromLabel(f))
@@ -177,9 +181,9 @@ final class TranscriptView:
       )(div(cls := "flex flex-col gap-2", checks.map((t, at) => div(cls := "flex flex-col gap-1", span(cls := "text-xs", Format.time(at)), pre(cls := Ui.CodeBlock, t)))))
     case Block.Assistant(text) =>
       div(cls := "max-w-[88%] self-start rounded-2xl rounded-bl-md bg-surface px-3.5 py-2.5 shadow-sm", Markdown.view(text))
-    case Block.Process(steps)        => process(key, Val(steps), live, Val(ctx))
-    case Block.Ask(c, entry)         => askBlock(entry, c, ctx)
-    case Block.Approval(c, entry)    => approvalBlock(entry, c, ctx)
+    case Block.Process(steps)        => process(key, Val(steps), live, ctx)
+    case Block.Ask(c, entry)         => askBlock(entry, c)
+    case Block.Approval(c, entry)    => approvalBlock(entry, c)
     case Block.Compaction(summary, at) =>
       val o = open(key)
       div(
@@ -221,36 +225,39 @@ final class TranscriptView:
       (s"$keyPrefix$base#$n", b)
     }
 
-  /** 一串块：每块按键复用，块变了只重画这一块（展开状态记在页面里，不丢）。工具调用组（键只由 Process 产生）接着按调用复用，
-    * 其余块只在块本身变了时重画（它们只用 ctx 里不变的 answer，thread 列表、运行状态变了不重画）。
-    */
+  /** 一串块：每块按键和种类复用（展开状态记在页面里，不丢）。工具调用组接着按调用复用，其余块只在块本身变了时重画。 */
   def view(blocks: Signal[List[(String, Block)]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
     div(
       cls := "flex flex-col gap-3",
-      children <-- blocks.combineWith(ctx).map((bs, c) => bs.map((k, b) => (k, b, c))).splitSeq(_._1) { s =>
-        val (key, first, _) = s.now()
+      children <-- blocks.splitSeq((k, b) => (k, b.ordinal)) { s =>
+        val (key, first) = s.now()
         div(
           cls := "flex flex-col",
           first match
-            case Block.Process(_) => process(key, s.map(_._2).map { case Block.Process(st) => st; case _ => Nil }, live, ctx)
-            case _                => child <-- s.distinctBy(_._2).map((k, b, c) => block(k, b, live, c))
+            // 切分的键里带了块的种类，这里的块始终是 Process
+            case Block.Process(_) => process(key, s.map { case (_, Block.Process(st)) => st; case _ => Nil }, live, ctx)
+            case _                => child <-- s.map(_._2).distinct.map(block(key, _, live, ctx))
         )
       }
     )
 
   /** 没有被任何委派调用对上的 thread（如调用在压缩前、或参数对不上），列在最后。 */
-  def unlinkedThreads(items: List[TimelineItem], ctx: TranscriptCtx): Option[HtmlElement] =
-    val calls  = items.flatMap(_.entry match
-      case EntryView.Reply(parts, _, _, _) => parts.collect { case PartView.Call(c) => c }
-      case _                               => Nil
-    )
-    val linked = calls.flatMap(ctx.threadOf).map(_.id).toSet
-    val rest   = ctx.threads.filterNot(t => linked(t.id))
-    Option.when(rest.nonEmpty)(
-      div(
-        cls := "flex flex-col gap-1 rounded-xl border border-dashed border-separator p-3 text-sm",
-        div(cls := "flex items-center gap-1.5 text-muted", Icon("GitBranch", "size-3.5"), "开出的 thread"),
-        rest.map(threadLink)
+  def unlinkedThreads(items: Signal[List[TimelineItem]], ctx: Signal[TranscriptCtx]): Modifier[HtmlElement] =
+    val rest = items.combineWith(ctx).map { (its, x) =>
+      val calls  = its.flatMap(_.entry match
+        case EntryView.Reply(parts, _, _, _) => parts.collect { case PartView.Call(c) => c }
+        case _                               => Nil
+      )
+      val linked = calls.flatMap(x.threadOf).map(_.id).toSet
+      x.threads.filterNot(t => linked(t.id))
+    }
+    child.maybe <-- rest.map(_.nonEmpty).distinct.map(shown =>
+      Option.when(shown)(
+        div(
+          cls := "flex flex-col gap-1 rounded-xl border border-dashed border-separator p-3 text-sm",
+          div(cls := "flex items-center gap-1.5 text-muted", Icon("GitBranch", "size-3.5"), "开出的 thread"),
+          threadLinks(rest)
+        )
       )
     )
 
