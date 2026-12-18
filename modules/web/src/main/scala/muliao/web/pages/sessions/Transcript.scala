@@ -38,21 +38,24 @@ final class TranscriptView:
     Fold.dashed(open(key), title, lead, extra)(body)
 
   // ---- 工具调用 ----
+  // 运行中的数据变得很频繁（流式参数每个字一跳、每秒计时、详情重拉）：外壳按调用编号只建一次，变了的只改文字或只重画详情，
+  // 不然转圈的动画每跳都从头开始、展开的详情不停重建（#2162）。
 
-  private def toolBlock(c: CallView, live: Boolean, ctx: TranscriptCtx): HtmlElement =
-    val running = (x: CallView) => toolStatus(x, live, ctx.runActive) == ToolStatus.Running
+  /** 一次调用。详情只在这次调用的数据变了（参数长了、有了结果）时重画，「原文」切换记在页面里。 */
+  private def toolBlock(id: CallId, call: Signal[CallView], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+    val status = call.combineWith(ctx).map((c, x) => toolStatus(c, live, x.runActive)).distinct
     collapsible(
-      s"tool:${c.id}",
+      s"tool:$id",
       Seq[Modifier[HtmlElement]](
-        span(cls := "font-mono text-foreground", c.name),
+        span(cls := "font-mono text-foreground", child.text <-- call.map(_.name).distinct),
         span(
           cls := "ml-auto flex gap-2 whitespace-nowrap text-xs",
-          span(cls := "tabular-nums", child.text <-- now.map(n => spanLabel(List(c), running, n).getOrElse(""))),
-          span(toolStatus(c, live, ctx.runActive).label)
+          span(cls := "tabular-nums", child.text <-- now.combineWith(call, status).map((n, c, st) => spanLabel(List(c), _ => st == ToolStatus.Running, n).getOrElse("")).distinct),
+          span(child.text <-- status.map(_.label))
         )
       ),
       extra = "self-stretch"
-    )(ToolDetail.view(c))
+    )(child <-- call.distinct.map(ToolDetail.view(_, open(s"raw:$id"))))
 
   /** 开出的 thread：一行小卡片，状态、thread 名、agent、模型（指定的高亮，没指定的是 agent 现在配置的）、时间；窄屏只留状态、名字和模型。 */
   private def threadLink(t: SessionSummary): HtmlElement =
@@ -71,32 +74,34 @@ final class TranscriptView:
       span(cls := "ml-auto hidden shrink-0 pl-2 text-xs text-muted sm:inline", Format.time(t.updatedAt))
     )
 
-  /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。 */
-  private def process(key: String, steps: List[Step], live: Boolean, ctx: TranscriptCtx): HtmlElement =
-    val calls         = steps.map(_.call)
-    val (running, st) = stepsStatus(steps, live, ctx.runActive)
-    val isRunning     = (x: CallView) => toolStatus(x, live, ctx.runActive) == ToolStatus.Running
+  /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。
+    * 组内的调用按编号复用（新步骤只加一行），转圈只在「有没有在跑」变了时加上或去掉。
+    */
+  private def process(key: String, steps: Signal[List[Step]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+    val calls     = steps.map(_.map(_.call))
+    val status    = steps.combineWith(ctx).map((s, x) => stepsStatus(s, live, x.runActive)).distinct
+    val isRunning = (x: TranscriptCtx) => (c: CallView) => toolStatus(c, live, x.runActive) == ToolStatus.Running
     div(
       cls := "flex flex-col gap-1.5 self-stretch",
       collapsible(
         key,
         Seq[Modifier[HtmlElement]](
-          running.map(_ => Ui.spinner("spinner--sm spinner--accent")),
-          span(cls := "text-foreground", stepsLabel(steps)),
+          child.maybe <-- status.map(_._1.isDefined).distinct.map(r => Option.when(r)(Ui.spinner("spinner--sm spinner--accent"))),
+          span(cls := "text-foreground", child.text <-- steps.map(stepsLabel).distinct),
           span(
             cls := "ml-auto flex gap-2 whitespace-nowrap text-xs",
-            span(cls := "tabular-nums", child.text <-- now.map(n => spanLabel(calls, isRunning, n).getOrElse(""))),
-            span(st)
+            span(cls := "tabular-nums", child.text <-- now.combineWith(calls, ctx).map((n, cs, x) => spanLabel(cs, isRunning(x), n).getOrElse("")).distinct),
+            span(child.text <-- status.map(_._2))
           )
         )
       )(
         div(
           cls := "flex flex-col gap-2",
-          calls.map(toolBlock(_, live, ctx))
+          children <-- calls.splitSeq(_.id)(c => toolBlock(c.now().id, c, live, ctx))
         )
       ),
-      Attachments.list(calls.flatMap(sharedFile)),
-      calls.flatMap(ctx.threadOf).distinctBy(_.id).map(threadLink)
+      child.maybe <-- calls.map(_.flatMap(sharedFile)).distinct.map(Attachments.list(_)),
+      children <-- calls.combineWith(ctx).map((cs, x) => cs.flatMap(x.threadOf).distinctBy(_.id)).distinct.map(_.map(threadLink))
     )
 
   // ---- 提问与批准 ----
@@ -172,7 +177,7 @@ final class TranscriptView:
       )(div(cls := "flex flex-col gap-2", checks.map((t, at) => div(cls := "flex flex-col gap-1", span(cls := "text-xs", Format.time(at)), pre(cls := Ui.CodeBlock, t)))))
     case Block.Assistant(text) =>
       div(cls := "max-w-[88%] self-start rounded-2xl rounded-bl-md bg-surface px-3.5 py-2.5 shadow-sm", Markdown.view(text))
-    case Block.Process(steps)        => process(key, steps, live, ctx)
+    case Block.Process(steps)        => process(key, Val(steps), live, Val(ctx))
     case Block.Ask(c, entry)         => askBlock(entry, c, ctx)
     case Block.Approval(c, entry)    => approvalBlock(entry, c, ctx)
     case Block.Compaction(summary, at) =>
@@ -216,12 +221,20 @@ final class TranscriptView:
       (s"$keyPrefix$base#$n", b)
     }
 
-  /** 一串块：每块按键复用，块变了只重画这一块（展开状态记在页面里，不丢）。 */
+  /** 一串块：每块按键复用，块变了只重画这一块（展开状态记在页面里，不丢）。工具调用组（键只由 Process 产生）接着按调用复用，
+    * 其余块只在块本身变了时重画（它们只用 ctx 里不变的 answer，thread 列表、运行状态变了不重画）。
+    */
   def view(blocks: Signal[List[(String, Block)]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
     div(
       cls := "flex flex-col gap-3",
       children <-- blocks.combineWith(ctx).map((bs, c) => bs.map((k, b) => (k, b, c))).splitSeq(_._1) { s =>
-        div(cls := "flex flex-col", child <-- s.distinct.map((k, b, c) => block(k, b, live, c)))
+        val (key, first, _) = s.now()
+        div(
+          cls := "flex flex-col",
+          first match
+            case Block.Process(_) => process(key, s.map(_._2).map { case Block.Process(st) => st; case _ => Nil }, live, ctx)
+            case _                => child <-- s.distinctBy(_._2).map((k, b, c) => block(k, b, live, c))
+        )
       }
     )
 
