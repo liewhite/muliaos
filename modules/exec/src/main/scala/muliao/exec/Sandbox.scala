@@ -105,6 +105,7 @@ object Sandbox:
        |  (literal "/dev/null")
        |  (literal "/dev/zero")
        |  (literal "/dev/tty")
+       |  (literal "/dev/ptmx")
        |  (literal "/dev/dtracehelper")
        |  (regex #"^/dev/fd/")
        |  (regex #"^/dev/ttys[0-9]+$$"))

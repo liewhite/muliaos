@@ -176,6 +176,16 @@ object ExecSpec extends ZIOSpecDefault:
              )
       yield assertTrue(r.output.contains("ps-ok"), r.output.contains("top-ok"), !r.output.contains("Operation not permitted"))
     },
+    test("沙箱：能开伪终端（/dev/ptmx）") {
+      for
+        root  <- tempDir
+        rootR <- RealPath.resolve(root)
+        r <- Exec.run(
+               shell("/usr/bin/expect -c 'spawn /bin/sh -c {echo pty-$((40+2))}; expect eof'", root, Sandbox.Confined(Chunk(rootR))),
+               20.seconds
+             )
+      yield assertTrue(r.output.contains("pty-42"))
+    },
     test("沙箱规则：先禁止全部写，再放开设备文件") {
       val p = Sandbox.profile(Sandbox.Confined(Chunk.empty))
       assertTrue(p.contains("(deny file-write*)"), p.contains("/dev/null"))
