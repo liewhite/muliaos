@@ -137,9 +137,21 @@ private[triggers] final case class Core(
       case true =>
         (blocker(t).flatMap {
           case Some((s, state)) => blocked(t, cause, Some(s -> state)).as(Fired.Blocked(s))
-          case None             => checked(t, cause)
+          case None             => unblocked(t) *> checked(t, cause)
         }).ensuring(inFlight.update(_ - t.id))
     }
+
+  /** 这次没被挡：「连续跳过」到此为止，计数与挡路通知清零（不管接下来前置检查说有没有事）。 */
+  private def unblocked(t: Trigger): IO[AppError, Unit] =
+    ZIO.when(t.skipped > 0 || t.blockNotified.nonEmpty)(
+      db.write(
+        for
+          cur <- loadTx(t.id)
+          _   <- Repo.save(encode(cur.copy(skipped = 0, blockNotified = None)))
+          _   <- changed
+        yield ()
+      )
+    ).unit
 
   /** 上一次开的会话没做完（运行中或等待中）就挡着。 */
   def blocker(t: Trigger): IO[AppError, Option[(SessionId, WorkState)]] =

@@ -86,6 +86,28 @@ object ScheduleSpec extends ZIOSpecDefault:
         )
       ))
     },
+    test("防重叠：挡路的会话做完后，前置检查说没事（不开会话）也把跳过计数清零") {
+      ZIO.scoped(fresh(_ => Script.Say(List(call("c1", "approve_me", "{}"))))(
+        for
+          a  <- agent("bot")
+          ws <- workspaceOf(a)
+          _  <- write(ws.resolve("flag"), "go\n")
+          _  <- triggers.flatMap(_.create(schedule("tick", a, "* * * * *", precheck = Some(PrecheckSpec("cat flag 2>/dev/null; true")))))
+          _  <- TestClock.adjust(30.seconds)
+          s1 <- eventually("第一次触发")(triggerSessions(a))(_.size == 1).map(_.head.id)
+          _  <- eventually("会话在等批准")(stateOf(s1))(_ == WorkState.Waiting)
+          _  <- TestClock.adjust(60.seconds)
+          v1 <- eventually("跳过一次")(byName("tick"))(_.skipped == 1)
+          _  <- ZIO.attemptBlocking(java.nio.file.Files.delete(ws.resolve("flag"))).orDie
+          _  <- ZIO.serviceWithZIO[Sessions](_.stop(s1))
+          _  <- eventually("停下")(stateOf(s1))(_ == WorkState.Idle)
+          _  <- TestClock.adjust(60.seconds)
+          v2 <- eventually("没被挡的一轮清零")(byName("tick"))(_.skipped == 0)
+          _  <- pause(200.millis)
+          ss <- triggerSessions(a)
+        yield assertTrue(v1.skipped == 1, v2.lastSession.contains(s1), ss.size == 1)
+      ))
+    },
     test("防重叠：上次的会话还在跑也跳过，但不通知") {
       ZIO.scoped(fresh(_ => Script.Hang())(
         for
