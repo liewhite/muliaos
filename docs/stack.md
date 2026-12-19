@@ -148,7 +148,7 @@
 - **组装**：`Triggers.layer`（要 `Database`、`ChangeBus`、`Sessions`、`Agents`、`Notifications`、`AgentExec`、`ResourcePaths`、`GeneralSettings`、`TriggerSettings`）；`Triggers.contribution`：6 个工具（静态定义在 `Triggers.specs`）和 agent 删除时的清理（`forgetAgent`）。`Sessions.start`、`Jobs.recover` 之后调 `Triggers.start` 起到期扫描与常驻流托管；它们跑在 layer 的 scope 里，关停时随之停下（常驻命令整组结束）。接口 `TriggersHttp(...).routes`，主题 `triggers`。
 - **配置**：`[triggers] precheck_timeout_seconds`（默认 60）。cron 与不带时区的时刻按 `[general] timezone` 解释。
 - **数据**（表 `trigger_def`、`trigger_fault`）：`config` 是 `TriggerConfig` 的 JSON（带 `kind` 的 ADT：`Schedule{cron}`、`Once{at}`、`Stream{command, secrets, debounceSeconds}`，接口也是它；给模型的工具参数仍是平铺的 `ConfigIn`，按种类读成它）、`precheck`（`PrecheckSpec` 的 JSON：`command`、`fireWhen`、`secrets`）。读出时连同 `enabled`、`next_at`、`finished_at` 一次解析成 `Mode`（每种带自己的状态：定时 `Armed = Off | On(下次到期)`、一次性 `OnceState = Off | Waiting | Finished(时间)`、常驻流开关）与 `Precheck`，读不懂报内部错误（不自动停用）；写回时这三列由 `Mode` 派生。已结束的一次性 `finished_at` 非空、`enabled = 0`（#889 迁移 V2 补齐旧行），名字只在没结束的之间唯一。迁移进来的开关照搬旧版（#881 正式切换：先停旧版再迁移，两边不会同时开着）。
-- **触发只有一个出口** `Core.fire`：agent 能不能接活（归档：定时跳过、一次性推送用户没做、流式事件丢弃）→ 防重叠（正在跑前置检查的靠内存集合；上次开的会话不空闲就跳过，定时计入 `skipped`，挡路会话在等待时通知用户一次）→ 前置检查（`bash` 开 pipefail，事件行从标准输入喂入）→ 在一个事务里经 `Sessions.deliverIn` 开会话并记下这次触发。
+- **触发只有一个出口** `Core.fire`：agent 能不能接活（归档：定时跳过、一次性推送用户没做、流式事件丢弃）→ 防重叠（正在跑前置检查的靠内存集合；上次开的会话不空闲就跳过，定时计入 `skipped`，挡路会话在等待时通知用户一次；一轮没被挡就把 `skipped` 与挡路通知清零，不管前置检查有没有输出）→ 前置检查（`bash` 开 pipefail，事件行从标准输入喂入）→ 在一个事务里经 `Sessions.deliverIn` 开会话并记下这次触发。
 - **测试**：`ModelSpec`（纯函数）、`ScheduleSpec`（测试时钟：定时、防重叠、停机补一次、停用不补、一次性、归档）、`CommandSpec`（真实进程：前置检查各模式与失败/超时、常驻流防抖与排队、退避重启与故障、工具、HTTP）。用测试时钟拨时间的测试把资源目录轮询调大（`TestEnv.layer(assetPoll = 1.hour)`），否则拨一次时钟要跑成千上万次轮询。
 
 ## 组装入口（app，#874）

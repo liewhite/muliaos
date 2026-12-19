@@ -160,7 +160,7 @@ private[triggers] final case class Core(
       case Some(s) => sessions.states(List(s)).map(_.get(s).filter(_ != WorkState.Idle).map(s -> _))
 
   /** 没触发成（上一次还在跑前置检查，或 `by` 这个上一次开的会话没做完）：按触发原因计跳过；挡路的会话在等待
-    * （可能永远等不到）就通知用户，每个挡路会话一次。
+    * （可能永远等不到）就通知用户，每段连续被挡对每个挡路会话一次。
     */
   def blocked(t: Trigger, cause: Occasion, by: Option[(SessionId, WorkState)]): IO[AppError, Unit] =
     val waiting = by.collect { case (s, WorkState.Waiting) if cause.notifiesBlock => s }
