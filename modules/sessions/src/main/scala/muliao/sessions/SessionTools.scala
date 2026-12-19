@@ -114,7 +114,7 @@ private[sessions] object SessionTools:
 
   val WakeMeDef = ToolDef[RunContext, WakeIn](
     "wake_me",
-    "约一个时间把这个会话叫醒：到时 note 作为事件投到这里，你接着做。一个会话至多一个，再约就替换；cancel=true 取消。期间会话处于等待中。约好后结束这一轮回答。\n别用它等这两种：后台任务和 report_back 委派的结果会自己回到这里；在 issue 会话里等别的 issue，用 issue_update 给本 issue 设 depends_on，上游 done 或 cancelled 时自动投到这里。",
+    "约一个时间把这个会话叫醒：到时 note 作为事件投到这里，你接着做。一个会话至多一个，再约就替换；cancel=true 取消。期间会话处于等待中。约好后结束这一轮回答。\n别用它等这两种：后台任务和 report_back 委派的结果会自己回到这里；在 issue 会话里等别的 issue，用 issue_update 给本 issue 设 depends_on，上游 done 或 cancelled 时自动投到这里。\n在触发器开的会话里约唤醒，等待期间这个触发器不再触发（定时的跳过、常驻流的事件排队），远期的事（几小时以上）改建 once 触发器。",
     Access.Write,
     Scheduling.Ordered
   )
