@@ -15,8 +15,6 @@ import zio.*
 final case class WorkspaceHttp(browse: Browse, jobs: Jobs, pages: Pages, grants: ScriptGrants):
   import Endpoints.*
 
-  private def asTuple(d: Download): (String, String, Array[Byte]) = (d.contentType, d.disposition, d.bytes)
-
   /** 页面文件：`/site/<agent>/<page>/<签名段>/<文件路径>`，不要登录（页面拿不到 cookie），靠签名（可带到期时刻）；带隔离响应头。 */
   val pageEndpoint: ZServerEndpoint[Any, ZioStreams] =
     endpoint.get
@@ -42,8 +40,8 @@ final case class WorkspaceHttp(browse: Browse, jobs: Jobs, pages: Pages, grants:
   def routes: List[Route] =
     List(
       WorkspaceApi.listDir.secured((agent, path) => browse.listDir(agent, path)),
-      WorkspaceApi.workspaceFile.secured((agent, path) => browse.workspaceFile(agent, path).map(asTuple)),
-      WorkspaceApi.skillFile.secured((skill, path) => browse.skillFile(skill, path).map(asTuple)),
+      WorkspaceApi.workspaceFile.secured((agent, path, range) => browse.workspaceFile(agent, path, range)),
+      WorkspaceApi.skillFile.secured((skill, path, range) => browse.skillFile(skill, path, range)),
       WorkspaceApi.listJobs.secured(jobs.list),
       WorkspaceApi.jobLog.secured((id, lines) => jobs.tail(id, lines.getOrElse(200).max(1).min(5000))),
       WorkspaceApi.killJob.secured(id => jobs.kill(id).unit),

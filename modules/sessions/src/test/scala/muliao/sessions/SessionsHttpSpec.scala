@@ -23,10 +23,11 @@ object SessionsHttpSpec extends ZIOSpecDefault:
   final class Client(base: String):
     private val http             = HttpClient.newHttpClient()
     @volatile private var cookie = ""
-    def call(method: String, path: String, body: Option[String] = None, contentType: String = "application/json"): Task[Resp] =
-      bytes(method, path, body.map(_.getBytes(StandardCharsets.UTF_8)), contentType)
-    def bytes(method: String, path: String, body: Option[Array[Byte]], contentType: String): Task[Resp] = ZIO.attemptBlocking {
+    def call(method: String, path: String, body: Option[String] = None, contentType: String = "application/json", headers: Map[String, String] = Map.empty): Task[Resp] =
+      bytes(method, path, body.map(_.getBytes(StandardCharsets.UTF_8)), contentType, headers)
+    def bytes(method: String, path: String, body: Option[Array[Byte]], contentType: String, headers: Map[String, String] = Map.empty): Task[Resp] = ZIO.attemptBlocking {
       val b = HttpRequest.newBuilder(URI.create(base + path)).header("Content-Type", contentType)
+      headers.foreach((k, v) => b.header(k, v): Unit)
       if cookie.nonEmpty then b.header("Cookie", cookie): Unit
       val r    = body.fold(b.method(method, HttpRequest.BodyPublishers.noBody()))(s => b.method(method, HttpRequest.BodyPublishers.ofByteArray(s)))
       val resp = http.send(r.build(), HttpResponse.BodyHandlers.ofString())
@@ -72,6 +73,11 @@ object SessionsHttpSpec extends ZIOSpecDefault:
                    tl    <- c.call("GET", s"/api/sessions/${id.value}/timeline")
                    items  = tl.body.fromJson[List[TimelineItem]].toOption.get
                    dl    <- c.call("GET", s"/api/files/${file.id}")
+                   vUp   <- c.bytes("POST", "/api/files?name=v.mp4", Some("0123456789".getBytes), "application/octet-stream")
+                   vid    = vUp.body.fromJson[FileView].toOption.get
+                   part  <- c.call("GET", s"/api/files/${vid.id}", headers = Map("Range" -> "bytes=2-5"))
+                   pUp   <- c.bytes("POST", "/api/files?name=r.pdf", Some("%PDF-1".getBytes), "application/pdf")
+                   pdf   <- c.call("GET", s"/api/files/${pUp.body.fromJson[FileView].toOption.get.id}")
                    ls    <- c.call("GET", "/api/sessions")
                    hit   <- c.call("GET", "/api/sessions?q=%E7%AC%AC%E4%B8%80") // 第一
                    miss  <- c.call("GET", "/api/sessions?q=nothing")
@@ -85,9 +91,9 @@ object SessionsHttpSpec extends ZIOSpecDefault:
                    usage <- c.call("GET", "/api/usage?from=0&to=99999999999999")
                    del   <- c.call("DELETE", s"/api/sessions/${id.value}")
                    gone  <- c.call("GET", s"/api/sessions/${id.value}")
-                 yield (file, items, dl, ls, hit, miss, ev, busy, st, det, usage, del, gone)).provideSomeEnvironment[Scope](_ ++ env ++ ZEnvironment[Models](m))
+                 yield (file, items, dl, part, pdf, ls, hit, miss, ev, busy, st, det, usage, del, gone)).provideSomeEnvironment[Scope](_ ++ env ++ ZEnvironment[Models](m))
                ))
-        (file, items, dl, ls, hit, miss, ev, busy, st, det, usage, del, gone) = out
+        (file, items, dl, part, pdf, ls, hit, miss, ev, busy, st, det, usage, del, gone) = out
         reqs <- m.requests
       yield
         val letter = items.find(_.kind == "letter").get
@@ -101,6 +107,15 @@ object SessionsHttpSpec extends ZIOSpecDefault:
           dl.body == "hello",
           dl.headers.get("content-disposition").exists(_.startsWith("attachment")),
           dl.headers.get("x-content-type-options").contains("nosniff"),
+          part.status == 206,
+          part.body == "2345",
+          part.headers.get("content-range").contains("bytes 2-5/10"),
+          part.headers.get("content-type").contains("video/mp4"),
+          part.headers.get("content-disposition").exists(_.startsWith("inline")),
+          part.headers.get("content-security-policy").contains("sandbox"),
+          pdf.status == 200,
+          pdf.headers.get("content-type").contains("application/pdf"),
+          pdf.headers.get("content-security-policy").isEmpty,
           page.items.size == 1,
           hit.body.fromJson[SessionPage].toOption.get.items.size == 1,
           miss.body.fromJson[SessionPage].toOption.get.items.isEmpty,

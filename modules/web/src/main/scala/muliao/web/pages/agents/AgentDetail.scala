@@ -66,8 +66,8 @@ object AgentDetail:
       Http.call(WorkspaceApi.listDir)((id, Option(path).filter(_.nonEmpty))).map(l =>
         DirContent(l.entries.map(e => FileEntry(e.name, e.dir, Option.when(!e.dir)(e.size), Some(e.modifiedAt))), l.truncated)
       )
-    def read(path: String): Future[Array[Byte]] = Http.call(WorkspaceApi.workspaceFile)((id, path)).map(_._3)
-    def url(path: String): String               = Http.href(WorkspaceApi.workspaceFile)((id, path))
+    def read(path: String): Future[Array[Byte]] = Http.call(WorkspaceApi.workspaceFile)((id, path, None)).map(_.bytes)
+    def url(path: String): String               = Http.href(WorkspaceApi.workspaceFile)((id, path, None))
 
   // ---- 配置 ----
 

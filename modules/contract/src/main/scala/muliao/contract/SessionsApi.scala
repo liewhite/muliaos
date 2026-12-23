@@ -439,19 +439,19 @@ object SessionsApi:
       .name("uploadFile")
       .description("上传一个附件（请求体是文件内容），返回的 id 在发消息时引用。内容相同只存一份。")
 
-  /** 下载：附件按不可信内容处理，只有常见图片内联显示，其余一律作为下载。 */
-  val download: Endpoint[Option[String], FileId, ApiError, (String, String, Array[Byte]), Any] =
+  /** 下载：附件按不可信内容处理，只有常见图片、视频、音频、PDF 内联（见 [[Media]]），其余一律作为下载；支持 Range。 */
+  val download: Endpoint[Option[String], (FileId, Option[String]), ApiError, FileOut, Any] =
     Api.secure.get
       .in("files" / path[FileId]("id"))
-      .out(header[String]("Content-Type").and(header[String]("Content-Disposition")).and(byteArrayBody))
-      .out(header("X-Content-Type-Options", "nosniff").and(header("Content-Security-Policy", "sandbox")))
+      .in(FileOut.range)
+      .out(FileOut.output)
       .name("downloadFile")
 
-  val blob: Endpoint[Option[String], String, ApiError, (String, String, Array[Byte]), Any] =
+  val blob: Endpoint[Option[String], (String, Option[String]), ApiError, FileOut, Any] =
     Api.secure.get
       .in("blobs" / path[String]("sha256"))
-      .out(header[String]("Content-Type").and(header[String]("Content-Disposition")).and(byteArrayBody))
-      .out(header("X-Content-Type-Options", "nosniff").and(header("Content-Security-Policy", "sandbox")))
+      .in(FileOut.range)
+      .out(FileOut.output)
       .name("downloadBlob")
       .description("按内容摘要取工具结果里的图片。")
 

@@ -1,5 +1,6 @@
 package muliao.workspace
 
+import muliao.contract.Media
 import zio.Chunk
 
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
@@ -33,15 +34,11 @@ object FileContent:
       .decode(ByteBuffer.wrap(bytes))
       .toString
 
-  /** 只认这几种图片：界面内联显示与发给模型都只用它们。 */
-  def imageType(b: Array[Byte]): Option[String] =
-    def starts(sig: Int*) = b.length >= sig.size && sig.zipWithIndex.forall((x, i) => (b(i) & 0xff) == x)
-    if starts(0x89, 0x50, 0x4e, 0x47) then Some("image/png")
-    else if starts(0xff, 0xd8, 0xff) then Some("image/jpeg")
-    else if starts(0x47, 0x49, 0x46, 0x38) then Some("image/gif")
-    else if starts(0x52, 0x49, 0x46, 0x46) && b.length > 12 && String(b.slice(8, 12), StandardCharsets.US_ASCII) == "WEBP" then Some("image/webp")
-    else None
+  /** 只认这几种图片（发给模型的只有它们）。 */
+  def imageType(b: Array[Byte]): Option[String] = Media.sniff(b).map(_.mediaType)
 
-  /** 按文件名猜的媒体类型（分享、下载时用）。 */
+  /** 分享的文件记下的媒体类型：文件头、能直接展示的扩展名，再按 JDK 的扩展名表猜。 */
   def mediaTypeOf(name: String, bytes: Array[Byte]): String =
-    imageType(bytes).orElse(Option(java.net.URLConnection.guessContentTypeFromName(name))).getOrElse("application/octet-stream")
+    Media.sniff(bytes).orElse(Media.ofName(name)).map(_.mediaType)
+      .orElse(Option(java.net.URLConnection.guessContentTypeFromName(name)))
+      .getOrElse("application/octet-stream")

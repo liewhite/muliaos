@@ -468,7 +468,7 @@ object WorkspaceSpec extends ZIOSpecDefault:
                    root  <- br.listDir(alice, None)
                    sub   <- br.listDir(alice, Some("notes"))
                    up    <- br.listDir(alice, Some("../..")).either
-                   f     <- br.workspaceFile(alice, "notes/a.txt")
+                   f     <- br.workspaceFile(alice, "notes/a.txt", None)
                  yield (list, index, data, bad, esc, root, sub, up, f)
                }
         (list, index, data, bad, esc, root, sub, up, f) = out

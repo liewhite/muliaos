@@ -10,16 +10,37 @@ import scala.util.{Failure as TryFailure, Success}
 
 import Http.ec
 
-/** 消息里的附件：图片显示缩略图（点开看原图），其他文件是下载链接。 */
+/** 消息里的附件（用户上传的、agent 用 share_file 发来的）：图片显示缩略图（点开看原图），视频、音频就地播放，PDF 点开由浏览器查看，其他文件是下载链接。 */
 object Attachments:
-  def url(f: FileView): String = Http.href(SessionsApi.download)(f.id)
+  def url(f: FileView): String = Http.href(SessionsApi.download)((f.id, None))
 
-  private val inlineTypes = Set("image/png", "image/jpeg", "image/gif", "image/webp")
-  def isImage(f: FileView): Boolean = inlineTypes(f.mediaType)
+  def kind(f: FileView): Option[MediaKind] = Media.of(f.mediaType, f.name).map(_.kind)
+
+  private val Card = "flex max-w-full items-center gap-2 rounded-xl border border-separator bg-surface px-3 py-2 text-sm"
+
+  /** 文件名一行：点开看（PDF）或下载。 */
+  private def nameLink(f: FileView, open: Boolean): HtmlElement =
+    a(
+      href := url(f),
+      if open then Seq(target := "_blank", rel := "noreferrer") else Seq(Ui.attr("download") := f.name),
+      cls := s"$Card hover:bg-surface-hover",
+      Icon("FileText", "size-4 shrink-0 text-muted"),
+      span(cls := "truncate", f.name)
+    )
+
+  /** 播放器加一行文件名（点了下载）。 */
+  private def player(f: FileView, video: Boolean): HtmlElement =
+    div(
+      cls := "flex w-full max-w-md flex-col gap-1",
+      if video then MediaPlayer.video(url(f), "max-h-80 w-full rounded-xl border border-separator bg-black")
+      else MediaPlayer.audio(url(f), "w-full"),
+      a(href := url(f), Ui.attr("download") := f.name, cls := "inline-flex min-w-0 items-center gap-1 px-1 text-xs text-muted hover:text-foreground",
+        Icon("Download", "size-3 shrink-0"), span(cls := "truncate", f.name))
+    )
 
   def list(files: List[FileView], alignEnd: Boolean = false): Option[HtmlElement] =
     Option.when(files.nonEmpty) {
-      val (images, others) = files.partition(isImage)
+      val (images, others) = files.partition(f => kind(f).contains(MediaKind.Image))
       div(
         cls := s"flex max-w-[88%] flex-col gap-1.5 " + (if alignEnd then "items-end self-end" else "items-start self-start"),
         Option.when(images.nonEmpty)(
@@ -32,12 +53,11 @@ object Attachments:
           )
         ),
         others.map(f =>
-          a(
-            href := url(f),
-            cls := "flex max-w-full items-center gap-2 rounded-xl border border-separator bg-surface px-3 py-2 text-sm hover:bg-surface-hover",
-            Icon("FileText", "size-4 shrink-0 text-muted"),
-            span(cls := "truncate", f.name)
-          )
+          kind(f) match
+            case Some(MediaKind.Video) => player(f, video = true)
+            case Some(MediaKind.Audio) => player(f, video = false)
+            case Some(MediaKind.Pdf)   => nameLink(f, open = true)
+            case _                     => nameLink(f, open = false)
         )
       )
     }
@@ -48,7 +68,7 @@ object Attachments:
       div(
         cls := "flex flex-wrap gap-1.5",
         refs.map(r =>
-          val u = Http.href(SessionsApi.blob)(r.sha256)
+          val u = Http.href(SessionsApi.blob)((r.sha256, None))
           a(href := u, target := "_blank", rel := "noreferrer", img(src := u, alt := "", Ui.attr("loading") := "lazy", cls := "max-h-48 max-w-full rounded-xl border border-separator object-contain"))
         )
       )
@@ -135,7 +155,7 @@ final class Uploads:
           case _               => v.name),
         child <-- u.map(_.state).map {
           case State.Uploading                          => Ui.spinner("spinner--sm")
-          case State.Done(f) if Attachments.isImage(f) => img(src := Attachments.url(f), alt := "", cls := "size-6 rounded object-cover")
+          case State.Done(f) if Attachments.kind(f).contains(MediaKind.Image) => img(src := Attachments.url(f), alt := "", cls := "size-6 rounded object-cover")
           case _                                        => Icon("FileText", "size-3.5 shrink-0")
         },
         span(cls := "truncate", child.text <-- u.map(v => v.state match

@@ -64,8 +64,8 @@ object RouteSpec extends ZIOSpecDefault:
     },
     test("接口地址由接口声明生成") {
       assertTrue(
-        Http.href(SessionsApi.download)(FileId.wrap("a b")) == "/api/files/a%20b",
-        Http.href(WorkspaceApi.workspaceFile)((AgentId.wrap("x"), "dir/f 1.txt")).startsWith("/api/agents/x/workspace/file?path=dir"),
+        Http.href(SessionsApi.download)((FileId.wrap("a b"), None)) == "/api/files/a%20b",
+        Http.href(WorkspaceApi.workspaceFile)((AgentId.wrap("x"), "dir/f 1.txt", None)).startsWith("/api/agents/x/workspace/file?path=dir"),
         Http.href(SessionsApi.live.endpoint)(SessionId.wrap("s1")) == "/api/sessions/s1/live",
         Http.href(Api.changes.endpoint)(()) == "/api/events",
         // 正文里的附件图片按这个前缀认（下载地址改了形状时这里要跟着改）

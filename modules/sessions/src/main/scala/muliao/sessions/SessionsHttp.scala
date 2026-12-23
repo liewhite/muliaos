@@ -3,13 +3,10 @@ package muliao.sessions
 import muliao.contract.*
 import muliao.models.llm.Models
 import muliao.platform.AppError
-import muliao.platform.server.{Endpoints, Route}
+import muliao.platform.server.{Endpoints, FileServe, Route}
 import muliao.resources.agents.Agents
 import zio.*
 import zio.stream.*
-
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 
 /** 本领域的 HTTP 接口：会话列表与搜索、详情、时间线、实时事件、发消息、上传下载附件、停止、重试、压缩、删除、已读、答复、用量。 */
 final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files: Files, agents: Agents, models: Models):
@@ -54,36 +51,20 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
   private def compact(id: SessionId): IO[AppError, Unit] =
     console.compact(id).flatMap(done => ZIO.unless(done)(ZIO.fail(AppError.conflict("上次压缩之后不到两步，没什么可压缩的"))).unit)
 
-  /** 只有这些图片内联显示，其余一律作为下载（附件按不可信内容处理）。 */
-  private val inlineTypes = Set("image/png", "image/jpeg", "image/gif", "image/webp")
+  /** 附件按不可信内容处理：记下的类型或文件名是能直接展示的（[[Media]]）才内联，其余一律作为下载。 */
+  private def download(id: FileId, range: Option[String]): IO[AppError, FileOut] =
+    files.find(List(id)).map(_.head).mapError(_ => AppError.notFound("没有这个附件")).flatMap(u =>
+      FileServe.respond(files.path(u.sha256), u.name, Media.of(u.mediaType, u.name), range)
+    )
 
-  private def disposition(mediaType: String, name: String): (String, String) =
-    val encoded = URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20")
-    if inlineTypes(mediaType) then (mediaType, s"inline; filename*=UTF-8''$encoded")
-    else ("application/octet-stream", s"attachment; filename*=UTF-8''$encoded")
-
-  private def download(id: FileId): IO[AppError, (String, String, Array[Byte])] =
+  /** 工具结果里的图片：按文件头认。 */
+  private def blob(sha: String, range: Option[String]): IO[AppError, FileOut] =
     for
-      u     <- files.find(List(id)).map(_.head).mapError(_ => AppError.notFound("没有这个附件"))
-      bytes <- files.read(u.sha256)
-      (t, d) = disposition(u.mediaType, u.name)
-    yield (t, d, bytes.toArray)
-
-  private def blob(sha: String): IO[AppError, (String, String, Array[Byte])] =
-    for
-      _     <- ZIO.unless(sha.matches("^[0-9a-f]{64}$"))(ZIO.fail(AppError.notFound("没有这个内容")))
-      bytes <- files.read(sha)
-      (t, d) = disposition(sniff(bytes), sha)
-    yield (t, d, bytes.toArray)
-
-  /** 按开头的字节认图片种类。 */
-  private def sniff(b: Chunk[Byte]): String =
-    def starts(sig: Int*) = b.size >= sig.size && sig.zipWithIndex.forall((x, i) => (b(i) & 0xff) == x)
-    if starts(0x89, 0x50, 0x4e, 0x47) then "image/png"
-    else if starts(0xff, 0xd8, 0xff) then "image/jpeg"
-    else if starts(0x47, 0x49, 0x46, 0x38) then "image/gif"
-    else if starts(0x52, 0x49, 0x46, 0x46) && b.size > 12 && new String(b.slice(8, 12).toArray, StandardCharsets.US_ASCII) == "WEBP" then "image/webp"
-    else "application/octet-stream"
+      _    <- ZIO.unless(sha.matches("^[0-9a-f]{64}$"))(ZIO.fail(AppError.notFound("没有这个内容")))
+      p     = files.path(sha)
+      head <- FileServe.head(p, Media.SniffBytes)
+      out  <- FileServe.respond(p, sha, Media.sniff(head), range)
+    yield out
 
   def routes: List[Route] =
     List(
@@ -101,8 +82,8 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
       SessionsApi.delete.secured(console.delete),
       SessionsApi.answer.secured(answer),
       SessionsApi.upload.secured(u => files.upload(u.name, u.mediaType, Chunk.fromArray(u.bytes)).map(Timeline.file)),
-      SessionsApi.download.secured(download),
-      SessionsApi.blob.secured(blob),
+      SessionsApi.download.secured((id, range) => download(id, range)),
+      SessionsApi.blob.secured((sha, range) => blob(sha, range)),
       SessionsApi.usage.secured(r => console.usage(r.from, r.to))
     )
 

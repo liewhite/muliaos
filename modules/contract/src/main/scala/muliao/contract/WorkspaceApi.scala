@@ -76,11 +76,6 @@ final case class ScriptGrantView(
 object WorkspaceApi:
   private val agentOne = Api.secure.in("agents" / path[AgentId]("id"))
 
-  /** 下载：一律按不可信内容处理，只有常见图片内联显示，其余作为下载；禁止嗅探、在沙箱里打开。 */
-  private def download[I](e: Endpoint[Option[String], I, ApiError, Unit, Any]) =
-    e.out(header[String]("Content-Type").and(header[String]("Content-Disposition")).and(byteArrayBody))
-      .out(header("X-Content-Type-Options", "nosniff").and(header("Content-Security-Policy", "sandbox")))
-
   val listDir: Endpoint[Option[String], (AgentId, Option[String]), ApiError, DirListing, Any] =
     agentOne.get
       .in("workspace")
@@ -89,13 +84,13 @@ object WorkspaceApi:
       .name("listWorkspace")
       .description("列 agent 工作目录里的一个目录（`path` 相对工作目录，不给是根）；路径不能走出工作目录。")
 
-  val workspaceFile: Endpoint[Option[String], (AgentId, String), ApiError, (String, String, Array[Byte]), Any] =
-    download(agentOne.get.in("workspace" / "file").in(query[String]("path")))
+  val workspaceFile: Endpoint[Option[String], (AgentId, String, Option[String]), ApiError, FileOut, Any] =
+    agentOne.get.in("workspace" / "file").in(query[String]("path")).in(FileOut.range).out(FileOut.output)
       .name("workspaceFile")
-      .description("取 agent 工作目录里的一个文件（不可信内容：只有常见图片内联显示）。")
+      .description("取 agent 工作目录里的一个文件（不可信内容：只有常见图片、视频、音频、PDF 内联）。")
 
-  val skillFile: Endpoint[Option[String], (SkillName, String), ApiError, (String, String, Array[Byte]), Any] =
-    download(Api.secure.get.in("assets" / "skills" / path[SkillName]("name") / "raw").in(query[String]("path")))
+  val skillFile: Endpoint[Option[String], (SkillName, String, Option[String]), ApiError, FileOut, Any] =
+    Api.secure.get.in("assets" / "skills" / path[SkillName]("name") / "raw").in(query[String]("path")).in(FileOut.range).out(FileOut.output)
       .name("skillFile")
       .description("取 skill 目录里的一个文件原样内容（附件里的图片、二进制文件；文本用 readAssetFile）。")
 
