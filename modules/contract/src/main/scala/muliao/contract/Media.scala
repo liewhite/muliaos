@@ -50,7 +50,9 @@ object Media:
   /** [[sniff]] 要看开头多少字节。 */
   val SniffBytes = 12
 
-  /** 按文件头认常见图片（PNG、JPEG、GIF、WebP）：没有文件名可看时用（工具结果里的图片、发给模型的图片）。 */
+  /** 按文件头认常见图片（PNG、JPEG、GIF、WebP）：没有文件名可看时用（工具结果里的图片）。
+    * read_file 也靠它判断能不能把图片发给模型：这里加格式前先确认模型收不收。
+    */
   def sniff(b: Array[Byte]): Option[Media] =
     def starts(sig: Int*)  = b.length >= sig.size && sig.zipWithIndex.forall((x, i) => (b(i) & 0xff) == x)
     def image(t: String)   = Some(Media(t, MediaKind.Image))
@@ -64,10 +66,7 @@ object Media:
   /** 记下的媒体类型认不出（浏览器没给、给了别名以外的写法）时按文件名认。 */
   def of(mediaType: String, name: String): Option[Media] = ofType(mediaType).orElse(ofName(name))
 
-/** 取文件接口的回应（会话附件、工具结果里的图片、工作目录与 skill 目录里的文件共用）。
-  * 能直接展示的给真实类型并内联，其余一律 `application/octet-stream` 下载；带 `Range` 请求时回 206 只给那一段（视频拖进度、iPhone 播放要用）。
-  * `csp`：一律 `sandbox`，PDF 除外（Safari 把 PDF 当插件显示，沙箱会挡掉插件；Chrome 实测不受影响）。
-  */
+/** 取文件接口的回应（会话附件、工具结果里的图片、工作目录与 skill 目录里的文件共用），由服务端 `FileServe` 组装（内联与沙箱的规则写在那里）。 */
 final case class FileOut(status: StatusCode, contentType: String, disposition: String, contentRange: Option[String], csp: Option[String], bytes: Array[Byte])
 
 object FileOut:

@@ -1,7 +1,7 @@
 package muliao.web.ui
 
 import com.raquo.laminar.api.L.*
-import muliao.contract.MediaKind
+import muliao.contract.{Media, MediaKind}
 import muliao.web.core.*
 
 import scala.concurrent.Future
@@ -26,7 +26,7 @@ trait DirSource:
 /** 文件预览的方式。 */
 enum PreviewKind:
   /** 服务端内联给出、浏览器直接展示的（图片、视频、音频、PDF） */
-  case Media(kind: MediaKind)
+  case Inline(kind: MediaKind)
   case Markdown
   /** 文本；`language` 是 highlight.js 的语言名，认不出为空（按纯文本显示） */
   case Text(language: Option[String])
@@ -69,7 +69,7 @@ object FilePaths:
     Languages.get(if e.isEmpty then name.toLowerCase else e)
 
   def previewKind(entry: FileEntry): PreviewKind =
-    muliao.contract.Media.ofName(entry.name).fold(textKind(entry))(m => PreviewKind.Media(m.kind))
+    Media.ofName(entry.name).fold(textKind(entry))(m => PreviewKind.Inline(m.kind))
 
   private def textKind(entry: FileEntry): PreviewKind =
     val e = ext(entry.name)
@@ -220,10 +220,10 @@ object FileBrowser:
         )
       ),
       previewKind(entry) match
-        case PreviewKind.Media(MediaKind.Image) => img(src := url, alt := entry.name, cls := "max-h-[70vh] max-w-full self-start rounded-lg")
-        case PreviewKind.Media(MediaKind.Video) => MediaPlayer.video(url, "max-h-[70vh] max-w-full self-start rounded-lg bg-black")
-        case PreviewKind.Media(MediaKind.Audio) => MediaPlayer.audio(url, "w-full max-w-md")
-        case PreviewKind.Media(MediaKind.Pdf)   =>
+        case PreviewKind.Inline(MediaKind.Image) => img(src := url, alt := entry.name, cls := "max-h-[70vh] max-w-full self-start rounded-lg")
+        case PreviewKind.Inline(MediaKind.Video) => MediaPlayer.video(url, "max-h-[70vh] max-w-full self-start rounded-lg bg-black")
+        case PreviewKind.Inline(MediaKind.Audio) => MediaPlayer.audio(url, "w-full max-w-md")
+        case PreviewKind.Inline(MediaKind.Pdf)   =>
           a(href := url, target := "_blank", rel := "noreferrer", cls := "inline-flex items-center gap-1 self-start text-accent", Icon("FileText"), "在新标签页打开 PDF")
         case PreviewKind.TooBig => Ui.emptyHint(s"文件超过 ${formatSize(MaxPreviewBytes)}，不预览，请下载查看")
         case kind               => textPreview(source, path, kind)

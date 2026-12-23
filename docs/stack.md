@@ -49,8 +49,8 @@
 ```
 | 模块 | 内容 | 直接依赖（另外每个领域都依赖 platform、toolkit） |
 |---|---|---|
-| contract | 跨领域编号（`Newtype`/opaque type）、`ApiError`、`Change`、各领域的 tapir 接口声明、前后端都要算的编码（SSH 证书 `SshCert`；链上签名 `Signing` 与 `chain/`：Keccak、RLP、以太坊交易、EIP-712、Solana 交易，#1092） | — |
-| platform | 配置、数据库与迁移、错误模型、日志、出站 HTTP 与系统代理、退避重试、「数据变了」总线、HTTP 服务骨架（登录、SSE、OpenAPI、静态前端）、单实例锁；不含领域词汇 | contract |
+| contract | 跨领域编号（`Newtype`/opaque type）、`ApiError`、`Change`、各领域的 tapir 接口声明、能直接展示的文件种类 `Media` 与取文件回应 `FileOut`、前后端都要算的编码（SSH 证书 `SshCert`；链上签名 `Signing` 与 `chain/`：Keccak、RLP、以太坊交易、EIP-712、Solana 交易，#1092） | — |
+| platform | 配置、数据库与迁移、错误模型、日志、出站 HTTP 与系统代理、退避重试、「数据变了」总线、HTTP 服务骨架（登录、SSE、OpenAPI、静态前端、取文件回应 `FileServe`：内联与沙箱规则、Range）、单实例锁；不含领域词汇 | contract |
 | toolkit | 给 agent 的工具的共同契约：`Tool`、`ToolSpec`、参数 schema 生成、失败分类；MCP 的连接方式 `McpTransport`（资源领域读出、模型领域连接，共用一份） | platform |
 | exec | 以某身份起命令：进程组、写沙箱、secret 注入与打码、限时读完输出 | platform |
 | resources | 资源、agent 与权限；以 agent 身份起命令的入口 `AgentExec` | exec（可写范围直接算成写沙箱 `Sandbox.Confined`） |

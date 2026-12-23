@@ -10,7 +10,7 @@ import java.nio.file.Files
 object FileServeSpec extends ZIOSpecDefault:
   def spec = suite("取文件的回应")(
     test("Range：单段的三种写法落在文件里；多段、写错、越界的按整份回") {
-      def s(r: String) = FileServe.span(Some(r), 10)
+      def s(r: String) = FileServe.span(Some(r), 10).map(p => (p.start, p.end))
       assertTrue(
         s("bytes=2-5") == Some((2L, 5L)),
         s("bytes=2-") == Some((2L, 9L)),
@@ -23,7 +23,8 @@ object FileServeSpec extends ZIOSpecDefault:
         s("bytes=-0") == None,
         s("items=0-1") == None,
         FileServe.span(Some("bytes=-1"), 0) == None,
-        FileServe.span(None, 10) == None
+        FileServe.span(None, 10) == None,
+        FileServe.span(Some("Bytes=0-"), 100L << 20).map(p => (p.start, p.end, p.total)) == Some((0L, FileServe.OpenEndedChunk - 1, 100L << 20))
       )
     },
     test("能直接展示的按类型或扩展名认（别名归一），能跑脚本的不认；文件头认图片") {
