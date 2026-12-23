@@ -38,7 +38,7 @@ object FileServe:
   /** 能直接展示的给真实类型并内联，其余一律 `application/octet-stream` 下载；一律在沙箱里打开（`CSP: sandbox`，不在本站跑脚本），
     * PDF 除外：Safari 把 PDF 当插件显示，沙箱会挡掉插件（Chrome 实测不受影响）；PDF 里的脚本由浏览器自己的查看器隔离。
     */
-  def reply(name: String, media: Option[Media], part: Option[Part], bytes: Array[Byte]): FileOut =
+  private def reply(name: String, media: Option[Media], part: Option[Part], bytes: Array[Byte]): FileOut =
     val encoded  = URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20")
     val status   = part.fold(StatusCode.Ok)(_ => StatusCode.PartialContent)
     val range    = part.map(p => s"bytes ${p.start}-${p.end}/${p.total}")
