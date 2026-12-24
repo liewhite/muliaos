@@ -24,7 +24,7 @@ object SessionList:
   private def fetch(agent: Option[AgentId], keyword: String, count: Int): Future[List[SessionSummary]] =
     def loop(before: Option[Long], acc: List[SessionSummary]): Future[List[SessionSummary]] =
       Http
-        .call(SessionsApi.list)(SessionQuery(agent, Nil, Option(keyword).filter(_.nonEmpty), before, Some(PageSize)))
+        .call(SessionsApi.list)(SessionQuery(agent, Option(keyword).filter(_.nonEmpty), before, Some(PageSize)))
         .flatMap { page =>
           val all = acc ++ page.items.filterNot(s => acc.exists(_.id == s.id))
           page.next match

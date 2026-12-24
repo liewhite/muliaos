@@ -41,7 +41,6 @@ object Model:
       .sortBy((t, i) => (!t.notable, t.lastActive.fold(Long.MaxValue)(-_), i))
       .map(_._1)
 
-
   // ---- 工具调用 ----
 
   /** 工具调用的状态（展示用的唯一判定）。 */

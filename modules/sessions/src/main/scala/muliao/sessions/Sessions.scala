@@ -66,8 +66,7 @@ trait Sessions:
 
 /** 界面（会话页、会话列表、用量页）用的操作，只有本领域的 HTTP 接口用。 */
 trait SessionConsole:
-  /** @param origins 只要这些来源（空是不限） */
-  def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int, origins: List[OriginKind] = Nil): IO[AppError, SessionPage]
+  def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int): IO[AppError, SessionPage]
   def detail(id: SessionId): IO[AppError, SessionDetail]
   /** 所有会话里在等用户的调用（提问与批准），先等的在前。 */
   def awaiting: IO[AppError, List[AwaitingCall]]
@@ -225,13 +224,13 @@ object Sessions:
         SessionSummary(i.id, i.agent, ns(i.agent), i.title, i.origin, st.getOrElse(i.id, WorkState.Idle), unread(i.id), i.createdAt, i.updatedAt, i.model.map(_.toString))
       )
 
-    def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int, origins: List[OriginKind]): IO[AppError, SessionPage] =
+    def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int): IO[AppError, SessionPage] =
       val n    = limit.max(1).min(200)
       val text = q.map(_.trim).filter(_.nonEmpty)
       for
-        rows   <- db.read(Repo.listSessions(agent, origins, text, before.getOrElse(Long.MaxValue), n))
+        rows   <- db.read(Repo.listSessions(agent, text, before.getOrElse(Long.MaxValue), n))
         pinned <- (if before.isEmpty && text.isEmpty then db.read(Repo.busySessions) else ZIO.succeed(Nil))
-                    .map(_.filter(r => agent.forall(_ == r.agentId) && (origins.isEmpty || origins.contains(r.origin))))
+                    .map(_.filter(r => agent.forall(_ == r.agentId)))
         ids     = pinned.map(_.id).toSet
         all    <- summaries(pinned.sortBy(-_.updatedAt) ++ rows.filterNot(r => ids(r.id)))
       yield SessionPage(all, Option.when(rows.size == n)(rows.last.updatedAt))

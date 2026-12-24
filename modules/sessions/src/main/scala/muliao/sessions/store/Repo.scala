@@ -141,22 +141,20 @@ private[sessions] object Repo:
   def threadsOf(parent: SessionId): Read[List[SessionRow]] =
     Sql.run(sessions.filter(s => s.parentId.exists(_ == lift(parent))).sortBy(_.createdAt)).orInternal
 
-  /** 会话列表：按最近活动倒序。`agent` 筛选，`origins` 只要这些来源（空是不限），`text`（不分大小写的子串）搜来信、回复与工具调用参数。 */
-  def listSessions(agent: Option[AgentId], origins: List[OriginKind], text: Option[String], before: Long, limit: Int): Read[List[SessionRow]] =
-    val anyOrigin = origins.isEmpty
-    val os        = if anyOrigin then OriginKind.values.toList else origins
+  /** 会话列表：按最近活动倒序。`agent` 筛选，`text`（不分大小写的子串）搜来信、回复与工具调用参数。 */
+  def listSessions(agent: Option[AgentId], text: Option[String], before: Long, limit: Int): Read[List[SessionRow]] =
     (agent, text) match
       case (None, None) =>
         Sql.run(
           sessions
-            .filter(s => s.updatedAt < lift(before) && (lift(anyOrigin) || liftQuery(os).contains(s.origin)))
+            .filter(s => s.updatedAt < lift(before))
             .sortBy(_.updatedAt)(using Ord.desc)
             .take(lift(limit))
         ).orInternal
       case (Some(a), None) =>
         Sql.run(
           sessions
-            .filter(s => s.updatedAt < lift(before) && s.agentId == lift(a) && (lift(anyOrigin) || liftQuery(os).contains(s.origin)))
+            .filter(s => s.updatedAt < lift(before) && s.agentId == lift(a))
             .sortBy(_.updatedAt)(using Ord.desc)
             .take(lift(limit))
         ).orInternal
@@ -164,7 +162,7 @@ private[sessions] object Repo:
         Sql.run(
           sessions
             .filter(s =>
-              s.updatedAt < lift(before) && (lift(anyOrigin) || liftQuery(os).contains(s.origin)) &&
+              s.updatedAt < lift(before) &&
                 entries.filter(e => e.sessionId == s.id && sql"instr(lower(${e.search}), lower(${lift(p)})) > 0".asCondition).nonEmpty
             )
             .sortBy(_.updatedAt)(using Ord.desc)
@@ -174,7 +172,7 @@ private[sessions] object Repo:
         Sql.run(
           sessions
             .filter(s =>
-              s.updatedAt < lift(before) && s.agentId == lift(a) && (lift(anyOrigin) || liftQuery(os).contains(s.origin)) &&
+              s.updatedAt < lift(before) && s.agentId == lift(a) &&
                 entries.filter(e => e.sessionId == s.id && sql"instr(lower(${e.search}), lower(${lift(p)})) > 0".asCondition).nonEmpty
             )
             .sortBy(_.updatedAt)(using Ord.desc)

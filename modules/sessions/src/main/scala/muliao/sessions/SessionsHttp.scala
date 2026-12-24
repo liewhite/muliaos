@@ -68,7 +68,7 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
 
   def routes: List[Route] =
     List(
-      SessionsApi.list.secured(q => console.list(q.agent, q.q, q.before, q.limit.getOrElse(50), q.origin)),
+      SessionsApi.list.secured(q => console.list(q.agent, q.q, q.before, q.limit.getOrElse(50))),
       SessionsApi.create.secured(create),
       SessionsApi.get.secured(console.detail),
       SessionsApi.awaiting.secured(_ => console.awaiting),

@@ -280,10 +280,8 @@ object SessionsSpec extends ZIOSpecDefault:
           _   <- idle(id3)
           tl3 <- timeline(id3)
           threads <- console.flatMap(_.list(None, None, None, 50)).map(_.items.filter(_.origin.kind == OriginKind.Thread))
-          byOrigin <- console.flatMap(_.list(None, None, None, 50, List(OriginKind.Thread))).map(_.items)
           d1      <- console.flatMap(_.detail(id1))
         yield assertTrue(
-          byOrigin.map(_.id).toSet == threads.map(_.id).toSet,
           d1.threads.map(threadName(_).get) == List("t1"),
           tl2.exists(i => i.source.contains("EVENT") && i.text.exists(_.contains("bob 答：任务二"))),
           tl3.flatMap(_.parts.flatMap(_.call)).head.result.map(_.text).contains("bob 答：任务三"),
