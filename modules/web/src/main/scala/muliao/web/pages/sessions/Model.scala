@@ -24,22 +24,33 @@ object Model:
     case Auto extends Filter("自动任务", List(OriginKind.Trigger))
 
 
-  /** 按 agent 分组；组内保持接口顺序，组按各自第一次出现的位置排（最近活跃的 agent 在前）。 */
-  final case class AgentGroup(agent: AgentId, name: String, sessions: List[SessionSummary]):
-    def unread: Int = sessions.count(_.unread)
+  /** 头像网格的一格：agent 与它在已取到的会话里的统计。`work` 是它的会话里最忙的状态（有运行中的就是运行中）。 */
+  final case class AgentTile(agent: AgentSummary, work: WorkState, unread: Int, lastActive: Option[Long]):
+    /** 要用户注意（运行、等待或有未读）的排在前面。 */
+    def notable: Boolean = work != WorkState.Idle || unread > 0
 
-  def groupByAgent(list: List[SessionSummary]): List[AgentGroup] =
-    list
-      .foldLeft(Vector.empty[AgentGroup]) { (acc, s) =>
-        acc.indexWhere(_.agent == s.agent) match
-          case -1 => acc :+ AgentGroup(s.agent, s.agentName, List(s))
-          case i  => acc.updated(i, acc(i).copy(sessions = acc(i).sessions :+ s))
+  private def busier(a: WorkState, b: WorkState): WorkState = (a, b) match
+    case (WorkState.Running, _) | (_, WorkState.Running) => WorkState.Running
+    case (WorkState.Waiting, _) | (_, WorkState.Waiting) => WorkState.Waiting
+    case _                                               => WorkState.Idle
+
+  /** 网格里的格子：没归档的 agent 都在（找人用），归档的只在有会话时出现。要注意的在前，其余按最近活动；都没会话的保持 agent 列表的顺序。 */
+  def tiles(agents: List[AgentSummary], sessions: List[SessionSummary]): List[AgentTile] =
+    val byAgent = sessions.groupBy(_.agent)
+    agents
+      .flatMap { a =>
+        val ss = byAgent.getOrElse(a.id, Nil)
+        Option.when(ss.nonEmpty || a.state != AgentState.Archived)(
+          AgentTile(a, ss.map(_.state).foldLeft(WorkState.Idle)(busier), ss.count(_.unread), ss.map(_.updatedAt).maxOption)
+        )
       }
-      .toList
+      .zipWithIndex
+      // 同一档里按最近活动；没有会话的按列表顺序
+      .sortBy((t, i) => (!t.notable, t.lastActive.fold(Long.MaxValue)(-_), i))
+      .map(_._1)
 
-  /** 进行中（运行或等待）的会话置顶，其余按 agent 分组。 */
-  def splitActive(list: List[SessionSummary]): (List[SessionSummary], List[SessionSummary]) =
-    list.partition(_.state != WorkState.Idle)
+  /** 进行中（运行或等待）的会话：置顶显示。 */
+  def active(list: List[SessionSummary]): List[SessionSummary] = list.filter(_.state != WorkState.Idle)
 
   // ---- 工具调用 ----
 

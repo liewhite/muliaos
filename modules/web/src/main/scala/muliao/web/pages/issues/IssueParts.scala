@@ -2,6 +2,7 @@ package muliao.web.pages.issues
 
 import com.raquo.laminar.api.L.*
 import muliao.contract.*
+import muliao.web.core.AgentColor
 import muliao.web.ui.*
 
 import IssueModel.*
@@ -13,14 +14,14 @@ object IssueParts:
 
   /** 负责项目的色点；不着色时是灰点。 */
   def ownerDot(hue: Option[Int]): HtmlElement = hue match
-    case Some(h) => span(cls := "owner-color inline-block size-2.5 shrink-0 rounded-full bg-(--owner-fg)", styleAttr := ownerStyle(h), aria.hidden := true)
+    case Some(h) => span(cls := "owner-color inline-block size-2.5 shrink-0 rounded-full bg-(--owner-fg)", styleAttr := AgentColor.style(h), aria.hidden := true)
     case None    => span(cls := "inline-block size-2.5 shrink-0 rounded-full bg-muted", aria.hidden := true)
 
   /** 负责项目的胶囊：浅色底 + owner 色文字。 */
   def ownerChip(hue: Option[Int], name: String): HtmlElement =
     span(
       hue match
-        case Some(h) => Seq(cls := "owner-color inline-flex items-center gap-1.5 rounded-full bg-(--owner-bg) px-2 py-0.5 text-xs font-medium text-(--owner-fg)", styleAttr := ownerStyle(h))
+        case Some(h) => Seq(cls := "owner-color inline-flex items-center gap-1.5 rounded-full bg-(--owner-bg) px-2 py-0.5 text-xs font-medium text-(--owner-fg)", styleAttr := AgentColor.style(h))
         case None    => Seq(cls := "inline-flex items-center gap-1.5 rounded-full bg-default px-2 py-0.5 text-xs font-medium text-muted")
       ,
       ownerDot(hue),
@@ -29,7 +30,7 @@ object IssueParts:
 
   /** 左侧色条用 owner 色的卡片类与样式。 */
   def ownerBar(hue: Option[Int]): Seq[Modifier[HtmlElement]] = hue match
-    case Some(h) => Seq(cls := "owner-color border-l-(--owner-fg)", styleAttr := ownerStyle(h))
+    case Some(h) => Seq(cls := "owner-color border-l-(--owner-fg)", styleAttr := AgentColor.style(h))
     case None    => Seq(cls := "border-l-transparent")
 
   /** 选负责项目时每个 agent 前的色点。 */

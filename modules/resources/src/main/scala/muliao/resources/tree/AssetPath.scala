@@ -1,6 +1,6 @@
 package muliao.resources.tree
 
-import muliao.contract.{AgentName, AssetKind}
+import muliao.contract.{AgentName, AssetKind, Media, MediaKind}
 
 import java.nio.file.Path
 
@@ -12,6 +12,7 @@ import java.nio.file.Path
   * <owner>/mcp/<名>.json             MCP server
   * <owner>/secrets/<KEY>.toml        secret
   * <agent>/agent.toml、memory.md     agent 配置与私有记忆
+  * <agent>/avatar.png|jpg|webp|gif   agent 的头像（图片，界面显示用）
   * }}}
   * `<owner>` 是 `platform` 或 agent 名。`.` 开头的文件与目录不读也不校验。
   * 位置与路径的互换只在这里：路径 → 位置是 [[AssetPath.classify]]，资源文件 → 路径是 [[AssetPath.render]]。
@@ -25,6 +26,8 @@ enum AssetPath:
   case SkillAttachment(owner: Owner, name: String, relative: String) extends AssetPath, ResourceFile
   case Mcp(owner: Owner, name: String)                               extends AssetPath, ParsedFile
   case Secret(owner: Owner, key: String)                             extends AssetPath, ParsedFile
+  /** 头像图片；`file` 是文件名（`avatar.<扩展名>`） */
+  case Avatar(agent: AgentName, file: String)                        extends AssetPath, ResourceFile
   /** 目录本身（agent 目录、skills 目录、某个 skill 目录等），不是资源文件。 */
   case Directory(owner: Option[Owner])
   case Hidden
@@ -38,6 +41,7 @@ enum AssetPath:
     case SkillAttachment(o, _, _)              => Some(o)
     case Mcp(o, _)                             => Some(o)
     case Secret(o, _)                          => Some(o)
+    case Avatar(a, _)                          => Some(Owner.Agent(a))
     case Directory(o)                          => o
     case Hidden | Misplaced                    => None
 
@@ -75,6 +79,7 @@ object AssetPath:
     case SkillAttachment(o, n, rel)   => skillDir(o, n).resolve(rel)
     case Mcp(o, n)                    => ownerDir(o).resolve("mcp").resolve(s"$n.json")
     case Secret(o, k)                 => ownerDir(o).resolve("secrets").resolve(s"$k.toml")
+    case Avatar(a, f)                 => Path.of(a.value, f)
 
   /** 一项按名字分发的资源归 `owner` 时放在哪（skill 是目录）；共享记忆只能归平台、工具不是文件，其余为 None。 */
   def home(kind: AssetKind, name: String, owner: Owner): Option[Path] = kind match
@@ -104,6 +109,7 @@ object AssetPath:
         case (Owner.Platform, List("memory", f)) if f.endsWith(".md") => SharedMemory(f.stripSuffix(".md"))
         case (Owner.Agent(a), List("memory.md"))             => PrivateMemory(a)
         case (Owner.Agent(a), List("agent.toml"))            => AgentFile(a)
+        case (Owner.Agent(a), List(f)) if isAvatar(f)        => Avatar(a, f)
         case (_, List("skills"))                             => Directory(Some(owner))
         case (_, List("skills", _))                          => Directory(Some(owner))
         case (_, "skills" :: n :: List(SkillDoc.Main))       => SkillMain(owner, n)
@@ -114,6 +120,10 @@ object AssetPath:
         case (_, List("secrets", f)) if f.endsWith(".toml")  => Secret(owner, f.stripSuffix(".toml"))
         case _                                               => Misplaced
 
+  /** 头像文件名：`avatar.` 加界面能显示的图片扩展名。 */
+  def isAvatar(file: String): Boolean =
+    file.toLowerCase.startsWith("avatar.") && file.count(_ == '.') == 1 && Media.ofName(file).exists(_.kind == MediaKind.Image)
+
   /** 路径第一段对应的主人（资源目录根下的文件没有主人）。 */
   def ownerOf(relative: Path): Option[Owner] =
     Option.when(relative.getNameCount >= 2)(Owner.ofLabel(relative.getName(0).toString))
@@ -121,4 +131,4 @@ object AssetPath:
   /** 资源文件的规定位置（报错时提示用）。 */
   val layoutHint: String =
     "资源只能放在：platform/access.toml、platform/memory/<名>.md、<agent>/agent.toml、<agent>/memory.md、" +
-      "<owner>/skills/<名>/…、<owner>/mcp/<名>.json、<owner>/secrets/<KEY>.toml（owner 是 platform 或 agent 名）"
+      "<agent>/avatar.png（或 .jpg、.webp、.gif）、<owner>/skills/<名>/…、<owner>/mcp/<名>.json、<owner>/secrets/<KEY>.toml（owner 是 platform 或 agent 名）"

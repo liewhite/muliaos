@@ -1,6 +1,7 @@
 package muliao.web.pages.issues
 
 import muliao.contract.*
+import muliao.web.core.AgentColor
 
 /** issue 看板的纯逻辑：状态与优先级的显示、筛选条件与地址的互换、按状态分列、指派选项、负责项目配色。 */
 object IssueModel:
@@ -104,17 +105,8 @@ object IssueModel:
 
   // ---- 负责项目配色 ----
 
-  /** 相邻两个 agent 的色相间隔：黄金角，每加一个 agent 都落在已有色相间较大的空隙里。 */
-  private val GoldenAngle = 137.508
-
-  /** 负责项目的色相（0–360）：按 agent 的创建顺序（接口按创建时间列出）依次取黄金角，新建的 agent 不改已有颜色。
-    * agent 已删除或列表还没加载时为 None（不着色）。
-    */
-  def ownerHue(agents: List[AgentSummary], owner: Option[AgentId]): Option[Int] =
-    owner.flatMap(o => Option(agents.indexWhere(_.id == o)).filter(_ >= 0)).map(rank => math.round((rank * GoldenAngle) % 360).toInt)
-
-  /** 配合 owner-color 类（styles.css）得到 --owner-fg / --owner-bg。 */
-  def ownerStyle(hue: Int): String = s"--owner-hue: $hue"
+  /** 负责项目的颜色：就是这个 agent 的颜色（[[AgentColor]]，头像底色也用它）；没有负责项目时为 None。 */
+  def ownerHue(agents: List[AgentSummary], owner: Option[AgentId]): Option[Int] = owner.flatMap(AgentColor.hue(agents, _))
 
   // ---- 筛选（地址查询参数，见 Route） ----
 

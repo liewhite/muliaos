@@ -30,10 +30,15 @@ object ScannerSpec extends ZIOSpecDefault:
         AssetPath.SkillMain(alice, "deploy"),
         AssetPath.SkillAttachment(alice, "deploy", "scripts/run.sh"),
         AssetPath.Mcp(alice, "github"),
-        AssetPath.Secret(Owner.Platform, "API_KEY")
+        AssetPath.Secret(Owner.Platform, "API_KEY"),
+        AssetPath.Avatar(AgentName.wrap("alice"), "avatar.webp")
       )
       assertTrue(
         files.forall(f => AssetPath.classify(AssetPath.render(f)) == f),
+        // 不是图片、双扩展名、平台目录下的都不算头像
+        AssetPath.classify(Path.of("alice/avatar.svg")) == AssetPath.Misplaced,
+        AssetPath.classify(Path.of("alice/avatar.old.png")) == AssetPath.Misplaced,
+        AssetPath.classify(Path.of("platform/avatar.png")) == AssetPath.Misplaced,
         AssetPath.home(AssetKind.Memory, "x", alice).isEmpty,
         AssetPath.home(AssetKind.Skill, "deploy", alice).contains(Path.of("alice/skills/deploy"))
       )
@@ -60,6 +65,20 @@ object ScannerSpec extends ZIOSpecDefault:
         s.privateMemory(AgentName.wrap("alice")).exists(_.content == "私有"),
         s.sharedMemory("trading").isDefined,
         s.agentDirs == Set(AgentName.wrap("alice"))
+      )
+    },
+    test("头像：一个 agent 只用一个（按文件名取第一个，其余报出），版本随文件变") {
+      val root = tree("alice/avatar.png" -> "a", "alice/avatar.webp" -> "b", "bob/avatar.jpg" -> "c")
+      val s1   = Scanner.scan(root)
+      write(root.resolve("bob/avatar.jpg"), "longer")
+      val s2 = Scanner.scan(root)
+      val alice = AgentName.wrap("alice")
+      val bob   = AgentName.wrap("bob")
+      assertTrue(
+        s1.avatars.get(alice).map(_.path.getFileName.toString).contains("avatar.png"),
+        s1.problems.map(_.path.getFileName.toString) == List("avatar.webp"),
+        s1.avatars.get(bob).map(_.version) != s2.avatars.get(bob).map(_.version),
+        s1.avatars.get(alice).map(_.version) == s2.avatars.get(alice).map(_.version)
       )
     },
     test("读坏的文件跳过并报出原因，不影响别的") {

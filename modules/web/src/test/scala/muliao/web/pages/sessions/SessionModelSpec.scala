@@ -15,7 +15,29 @@ object SessionModelSpec extends ZIOSpecDefault:
   private def checkIn(at: Long)                 = TimelineItem(at, None, at, at, EntryView.Letter(SourceView.Event(EventKind.Job), s"c$at", Nil, checkIn = true))
   private val noThreads: CallView => Option[SessionSummary] = _ => None
 
+  private def agent(n: String, state: AgentState = AgentState.Active) =
+    AgentSummary(AgentId.wrap(n), AgentName.wrap(n), None, None, None, state, false, None)
+  private def session(id: String, a: String, at: Long, state: WorkState = WorkState.Idle, unread: Boolean = false) =
+    SessionSummary(SessionId.wrap(id), AgentId.wrap(a), a, id, Origin.User, state, unread, at, at)
+
   def spec = suite("会话页的纯逻辑")(
+    test("头像网格：要注意的在前、其余按最近活动、没会话的保持列表顺序；归档的只在有会话时出现；状态取最忙的") {
+      val as = List(agent("a"), agent("b"), agent("c"), agent("d"), agent("old", AgentState.Archived), agent("arch2", AgentState.Archived))
+      val ss = List(
+        session("1", "b", 50),
+        session("2", "c", 10, WorkState.Waiting),
+        session("3", "c", 5, WorkState.Running),
+        session("4", "d", 40, unread = true),
+        session("5", "d", 30, unread = true),
+        session("6", "arch2", 60)
+      )
+      val ts = tiles(as, ss)
+      assertTrue(
+        ts.map(_.agent.name.value) == List("d", "c", "arch2", "b", "a"),
+        ts.find(_.agent.name.value == "c").map(_.work).contains(WorkState.Running),
+        ts.find(_.agent.name.value == "d").map(_.unread).contains(2)
+      )
+    },
     test("公式：\\( \\) 与 \\[ \\] 换成 $，价格里的 $ 转义，代码不动") {
       assertTrue(
         MathText.normalize("面积 \\(a^2\\) 元") == "面积 $a^2$ 元",

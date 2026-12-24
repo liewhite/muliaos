@@ -1,6 +1,7 @@
 package muliao.web.shell
 
 import com.raquo.laminar.api.L.*
+import muliao.contract.{AgentId, SessionId}
 import muliao.web.core.*
 import muliao.web.pages
 import muliao.web.pwa.{Badge, Push, SwNavigate}
@@ -97,10 +98,16 @@ object Shell:
     div(
       cls := "h-full",
       child <-- route.splitMatchOne
-        .handleCase { case Route.Sessions(p) => p } { pane =>
-          listDetail(pages.sessions.SessionList.view(), pane, "选择一个会话") {
-            case SessionPane.New(agent) => pages.sessions.NewSessionPage.view(agent)
-            case SessionPane.Open(id)   => pages.sessions.SessionView.view(id)
+        .handleCase { case Route.Sessions(a, p) => (a, p) } { at =>
+          // 右侧的实例按它显示什么来区分：新会话随预选的 agent 换，打开的会话不因左列换了 agent 而重建
+          val detail: Signal[Option[Either[Option[AgentId], SessionId]]] = at.map {
+            case (a, Some(SessionPane.New))      => Some(Left(a))
+            case (_, Some(SessionPane.Open(id))) => Some(Right(id))
+            case (_, None)                       => None
+          }
+          listDetail(pages.sessions.SessionList.view(at.map(_._1).distinct), detail, "选择一个会话") {
+            case Left(agent) => pages.sessions.NewSessionPage.view(agent)
+            case Right(id)   => pages.sessions.SessionView.view(id)
           }
         }
         .handleCase { case Route.Agents(p) => p } { pane =>

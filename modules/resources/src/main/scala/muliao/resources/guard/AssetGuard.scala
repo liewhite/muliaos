@@ -57,6 +57,7 @@ object AssetGuard:
     case AssetPath.SkillMain(_, _) | AssetPath.SkillAttachment(_, _, _) => "Skills"
     case AssetPath.Mcp(_, _)                                      => "MCP servers"
     case AssetPath.Secret(_, _)                                   => "Secrets"
+    case AssetPath.Avatar(_, _)                                   => "Avatar"
 
   final case class Live(
       store: AssetStore,
@@ -123,6 +124,9 @@ object AssetGuard:
           ZIO
             .whenZIO(ZIO.attemptBlocking(!Files.isRegularFile(main)).orDie)(ZIO.fail(refused(s"先写 $main，再写附件")))
             .as(content)
+        // 文件工具只写文本，写出来的头像一定是坏图
+        case AssetPath.Avatar(_, _) =>
+          ZIO.fail(refused(s"头像是图片，文件工具只写文本：用 shell 把图片复制到 $path"))
         case AssetPath.Secret(_, key) if old.isEmpty =>
           ZIO.fail(refused(s"secret 文件不能手写新建：用 vault_set 存 $key 的值（要明文保存带 plain=true）"))
         case f: ParsedFile =>

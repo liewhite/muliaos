@@ -2,7 +2,7 @@ package muliao.resources
 
 import muliao.contract.*
 import muliao.platform.AppError
-import muliao.platform.server.{Endpoints, Route}
+import muliao.platform.server.{Endpoints, FileServe, Route}
 import muliao.resources.access.*
 import muliao.resources.agents.*
 import muliao.resources.guard.{AssetGuard, Expectation, FileFingerprint}
@@ -31,7 +31,7 @@ final case class ResourcesHttp(
 
   private def summary(a: AgentRecord, snap: Snapshot): AgentSummary =
     val p = snap.profiles.get(a.name)
-    AgentSummary(a.id, a.name, p.map(_.description), p.flatMap(_.group), p.map(_.model), a.state, a.isDefault)
+    AgentSummary(a.id, a.name, p.map(_.description), p.flatMap(_.group), p.map(_.model), a.state, a.isDefault, snap.avatars.get(a.name).map(_.version))
 
   private def grantView(item: String, kind: AssetKind, name: String, owner: Option[Owner], use: Grant, write: Option[Grant]) =
     GrantView(item, kind, name, owner.map(_.label), use.label, write.map(_.label))
@@ -77,6 +77,15 @@ final case class ResourcesHttp(
       as   <- agents.list
       snap <- store.snapshot
     yield as.map(summary(_, snap))
+
+  private def avatar(id: AgentId): IO[AppError, FileOut] =
+    for
+      a    <- agents.get(id)
+      snap <- store.snapshot
+      f    <- ZIO.fromOption(snap.avatars.get(a.name)).orElseFail(AppError.notFound(s"${a.name.value} 没有头像"))
+      name  = f.path.getFileName.toString
+      out  <- FileServe.respond(f.path, name, Media.ofName(name), None)
+    yield out
 
   private def createAgent(req: AgentCreate): IO[AppError, AgentDetail] =
     for
@@ -289,6 +298,7 @@ final case class ResourcesHttp(
   def routes: List[Route] =
     List(
       ResourcesApi.listAgents.secured(_ => listAgents),
+      ResourcesApi.agentAvatar.secured((id, _) => avatar(id)),
       ResourcesApi.createAgent.secured(createAgent),
       ResourcesApi.getAgent.secured(detail),
       ResourcesApi.updateAgent.secured((id, req) => updateAgent(id, req)),

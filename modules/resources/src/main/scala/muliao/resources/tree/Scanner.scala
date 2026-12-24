@@ -27,7 +27,8 @@ final case class Snapshot(
     secrets: List[SecretDoc],
     problems: List[Problem],
     /** 磁盘上出现过的每个按名字分发的资源及其主人（含没加载的），用于新建时查重名。 */
-    occupied: Map[(AssetKind, String), List[Owner]]
+    occupied: Map[(AssetKind, String), List[Owner]],
+    avatars: Map[AgentName, AvatarFile]
 ):
   def sharedMemory(name: String): Option[MemoryDoc] =
     memories.find(_.scope == MemoryScope.Shared(name))
@@ -45,6 +46,9 @@ final case class Snapshot(
       skills.map(s => NamedAsset(AssetKind.Skill, s.name.value, s.owner)) ++
       mcps.map(m => NamedAsset(AssetKind.Mcp, m.name, m.owner)) ++
       secrets.map(s => NamedAsset(AssetKind.Secret, s.key, s.owner))
+
+/** agent 的头像文件；`version` 随文件内容变（大小与修改时间），界面拼进地址当缓存键。 */
+final case class AvatarFile(path: Path, version: String)
 
 /** 按名字分发的一项资源：种类、名字、主人。 */
 final case class NamedAsset(kind: AssetKind, name: String, owner: Owner)
@@ -159,6 +163,16 @@ object Scanner:
         else agents.flatMap(_.parsed.toOption)
       }
 
+    // 一个 agent 只用一个头像：按文件名取第一个，其余的报出来
+    val avatars = classes.collect { case (p, AssetPath.Avatar(a, _)) => a -> p }.groupMap(_._1)(_._2).map { (a, ps) =>
+      // groupMap 的每组至少一个
+      val sorted = ps.sortBy(_.getFileName.toString)
+      val used   = sorted.head
+      sorted.tail.foreach(p => problems += Problem(p, s"已有头像 ${used.getFileName}，这份不用", Some(Owner.Agent(a)), None))
+      val attrs = Files.readAttributes(used, classOf[java.nio.file.attribute.BasicFileAttributes])
+      a -> AvatarFile(used, s"${attrs.size.toHexString}-${attrs.lastModifiedTime.toMillis.toHexString}")
+    }
+
     val misplaced = classes.collect { case (p, AssetPath.Misplaced) => p }
     misplaced.foreach(p => problems += Problem(p, s"不在规定位置，不加载。${AssetPath.layoutHint}", AssetPath.ownerOf(root.relativize(p)), None))
 
@@ -173,5 +187,6 @@ object Scanner:
       mcps = loaded.collect { case Parsed.Mcp(d) => d },
       secrets = loaded.collect { case Parsed.Secret(d) => d },
       problems = problems.result().sortBy(_.path.toString),
-      occupied = occupied
+      occupied = occupied,
+      avatars = avatars
     )

@@ -9,8 +9,8 @@ import scala.scalajs.js
 
 /** 会话分屏右侧打开的。 */
 enum SessionPane:
-  /** 新会话；`agent` 是预选的 agent（地址 `?agent=`） */
-  case New(agent: Option[AgentId])
+  /** 新会话（预选 [[Route.Sessions]] 的 agent） */
+  case New
   case Open(id: SessionId)
 
 /** agent 分屏右侧打开的。 */
@@ -62,14 +62,18 @@ enum Section(val admin: Boolean):
 
 /** 前端的页面，按布局分层：会话、agent 是列表与详情分屏，其余整页。地址与页面（含查询参数）一一对应：[[Route.parse]] 与 [[Route.url]] 互逆。 */
 enum Route:
-  case Sessions(pane: Option[SessionPane])
+  /** `agent`：左列打开的那个 agent 的会话列表（地址 `?agent=`，没有是头像网格），新会话也预选它 */
+  case Sessions(agent: Option[AgentId], pane: Option[SessionPane])
   case Agents(pane: Option[AgentPane])
   case Single(page: Page)
 
   def url: String = this match
-    case Sessions(None)                         => "/"
-    case Sessions(Some(SessionPane.New(agent))) => "/new" + Query.render("agent" -> agent.map(_.value))
-    case Sessions(Some(SessionPane.Open(id)))   => s"/sessions/${Query.enc(id.value)}"
+    case Sessions(agent, pane) =>
+      (pane match
+        case None                       => "/"
+        case Some(SessionPane.New)      => "/new"
+        case Some(SessionPane.Open(id)) => s"/sessions/${Query.enc(id.value)}"
+      ) + Query.render("agent" -> agent.map(_.value))
     case Agents(None)                           => "/agents"
     case Agents(Some(AgentPane.New))            => "/agents/new"
     case Agents(Some(AgentPane.Open(id)))       => s"/agents/${Query.enc(id.value)}"
@@ -94,8 +98,8 @@ enum Route:
 
   /** 属于导航里的哪一项（新会话不属于任何一项：它是居中的主按钮）。 */
   def section: Option[Section] = this match
-    case Sessions(Some(SessionPane.New(_))) => None
-    case Sessions(_)                        => Some(Section.Sessions)
+    case Sessions(_, Some(SessionPane.New)) => None
+    case Sessions(_, _)                     => Some(Section.Sessions)
     case Agents(_)                          => Some(Section.Agents)
     case Single(page) =>
       Some(page match
@@ -110,9 +114,9 @@ enum Route:
       )
 
 object Route:
-  val home: Route                                       = Sessions(None)
-  def newSession(agent: Option[AgentId] = None): Route  = Sessions(Some(SessionPane.New(agent)))
-  def session(id: SessionId): Route                     = Sessions(Some(SessionPane.Open(id)))
+  val home: Route                                       = Sessions(None, None)
+  def newSession(agent: Option[AgentId] = None): Route  = Sessions(agent, Some(SessionPane.New))
+  def session(id: SessionId, agent: Option[AgentId] = None): Route = Sessions(agent, Some(SessionPane.Open(id)))
   val agents: Route                                     = Agents(None)
   val agentNew: Route                                   = Agents(Some(AgentPane.New))
   def agent(id: AgentId): Route                         = Agents(Some(AgentPane.Open(id)))
@@ -126,10 +130,11 @@ object Route:
     val segs = path.split('/').toList.filter(_.nonEmpty).map(s => js.URIUtils.decodeURIComponent(s))
     val q    = Query.parse(search)
     def str(k: String): Option[String] = q.get(k).filter(_.nonEmpty)
+    def listed = str("agent").flatMap(a => AgentId.make(a).toOption)
     segs match
-      case Nil                           => Some(home)
-      case "new" :: Nil                  => Some(newSession(str("agent").flatMap(a => AgentId.make(a).toOption)))
-      case "sessions" :: id :: Nil       => SessionId.make(id).toOption.map(session)
+      case Nil                           => Some(Sessions(listed, None))
+      case "new" :: Nil                  => Some(newSession(listed))
+      case "sessions" :: id :: Nil       => SessionId.make(id).toOption.map(session(_, listed))
       case "notifications" :: Nil        => Some(Single(Page.Notifications))
       case "agents" :: Nil               => Some(agents)
       case "agents" :: "new" :: Nil      => Some(agentNew)

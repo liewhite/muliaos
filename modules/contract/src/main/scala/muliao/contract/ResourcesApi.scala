@@ -40,7 +40,9 @@ final case class AgentSummary(
     group: Option[String],
     model: Option[String],
     state: AgentState,
-    isDefault: Boolean
+    isDefault: Boolean,
+    /** 头像文件的版本（文件一换就变，拼进 [[ResourcesApi.agentAvatar]] 的地址当缓存键）；没放头像为 None */
+    avatar: Option[String]
 ) derives JsonCodec, Schema
 
 /** 权限规则能指到的资源种类。 */
@@ -206,6 +208,16 @@ object ResourcesApi:
   // agent.toml（模型、分组）改了只广播 assets，所以 agent 与角色的读接口也跟着 assets。
   val listAgents = agents.get.out(jsonBody[List[AgentSummary]]).name("listAgents").refreshedBy(Topic.Agents, Topic.Assets).description("现存的 agent（含归档的）。")
 
+  // 地址里的 v 是 AgentSummary.avatar：文件换了地址就变，所以同一地址可以一直缓存
+  val agentAvatar: Endpoint[Option[String], (AgentId, Option[String]), ApiError, FileOut, Any] =
+    agents.get
+      .in(path[AgentId]("id") / "avatar")
+      .in(query[Option[String]]("v"))
+      .out(FileOut.output)
+      .out(header("Cache-Control", "private, max-age=31536000, immutable"))
+      .name("agentAvatar")
+      .description("agent 的头像图片（资源目录里的 <agent>/avatar.*）；没放头像是 404。")
+
   val createAgent =
     agents.post.in(jsonBody[AgentCreate]).out(statusCode(StatusCode.Created)).out(jsonBody[AgentDetail]).name("createAgent")
 
@@ -262,7 +274,7 @@ object ResourcesApi:
       .description("删除 skill、MCP、secret 或共享记忆（全局记忆不能删）。")
 
   val all = List(
-    listAgents, createAgent, getAgent, updateAgent, deleteAgent, previewAgent, agentDefaults,
+    listAgents, agentAvatar, createAgent, getAgent, updateAgent, deleteAgent, previewAgent, agentDefaults,
     listRoles, putRole, deleteRole, checkRules,
     listAssets, readAssetFile, writeAssetFile, skillFiles, putSecret, transferAsset, deleteAsset
   )
