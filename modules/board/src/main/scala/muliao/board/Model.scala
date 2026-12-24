@@ -41,10 +41,10 @@ object By:
   val user: By   = By(Actor.User)
   val system: By = By(Actor.System(None))
 
-/** 时间线上的一条动态。字段改动每个字段一条。 */
+/** 时间线上的一条动态。字段改动每个字段一条。附件（附件库里的编号）挂在建 issue 与评论这两种动态上，随它们投给 agent。 */
 enum Activity derives JsonCodec:
-  case Created
-  case Commented(text: String)
+  case Created(files: List[FileId] = Nil)
+  case Commented(text: String, files: List[FileId] = Nil)
   case StatusChanged(from: IssueStatus, to: IssueStatus)
   case AssigneeChanged(from: Option[Assignee], to: Option[Assignee])
   case PriorityChanged(from: Priority, to: Priority)
@@ -68,6 +68,12 @@ enum Activity derives JsonCodec:
   case SessionFailed(error: String)
   /** 投不进 agent 的 issue 会话（如 agent 已归档） */
   case DeliveryFailed(agent: AgentId, reason: String)
+
+  /** 这条动态带的附件。 */
+  def attached: List[FileId] = this match
+    case Created(fs)      => fs
+    case Commented(_, fs) => fs
+    case _                => Nil
 
 /** 时间线的一条：何时、谁、做了什么。 */
 final case class IssueEvent(id: Long, issue: IssueId, at: Long, actor: Actor, activity: Activity)
@@ -102,7 +108,8 @@ final case class Draft(
     status: IssueStatus = IssueStatus.Backlog,
     priority: Priority = Priority.Unset,
     assignee: Option[Assignee] = None,
-    dependsOn: List[Upstream] = Nil
+    dependsOn: List[Upstream] = Nil,
+    files: List[FileId] = Nil
 )
 
 /** 改一个 issue：只改给出的字段。`assignee = Some(None)` 是去掉指派。`dependsOn` 是完整的新列表。 */

@@ -8,6 +8,7 @@ import muliao.platform.db.{Database, Tx}
 import muliao.platform.events.ChangeBus
 import muliao.resources.agents.Agents
 import muliao.sessions.*
+import muliao.sessions.store.UploadRow
 import zio.*
 
 import java.time.ZoneId
@@ -26,8 +27,8 @@ trait Board:
   def create(by: By, drafts: List[Draft]): IO[AppError, List[IssueId]]
   def update(by: By, id: IssueId, p: Patch): IO[AppError, Unit]
 
-  /** 评论。返回投给了哪些 agent（空：没投给任何会话，见 [[Rules.recipients]]）。 */
-  def comment(by: By, id: IssueId, text: String): IO[AppError, List[AgentId]]
+  /** 评论（正文与附件至少有一样；附件是附件库里已有的编号，随评论投给 agent）。返回投给了哪些 agent（空：没投给任何会话，见 [[Rules.recipients]]）。 */
+  def comment(by: By, id: IssueId, text: String, fileIds: List[FileId] = Nil): IO[AppError, List[AgentId]]
 
   /** 审核通过：改成 done。 */
   def approve(id: IssueId): IO[AppError, Unit]
@@ -58,19 +59,20 @@ object Board:
   /** issue 页的前端路由（交给用户的通知点开去这里）。 */
   def pageOf(id: IssueId): String = s"/issues/${id.value}"
 
-  val layer: ZLayer[Database & ChangeBus & Sessions & Notifications & Agents & GeneralSettings, Nothing, Board] =
+  val layer: ZLayer[Database & ChangeBus & Sessions & Files & Notifications & Agents & GeneralSettings, Nothing, Board] =
     ZLayer {
       for
         db <- ZIO.service[Database]
         bus <- ZIO.service[ChangeBus]
         s   <- ZIO.service[Sessions]
+        f   <- ZIO.service[Files]
         n   <- ZIO.service[Notifications]
         a   <- ZIO.service[Agents]
         g   <- ZIO.service[GeneralSettings]
-      yield Live(db, bus, s, n, a, g.timezone)
+      yield Live(db, bus, s, f, n, a, g.timezone)
     }
 
-  private final case class Live(db: Database, bus: ChangeBus, sessions: Sessions, notifications: Notifications, agents: Agents, zone: ZoneId)
+  private final case class Live(db: Database, bus: ChangeBus, sessions: Sessions, files: Files, notifications: Notifications, agents: Agents, zone: ZoneId)
       extends Board:
 
     private val now: UIO[Long] = Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -132,8 +134,10 @@ object Board:
         _    <- dispatch(by, down, evs)
       yield ()
 
-    /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言），返回投给了谁（投不进的也算，时间线上有记）。 */
-    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None): Tx[List[AgentId]] =
+    /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言；`attached`：这批动态带的附件，已在事务外查到），
+      * 返回投给了谁（投不进的也算，时间线上有记）。
+      */
+    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[List[AgentId]] =
       for
         st     <- Repo.statuses(issue.dependsOn)
         waiting = Rules.waitingOn(issue, st.get)
@@ -141,7 +145,7 @@ object Board:
         r      <- render(List(issue), events)
         _ <- ZIO.foreachDiscard(targets) { a =>
                sessions
-                 .deliverIn(Address.IssueOf(a, issue.id, s"#${issue.id.value} ${issue.title}"), Source.Issue(issue.id), r.letter(issue, st.get, events))
+                 .deliverIn(Address.IssueOf(a, issue.id, s"#${issue.id.value} ${issue.title}"), Source.Issue(issue.id), r.letter(issue, st.get, events), attached)
                  .zipRight(Repo.clearNudge(issue.id, a))
                  .catchSome { case AppError.Domain(_, why) =>
                    record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).unit
@@ -161,14 +165,21 @@ object Board:
         for
           evs <- Repo.eventsOf(after.id)
           r   <- render(List(after), Nil)
-          said = evs.reverseIterator.collectFirst { case IssueEvent(_, _, _, a, Activity.Commented(t)) if a.agent == by.actor.agent => t }
+          said = evs.reverseIterator.collectFirst { case IssueEvent(_, _, _, a, Activity.Commented(t, _)) if a.agent == by.actor.agent && t.trim.nonEmpty => t }
           body = said.getOrElse(s"${r.actor(by.actor)} 把它改成 ${after.status.label}，交给你处理。")
           _   <- notifications.notifyIn(Notice(s"#${after.id.value} 交给你：${after.title}", body, Target.Page(pageOf(after.id))))
         yield ()
       }.unit
 
     /** 改一个 issue 的通用流程：校验、写回、记动态、下游、交给用户的通知、投递。返回投给了谁。 */
-    private def apply(by: By, before: Issue, after0: Issue, activities: List[Activity], also: Option[AgentId] = None): Tx[List[AgentId]] =
+    private def apply(
+        by: By,
+        before: Issue,
+        after0: Issue,
+        activities: List[Activity],
+        also: Option[AgentId] = None,
+        attached: List[UploadRow] = Nil
+    ): Tx[List[AgentId]] =
       ZIO.when(activities.nonEmpty) {
         for
           t    <- now
@@ -177,7 +188,7 @@ object Board:
           evs  <- record(after.id, by.actor, activities)
           _    <- cascade(by, before.status, after)
           _    <- handover(by, Some(before), after)
-          to   <- dispatch(by, after, evs, also)
+          to   <- dispatch(by, after, evs, also, attached)
         yield to
       }.map(_.getOrElse(Nil))
 
@@ -232,6 +243,7 @@ object Board:
         links <- sessions.issueSessions(List(id))
         lns   <- agents.names(links.map(_.agent).toSet)
         sts   <- sessions.states(links.map(_.session))
+        uploads  <- files.lookup(events.flatMap(_.activity.attached))
       yield
         IssueDetail(
           summary = sum,
@@ -242,7 +254,7 @@ object Board:
           blocks = blk,
           events = events.map { e =>
             val (text, body) = r.activity(e.activity)
-            IssueEventView(e.id, e.at, r.actor(e.actor), e.actor.where, text, body)
+            IssueEventView(e.id, e.at, r.actor(e.actor), e.actor.where, text, body, e.activity.attached.flatMap(uploads.get).map(Timeline.file))
           },
           sessions = links.map(l => IssueSessionView(l.agent, lns(l.agent), l.session, sts.getOrElse(l.session, WorkState.Idle)))
         )
@@ -297,6 +309,7 @@ object Board:
              }
         keyGraph = drafts.flatMap(d => d.key.map(k => k -> d.dependsOn.collect { case Upstream.Key(u) => u })).toMap
         _ <- ZIO.foreachDiscard(Rules.cycle(keyGraph))(c => ZIO.fail(AppError.invalid(s"这一批的依赖成环：${c.mkString(" → ")}")))
+        attached <- ZIO.foreach(drafts)(d => files.find(d.files))
         ids <- db.write(
                  for
                    t   <- now
@@ -313,8 +326,10 @@ object Board:
                                checkUpstream(id, ups.filterNot(ids.contains)).as(issue)
                              }
                    _ <- ZIO.foreachDiscard(issues)(Repo.save)
-                   _ <- ZIO.foreachDiscard(issues) { i =>
-                          record(i.id, by.actor, List(Activity.Created)).flatMap(evs => handover(by, None, i) *> dispatch(by, i, evs))
+                   _ <- ZIO.foreachDiscard(issues.zip(attached)) { (i, rows) =>
+                          record(i.id, by.actor, List(Activity.Created(rows.map(_.id)))).flatMap(evs =>
+                            handover(by, None, i) *> dispatch(by, i, evs, attached = rows)
+                          )
                         }
                  yield ids
                )
@@ -333,10 +348,11 @@ object Board:
         yield ()
       )
 
-    def comment(by: By, id: IssueId, text: String): IO[AppError, List[AgentId]] =
+    def comment(by: By, id: IssueId, text: String, fileIds: List[FileId]): IO[AppError, List[AgentId]] =
       for
-        _  <- ZIO.fail(AppError.invalid("评论不能为空")).when(text.trim.isEmpty)
-        to <- db.write(Repo.require(id).flatMap(i => apply(by, i, i, List(Activity.Commented(text)))))
+        _    <- ZIO.fail(AppError.invalid("评论不能为空：正文和附件至少要有一样")).when(text.trim.isEmpty && fileIds.isEmpty)
+        rows <- files.find(fileIds.distinct)
+        to   <- db.write(Repo.require(id).flatMap(i => apply(by, i, i, List(Activity.Commented(text, rows.map(_.id))), attached = rows)))
       yield to
 
     private def reviewed(i: Issue): IO[AppError, Unit] = ZIO.fromEither(Rules.reviewable(i)).mapError(AppError.conflict)

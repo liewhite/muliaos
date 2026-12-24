@@ -1,10 +1,9 @@
 package muliao.workspace.tools
 
-import muliao.contract.FileView
 import muliao.platform.AppError
-import muliao.sessions.{Files, RunContext}
+import muliao.sessions.{Files, RunContext, Timeline}
 import muliao.toolkit.*
-import muliao.workspace.{FileAccess, FileContent, FileWrite, WriteMode}
+import muliao.workspace.{Attach, FileAccess, FileContent, FileWrite, WriteMode}
 import muliao.workspace.text.*
 import zio.*
 import zio.json.*
@@ -239,11 +238,7 @@ object FileTools:
   // ---- share_file ----
 
   def shareFile(access: FileAccess, files: Files): Tool[RunContext, Nothing] =
+    val attach = Attach(access, files)
     ShareFileDef { (in, ctx) =>
-      val path = FileAccess.resolve(ctx.workspace, in.path)
-      (for
-        bytes <- access.bytes(ctx.agent, path)
-        name   = Option(path.getFileName).map(_.toString).getOrElse(in.path)
-        row   <- files.upload(name, FileContent.mediaTypeOf(name, bytes), Chunk.fromArray(bytes))
-      yield ToolOutcome.text(FileView(row.id, row.name, row.mediaType, row.size).toJson)).mapError(rejected)
+      attach(ctx, in.path).mapBoth(rejected, row => ToolOutcome.text(Timeline.file(row).toJson))
     }

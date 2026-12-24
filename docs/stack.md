@@ -58,7 +58,7 @@
 | sessions | 会话与运行 | resources、models |
 | workspace | 文件、命令、后台任务、skill 脚本、页面 | sessions、exec |
 | notifications | 通知与推送 | sessions |
-| board | issue 看板 | sessions、notifications |
+| board | issue 看板 | sessions、notifications、workspace（agent 评论带的工作目录文件按它的读权限存成附件） |
 | triggers | 触发器 | sessions、notifications |
 | history | 工作历史、活动回顾、用量 | sessions、board |
 | app | 组装全部领域、程序入口 | 全部领域 |
@@ -132,6 +132,7 @@
 - **投递与事务**：每次改动在同一个写事务里写 issue、记动态、投信（会话领域的 `Sessions.deliverIn`，提交后会话才开始跑），不会出现「改了没投」或「投了没改」。投不进（agent 已归档等）只记一条「没能投给」的动态，改动照常提交。谁收信由纯函数 `Rules.recipients` 定：in_progress、指派给 agent、上游都结束 → 投给它（它在这个 issue 自己的会话里做的不投回）；否则只有用户的评论投给 owner。上游的「结束与否」变了时，在每个下游记一条动态并按同一规则投递，所以下游在最后一个上游结束时收到第一封信。
 - **停滞与请表态**：停滞在读的时候算（`Rules.stalled`：该有人处理、它的 issue 会话空闲或还没有，状态取 `Sessions.states`）。issue 会话做完一段工作（会话事件 `Settled` 且回答完）后如果 issue 还该它处理，投一封请表态的信；表 `issue_nudge` 记下已请过，下次有动态投给它时清掉，所以不会反复催。会话最终失败只记一条动态，不重投。
 - **审核**：`approve` / `sendBack` 只对指派给用户、还没结束的 issue 有效（否则 409）；打回给最近把指派改成用户的 agent（时间线里找），没有就给 owner。agent 把 issue 交给用户时（`Rules.handedToUser`）在同一事务里发通知，点开 `/issues/<号>`，正文取它刚写的评论。
+- **附件**（#2384）：挂在动态上（`Activity.Created(files)`、`Commented(text, files)`，存在 `activity` 的 JSON 里，旧记录缺字段读成空，不用迁移），内容在会话领域的附件库（`Files`）。用户先上传再引用编号，agent 的工具给工作目录路径，经工作区的 `Attach`（和 share_file 同一份：按读权限取字节、存附件库）换成编号；`Board` 在事务外 `Files.find` 核对存在，查到的上传记录交给 `Sessions.deliverIn` 随信附上；详情用 `Files.lookup`（查不到的略过，不让整页失败），issue_show 列出附件在本机的位置。
 - **时间线**：表 `issue_event` 只增不改，`actor` 是 `user` / `system` / agent 编号，`session_id` 是发生在哪个会话，`activity` 是 `Activity` 的 JSON。工作历史（#873）的「对 issue 的操作」从这里按时间、agent 取。
 - **工具参数里的枚举**：接口里已有的 `Labeled` 枚举（如 `IssueStatus`）直接当字段类型；只给工具用的（如叫停后的状态）是 Scala 3 enum 加 `@caseName("in_progress")` 并派生 zio-schema，JSON Schema 里就是带 `enum` 的字符串（`ToolArgs` 取 `@caseName`），解码也认它。
 - **测试**：`RulesSpec`（规则纯函数）、`BoardSpec`（真库、真会话与通知领域、假模型：投递规则、依赖放行、停滞与请表态、审核与冲突、会话失败、叫停、开始、删除、删 agent、工具、HTTP）。

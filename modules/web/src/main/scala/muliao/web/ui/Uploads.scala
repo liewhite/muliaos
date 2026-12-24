@@ -1,9 +1,8 @@
-package muliao.web.pages.sessions
+package muliao.web.ui
 
 import com.raquo.laminar.api.L.*
 import muliao.contract.*
 import muliao.web.core.*
-import muliao.web.ui.*
 import org.scalajs.dom
 
 import scala.util.{Failure as TryFailure, Success}

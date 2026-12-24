@@ -31,7 +31,7 @@ object BoardSpec extends ZIOSpecDefault:
       n   <- Notifications.make(env.get[Database], env.get[ChangeBus], noPush, "PUBLIC", Retry.Policy(10.millis, 40.millis, 400.millis))
       gen  = GeneralSettings(d.data, d.assets)
       b   <- Board.layer.build.provideSomeEnvironment[Scope](_ ++ env.add(n).add(gen)).map(_.get[Board])
-      all  = env.add(n).add(b).add(gen)
+      all  = env.add(n).add(b).add(gen).add[muliao.workspace.FileAccess](PlainFileAccess)
       p   <- probe
       a <- (for
              cs <- ZIO.collectAll(List(SessionLink.contribution, BoardLink.contribution))
@@ -387,6 +387,70 @@ object BoardSpec extends ZIOSpecDefault:
             out.contains("alice:已评论 #2"),
             out.contains("bob:已评论 #2"),
             ls2.nonEmpty
+          )
+      ))
+    },
+    test("附件：旧动态读得回；用户评论带的文件随信投给在做的 agent；agent 评论、建 issue 带工作目录里的文件；详情列出附件；正文和附件都没有的评论被拒") {
+      val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val tmp  = java.nio.file.Files.createTempDirectory("board-attach")
+      java.nio.file.Files.writeString(tmp.resolve("report.md"), "# 报告")
+      ZIO.scoped(fresh { req =>
+        val last = lastUserText(req)
+        if isAgent(req, "bob") then
+          seen.add(s"bob:${userTexts(req).mkString("\n")}")
+          Script.Say(List(text("收到")))
+        else if !isAgent(req, "alice") then Script.Say(List(text("好")))
+        else if last.contains("交报告") then
+          Script.Say(List(call("a1", "issue_comment", s"""{"issue_id":1,"body":"报告见附件","files":["${tmp.resolve("report.md")}"]}""")))
+        else if last.startsWith("已评论 #1") then
+          Script.Say(List(call("a2", "issue_create", s"""{"title":"带附件建","owner":"alice","files":["${tmp.resolve("report.md")}"]}""")))
+        else if last.startsWith("已建") then Script.Say(List(call("a3", "issue_show", """{"issue_id":1}""")))
+        else if last.startsWith("# Issue #1") then
+          seen.add(s"show:$last")
+          Script.Say(List(call("a4", "issue_comment", s"""{"issue_id":1,"body":"x","files":["${tmp.resolve("missing.md")}"]}""")))
+        else
+          seen.add(s"alice:$last")
+          Script.Say(List(text("完")))
+      }(
+        for
+          alice <- agent("alice")
+          bob   <- agent("bob")
+          b     <- board
+          fs    <- ZIO.service[Files]
+          shot  <- fs.upload("shot.png", "image/png", Chunk.fromArray("not-a-real-png".getBytes))
+          _     <- b.create(By.user, List(draft("看图", alice, assignee = Some(bob))))
+          _     <- settled(1, bob, 1)
+          empty <- b.comment(By.user, iid(1), "  ").either
+          ghost <- b.comment(By.user, iid(1), "x", List(FileId.wrap("nope"))).either
+          _     <- b.comment(By.user, iid(1), "", List(shot.id))
+          ls    <- eventually("bob 收到带附件的评论")(letters(1, bob))(_.exists(_.contains("附 1 个文件")))
+          bobS  <- sessionOf(1, bob).someOrFail(AppError.Internal("没有会话"))
+          tl    <- timeline(bobS)
+          s     <- userSession(alice, "交报告")
+          _     <- eventually("alice 做完")(timeline(s))(_.exists(_.parts.exists(_.text.contains("完"))))
+          d1    <- detail(1)
+          d2    <- detail(2)
+        yield
+          val out     = seen.toArray.toList.map(_.toString)
+          val letter  = tl.filter(_.kind == "letter").find(_.text.exists(_.contains("附 1 个文件")))
+          val byUser  = d1.events.find(e => e.actor == "用户" && e.text == "评论")
+          val byAlice = d1.events.find(e => e.actor == "alice" && e.text == "评论")
+          val show    = out.find(_.startsWith("show:")).getOrElse("")
+          assertTrue(
+            """{"Created":{}}""".fromJson[Activity] == Right(Activity.Created(Nil)),
+            """{"Commented":{"text":"旧"}}""".fromJson[Activity] == Right(Activity.Commented("旧", Nil)),
+            empty.isLeft,
+            ghost.left.exists(_.toString.contains("附件不存在")),
+            ls.exists(_.contains("用户 评论（附 1 个文件，见本条消息的附件）")),
+            letter.exists(_.files.map(_.name) == List("shot.png")),
+            out.exists(o => o.startsWith("bob:") && o.contains("[附件 shot.png（image/png")),
+            byUser.exists(e => e.comment.isEmpty && e.files.map(_.name) == List("shot.png")),
+            byAlice.exists(e => e.comment.contains("报告见附件") && e.files.map(_.name) == List("report.md")),
+            d2.events.headOption.exists(e => e.text == "建了这个 issue" && e.files.map(_.name) == List("report.md")),
+            show.contains("  报告见附件\n  [附件 report.md（"),
+            show.contains("  [附件 shot.png（image/png，14 字节）："),
+            out.exists(o => o.startsWith("alice:") && o.contains("missing.md")),
+            d1.events.count(_.text == "评论") == 2
           )
       ))
     },

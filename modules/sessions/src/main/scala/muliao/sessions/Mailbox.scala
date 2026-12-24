@@ -26,14 +26,14 @@ private[sessions] final case class Mailbox(kernel: Kernel, files: Files, agents:
       _      <- ZIO.foreachDiscard(result)(d => doorbell.ring(d.session))
     yield result
 
-  /** 在调用方的写事务里投一封只有文字的信（看板：与 issue 的改动同一事务提交）；提交后才开始跑。
-    * 只收来源与文字：附件要先核对存在（[[deliver]] 在事务外做），这里写不进来。
+  /** 在调用方的写事务里投一封信（看板：与 issue 的改动同一事务提交）；提交后才开始跑。
+    * 附件只收已查到的上传记录：核对存在在事务外做（同 [[deliver]]），这里不再查。
     */
-  def deliverIn(to: Address, source: Source, text: String, dedupe: Option[String]): Tx[Option[Delivered]] =
+  def deliverIn(to: Address, source: Source, text: String, files: List[UploadRow], dedupe: Option[String]): Tx[Option[Delivered]] =
     for
       _      <- requireActive(to)
       t      <- now
-      result <- deliverTx(to, Letter(source, text), dedupe, t)
+      result <- deliverTx(to, Letter(source, text, Chunk.from(files.map(_.id))), dedupe, t)
       _      <- ZIO.foreachDiscard(result)(d => afterCommit(doorbell.ring(d.session)))
     yield result
 

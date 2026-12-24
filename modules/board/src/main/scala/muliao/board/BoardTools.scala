@@ -3,7 +3,8 @@ package muliao.board
 import muliao.contract.*
 import muliao.platform.AppError
 import muliao.resources.agents.Agents
-import muliao.sessions.RunContext
+import muliao.sessions.{Files, RunContext}
+import muliao.workspace.Attach
 import muliao.toolkit.*
 import zio.*
 import zio.json.*
@@ -52,7 +53,8 @@ object BoardTools:
       @description("优先级") priority: Priority = Priority.Unset,
       @description("agent 名、`user`，或不给（不指派）") assignee: Option[String] = None,
       @fieldName("depends_on") @description("等这些已有 issue 结束（done 或 cancelled）才投递") dependsOn: List[Long] = Nil,
-      @fieldName("depends_on_keys") @description("等本批里这些键的项结束才投递") dependsOnKeys: List[String] = Nil
+      @fieldName("depends_on_keys") @description("等本批里这些键的项结束才投递") dependsOnKeys: List[String] = Nil,
+      @description("要附上的文件：工作目录里的路径（相对路径按工作目录解析），存进附件库，用户在 issue 页能看、能下载，处理它的 agent 随这条动态收到") files: List[String] = Nil
   )
   given Schema[ItemIn] = DeriveSchema.gen[ItemIn]
 
@@ -64,6 +66,7 @@ object BoardTools:
       @description("优先级") priority: Priority = Priority.Unset,
       @description("agent 名、`user`，或不给（不指派）") assignee: Option[String] = None,
       @fieldName("depends_on") @description("等这些 issue 结束（done 或 cancelled）才投递；不能成环") dependsOn: List[Long] = Nil,
+      @description("要附上的文件：工作目录里的路径（相对路径按工作目录解析），存进附件库，用户在 issue 页能看、能下载，处理它的 agent 随这条动态收到") files: List[String] = Nil,
       @description("一次建一批互相依赖的（给了它就不给上面的单项字段）：每项可带 key，别的项用 depends_on_keys 引用；任一项不合法整批不建，建完才投递")
       issues: List[ItemIn] = Nil
   )
@@ -84,7 +87,8 @@ object BoardTools:
 
   final case class CommentIn(
       @fieldName("issue_id") @description("issue 号") issueId: Long,
-      @description("评论正文（Markdown）：进展、发现、结果、给用户的问题") body: String
+      @description("评论正文（Markdown）：进展、发现、结果、给用户的问题") body: String,
+      @description("要附上的文件：工作目录里的路径（相对路径按工作目录解析），存进附件库，用户在 issue 页能看、能下载，处理它的 agent 随这条动态收到") files: List[String] = Nil
   )
   given Schema[CommentIn] = DeriveSchema.gen[CommentIn]
 
@@ -145,7 +149,7 @@ object BoardTools:
 
   val IssueCommentDef = ToolDef[RunContext, CommentIn](
     "issue_comment",
-    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里。评论投给正在处理它的 agent；没人处理时，用户的评论投给 owner，agent 的评论不投给谁（结果会说明）。",
+    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里；产出的文件（截图、报告、表格）用 files 附在评论上。评论投给正在处理它的 agent；没人处理时，用户的评论投给 owner，agent 的评论不投给谁（结果会说明）。",
     Access.Write,
     Scheduling.Ordered
   )
@@ -160,7 +164,8 @@ object BoardTools:
   /** 本领域工具的静态定义（进全部内置工具目录）。 */
   val specs: List[ToolSpec] = List(IssueListDef, IssueShowDef, IssueCreateDef, IssueUpdateDef, IssueCommentDef, IssueStopDef).map(_.spec)
 
-  def all(board: Board, agents: Agents, zone: ZoneId): List[Tool[RunContext, Nothing]] =
+  /** `attach`：把工作目录里的文件存成附件；`files`：issue_show 列出附件在本机的位置（agent 用 read_file 看）。 */
+  def all(board: Board, agents: Agents, attach: Attach, files: Files, zone: ZoneId): List[Tool[RunContext, Nothing]] =
     val iso  = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(zone)
     val time = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(zone)
 
@@ -199,7 +204,7 @@ object BoardTools:
 
     def links(ls: List[IssueLink]): String = if ls.isEmpty then "无" else ls.map(l => s"#${l.id.value} (${l.status.label})").mkString(", ")
 
-    def show(d: IssueDetail, recent: Option[Int]): String =
+    def show(d: IssueDetail, recent: Option[Int], where: FileId => String): String =
       val s       = d.summary
       val kept    = recent.fold(d.events)(d.events.takeRight)
       val omitted = d.events.size - kept.size
@@ -207,8 +212,9 @@ object BoardTools:
       val sessions =
         if d.sessions.isEmpty then "" else "\n处理它的会话：" + d.sessions.map(v => s"${v.agentName}（${v.state}，${v.session.value}）").mkString("，")
       val events = kept.map { e =>
-        val head = s"- [${time.format(Instant.ofEpochMilli(e.at))}] ${e.actor} ${e.text}"
-        e.comment.fold(head)(c => head + "：\n" + c.linesIterator.map("  " + _).mkString("\n"))
+        val head  = s"- [${time.format(Instant.ofEpochMilli(e.at))}] ${e.actor} ${e.text}"
+        val lines = e.comment.toList.flatMap(_.linesIterator) ++ e.files.map(f => s"[附件 ${f.name}（${f.mediaType}，${f.size} 字节）：${where(f.id)}]")
+        if lines.isEmpty then head else head + "：\n" + lines.map("  " + _).mkString("\n")
       }
       s"""# Issue #${s.id.value}：${s.title}
          |owner：${s.ownerName.getOrElse("无")} | 状态：${s.status.label} | 优先级：${s.priority.label} | 指派：${s.assigneeName.getOrElse("无")}${s.assigneeState.fold("")(st => s"（${st.label}）")}${if s.stalled then " | 没人在处理" else ""} | 建立者：${d.createdBy}
@@ -221,7 +227,13 @@ object BoardTools:
 
     val issueShow = IssueShowDef { (in, _) =>
       val recent = ZIO.foreach(in.recent)(n => if n >= 1 then ZIO.succeed(n) else ZIO.fail(AppError.invalid(s"recent 要 ≥ 1，收到 $n；看全部就不给")))
-      run(recent.zip(issueId(in.issueId)).flatMap((r, id) => board.show(id).map(_ -> r)))(show.tupled)
+      run(
+        for
+          (r, id) <- recent.zip(issueId(in.issueId))
+          d       <- board.show(id)
+          rows    <- files.lookup(d.events.flatMap(_.files.map(_.id)))
+        yield show(d, r, f => rows.get(f).fold("已不在附件库")(u => files.path(u.sha256).toString))
+      )(identity)
     }
 
     def draft(i: ItemIn): IO[AppError, Draft] =
@@ -231,18 +243,22 @@ object BoardTools:
         up <- ZIO.foreach(i.dependsOn)(issueId)
       yield Draft(i.key, i.title, o, i.description, i.status, i.priority, a, up.map(Upstream.Existing(_)) ++ i.dependsOnKeys.map(Upstream.Key(_)))
 
+    /** agent 给的文件路径存成附件，得到编号（读不了的报错，什么都不建）。 */
+    def attached(ctx: RunContext, paths: List[String]): IO[AppError, List[FileId]] = ZIO.foreach(paths)(p => attach(ctx, p).map(_.id))
+
     val issueCreate = IssueCreateDef { (in, ctx) =>
       val single = in.title.isDefined || in.owner.isDefined
       val drafts: IO[AppError, List[Draft]] = (single, in.issues) match
         case (true, _ :: _) => ZIO.fail(AppError.invalid("给了 issues 就不要再给单项的 title、owner"))
         case (false, Nil)   => ZIO.fail(AppError.invalid("要么给 title 与 owner 建一个，要么给 issues 建一批"))
-        case (false, items) => ZIO.foreach(items)(draft)
+        case (false, items) => ZIO.foreach(items)(i => draft(i).zipWith(attached(ctx, i.files))((d, fs) => d.copy(files = fs)))
         case (true, Nil) =>
           for
             t <- ZIO.fromOption(in.title).orElseFail(AppError.invalid("缺 title"))
             o <- ZIO.fromOption(in.owner).orElseFail(AppError.invalid("缺 owner：负责项目的 agent，通常是你自己"))
             d <- draft(ItemIn(None, t, o, in.description, in.status, in.priority, in.assignee, in.dependsOn))
-          yield List(d)
+            fs <- attached(ctx, in.files)
+          yield List(d.copy(files = fs))
       run(drafts.flatMap(ds => board.create(by(ctx), ds).map(ds.zip(_))))(created =>
         "已建：" + created.map((d, id) => s"#${id.value}（${d.status.label}）${d.title}").mkString("；")
       )
@@ -264,7 +280,7 @@ object BoardTools:
     // 在别处评论却没投给任何会话时说明，免得评论者以为对方会看到（#1549）；在这个 issue 自己的会话里评论是记录自己的进展，不提示。
     val issueComment = IssueCommentDef { (in, ctx) =>
       val b = by(ctx)
-      run(issueId(in.issueId).flatMap(id => board.comment(b, id, in.body).map(id -> _))) {
+      run(issueId(in.issueId).zip(attached(ctx, in.files)).flatMap((id, fs) => board.comment(b, id, in.body, fs).map(id -> _))) {
         case (id, Nil) if !b.inIssue.contains(id) =>
           s"已评论 #${id.value}；但没投给任何 agent，评论只留在时间线上：只有 in_progress、指派给 agent、上游都已结束的 issue 才有 agent 在处理。" +
             "要某个 agent 处理，就 issue_update 让它满足这三条（在等上游的要等上游结束），或另建 issue。"

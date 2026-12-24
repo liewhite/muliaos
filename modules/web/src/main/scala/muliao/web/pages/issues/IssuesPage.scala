@@ -142,22 +142,26 @@ object IssuesPage:
     val owner    = Var(Option.empty[AgentId])
     val deps     = Var("")
     val parsed   = deps.signal.map(parseRefs)
+    val uploads  = new Uploads
     val act      = new Action
-    val ready    = title.signal.combineWith(owner.signal, parsed).map((t, o, p) => t.trim.nonEmpty && o.isDefined && p.isDefined)
+    val ready    = title.signal.combineWith(owner.signal, parsed, uploads.blocking).map((t, o, p, b) => t.trim.nonEmpty && o.isDefined && p.isDefined && !b)
     def submit(): Unit =
       (owner.now(), parseRefs(deps.now())) match
         case (Some(o), Some(ds)) if title.now().trim.nonEmpty =>
-          val req = NewIssue(title.now().trim, o, desc.now(), status.now(), priority.now(), assignee.now().toAssignee, ds)
+          val sent = uploads.done
+          val req  = NewIssue(title.now().trim, o, desc.now(), status.now(), priority.now(), assignee.now().toAssignee, ds, sent.map(_.file.id))
           act.run(Http.call(BoardApi.create)(req)).foreach { ok =>
             if ok then
               title.set("")
               desc.set("")
               deps.set("")
+              uploads.remove(sent.map(_.key).toSet)
           }
         case _ => ()
     Ui.collapsibleCard("新建 issue")(Seq[Modifier[HtmlElement]](
       Fields.text("标题", title),
-      Fields.area("描述（Markdown）", desc, rowsN = 4),
+      div(uploads.onPasteFiles, Fields.area("描述（Markdown）", desc, rowsN = 4)),
+      uploads.pendingView,
       div(
         cls := "grid grid-cols-1 gap-3 sm:grid-cols-2",
         AgentPicker[AgentId]("负责项目（owner）", owner.signal, o => owner.set(Some(o)), agents, _.id, prefix = ownerPrefix, hint = Some("转派给别人做也不变")),
@@ -168,7 +172,11 @@ object IssuesPage:
       depsField("依赖的 issue（编号，逗号分隔，可不填）", deps),
       p(cls := "text-xs text-muted", "指派给 agent 且状态为进行中时，会唤醒它来处理；有依赖的要等依赖全部完成或取消后才唤醒。"),
       act.errorView(),
-      div(Ui.btn(pending = act.busy.signal, disabledIf = ready.map(!_))("创建", onClick --> (_ => submit())))
+      div(
+        cls := "flex items-center gap-2",
+        uploads.attachButton(act.busy.signal),
+        Ui.btn(pending = act.busy.signal, disabledIf = ready.map(!_))("创建", onClick --> (_ => submit()))
+      )
     ))
 
   // ---- 列表 ----

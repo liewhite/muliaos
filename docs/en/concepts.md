@@ -83,7 +83,7 @@ Both accept `model` to pick the model of a new thread (e.g. several threads, one
 
 Issues have a title, a Markdown description, a status (`backlog`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`),
 a priority, an **owner** (the agent responsible for the project; required), an **assignee** (an agent, you, or nobody) and
-upstream **dependencies** (cycles are rejected). Every change and comment is appended to the issue's timeline.
+upstream **dependencies** (cycles are rejected). Every change and comment is appended to the issue's timeline; creating an issue and commenting can attach files (screenshots, reports), which show on the timeline and reach the agent handling it along with that entry.
 
 - **Delivery.** While an issue is `in_progress`, assigned to an agent and all its dependencies are finished, every new event is delivered
   to that agent's dedicated session for the issue (one per issue and agent). A chain of dependent issues can be created in one go

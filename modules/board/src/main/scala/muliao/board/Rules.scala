@@ -27,8 +27,8 @@ object Rules:
       case Some(a) => if by.isOwnWork(a, i.id) then Nil else List(a)
       case None =>
         val userComment = by.actor == Actor.User && activities.exists {
-          case Activity.Commented(_) => true
-          case _                     => false
+          case Activity.Commented(_, _) => true
+          case _                        => false
         }
         if userComment then i.owner.toList else Nil
 
@@ -107,8 +107,8 @@ final class Render(names: AgentId => String, zone: ZoneId):
 
   /** 一条动态：一句话与正文（评论、打回理由、错误）。 */
   def activity(a: Activity): (String, Option[String]) = a match
-    case Activity.Created                  => ("建了这个 issue", None)
-    case Activity.Commented(t)             => ("评论", Some(t))
+    case Activity.Created(_)               => ("建了这个 issue", None)
+    case Activity.Commented(t, _)          => ("评论", Some(t).filter(_.trim.nonEmpty))
     case Activity.StatusChanged(f, t)      => (s"把状态从 ${f.label} 改成 ${t.label}", None)
     case Activity.AssigneeChanged(f, t)    => (s"把指派从 ${assignee(f)} 改成 ${assignee(t)}", None)
     case Activity.PriorityChanged(f, t)    => (s"把优先级从 ${f.label} 改成 ${t.label}", None)
@@ -125,10 +125,11 @@ final class Render(names: AgentId => String, zone: ZoneId):
     case Activity.SessionFailed(e)         => ("记下：issue 会话最终失败，不自动重投（会话页可重试）", Some(e))
     case Activity.DeliveryFailed(a, r)     => (s"没能投给 ${names(a)}：$r", None)
 
-  /** 时间线的一行（正文缩进跟在下面）。 */
+  /** 投给 agent 的信里的一条动态（正文缩进跟在下面）；带的附件随信附上，这里只注明个数。 */
   def line(e: IssueEvent): String =
     val (text, body) = activity(e.activity)
-    val head         = s"- [${time(e.at)}] ${actor(e.actor)} $text"
+    val n            = e.activity.attached.size
+    val head         = s"- [${time(e.at)}] ${actor(e.actor)} $text" + (if n > 0 then s"（附 $n 个文件，见本条消息的附件）" else "")
     body.fold(head)(b => head + "：\n" + b.linesIterator.map("  " + _).mkString("\n"))
 
   /** 一行摘要：标题、状态、指派、依赖。 */

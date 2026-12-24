@@ -250,49 +250,63 @@ object IssueView:
       cls := "flex flex-col gap-3",
       children <-- d.map(_.events).splitSeq(_.id) { sig =>
         val e = sig.now()
-        e.comment match
-          case Some(body) =>
-            li(
-              Ui.card(
+        // 有正文或附件的（评论、带附件建的）显示成卡片，其余是一行
+        if e.comment.isDefined || e.files.nonEmpty then
+          li(
+            Ui.card(
+              div(
+                cls := "card__content flex flex-col gap-1 p-3",
                 div(
-                  cls := "card__content flex flex-col gap-1 p-3",
-                  div(
-                    cls := "flex items-center gap-2 text-xs text-muted",
-                    span(cls := "font-medium text-foreground", e.actor),
-                    span(e.text),
-                    span(Format.time(e.at)),
-                    sourceSession(e.session)
-                  ),
-                  Markdown.view(body)
-                )
+                  cls := "flex items-center gap-2 text-xs text-muted",
+                  span(cls := "font-medium text-foreground", e.actor),
+                  span(e.text),
+                  span(Format.time(e.at)),
+                  sourceSession(e.session)
+                ),
+                e.comment.map(Markdown.view(_)),
+                Attachments.list(e.files)
               )
             )
-          case None =>
-            li(
-              cls := "flex items-center gap-2 px-1 text-xs text-muted",
-              span(cls := "size-1.5 shrink-0 rounded-full bg-muted", aria.hidden := true),
-              span(cls := "font-medium text-foreground", e.actor),
-              span(cls := "min-w-0 break-words", e.text),
-              span(cls := "ml-auto shrink-0", Format.time(e.at)),
-              sourceSession(e.session)
-            )
+          )
+        else
+          li(
+            cls := "flex items-center gap-2 px-1 text-xs text-muted",
+            span(cls := "size-1.5 shrink-0 rounded-full bg-muted", aria.hidden := true),
+            span(cls := "font-medium text-foreground", e.actor),
+            span(cls := "min-w-0 break-words", e.text),
+            span(cls := "ml-auto shrink-0", Format.time(e.at)),
+            sourceSession(e.session)
+          )
       }
     )
 
+  /** 评论框：正文与附件（选择、粘贴即上传）至少有一样，上传中或有失败未移除的不能发。 */
   private def commentBox(id: IssueId): HtmlElement =
-    val text = Var("")
-    val act  = new Action
+    val text    = Var("")
+    val uploads = new Uploads
+    val act     = new Action
+    val ready   = text.signal.combineWith(uploads.ids, uploads.blocking).map((t, ids, b) => (t.trim.nonEmpty || ids.nonEmpty) && !b)
+    val readyNow = Var(false)
     def post(): Unit =
       // 快捷键不经过按钮的禁用状态：请求进行中再按一次不能重复发表
-      if !act.busy.now() && text.now().trim.nonEmpty then
-        act.run(Http.call(BoardApi.comment)((id, CommentIn(text.now())))).foreach(ok => if ok then text.set(""))
+      if !act.busy.now() && readyNow.now() then
+        val sent = uploads.done
+        act.run(Http.call(BoardApi.comment)((id, CommentIn(text.now(), sent.map(_.file.id))))).foreach { ok =>
+          if ok then
+            text.set("")
+            uploads.remove(sent.map(_.key).toSet)
+        }
     Ui.card(
+      ready --> readyNow,
       div(
         cls := "card__content flex flex-col gap-2",
-        Fields.area("评论", text, rowsN = 3, onSubmit = Some(() => post())),
+        div(uploads.onPasteFiles, Fields.area("评论", text, rowsN = 3, onSubmit = Some(() => post()))),
+        uploads.pendingView,
         act.errorView(),
         div(
-          Ui.btn(pending = act.busy.signal, disabledIf = text.signal.map(_.trim.isEmpty))("发表评论", onClick --> (_ => post()))
+          cls := "flex items-center gap-2",
+          uploads.attachButton(act.busy.signal),
+          Ui.btn(pending = act.busy.signal, disabledIf = ready.map(!_))("发表评论", onClick --> (_ => post()))
         )
       )
     )

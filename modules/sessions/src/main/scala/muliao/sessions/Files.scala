@@ -20,6 +20,9 @@ trait Files:
   def upload(name: String, mediaType: String, bytes: Chunk[Byte]): IO[AppError, UploadRow]
   def find(ids: List[FileId]): IO[AppError, List[UploadRow]]
 
+  /** 查这些编号的上传记录，查不到的不在结果里（显示旧记录用：缺一个不该让整页失败）。 */
+  def lookup(ids: List[FileId]): IO[AppError, Map[FileId, UploadRow]]
+
 object Files:
   val layer: URLayer[SessionPaths & Database & SessionSettings, Files] = ZLayer.derive[Live]
 
@@ -61,12 +64,13 @@ object Files:
         _   <- db.write(Repo.insertUpload(row))
       yield row
 
+    def lookup(ids: List[FileId]): IO[AppError, Map[FileId, UploadRow]] =
+      if ids.isEmpty then ZIO.succeed(Map.empty)
+      else db.read(Repo.uploadsOf(ids.distinct)).map(_.map(r => r.id -> r).toMap)
+
     def find(ids: List[FileId]): IO[AppError, List[UploadRow]] =
-      if ids.isEmpty then ZIO.succeed(Nil)
-      else
-        db.read(Repo.uploadsOf(ids)).flatMap { rows =>
-          val found   = rows.map(r => r.id -> r).toMap
-          val missing = ids.filterNot(found.contains)
-          if missing.isEmpty then ZIO.succeed(ids.map(found))
-          else ZIO.fail(AppError.invalid(s"附件不存在：${missing.map(_.value).mkString("、")}（先上传再引用）"))
-        }
+      lookup(ids).flatMap { found =>
+        val missing = ids.filterNot(found.contains)
+        if missing.isEmpty then ZIO.succeed(ids.map(found))
+        else ZIO.fail(AppError.invalid(s"附件不存在：${missing.map(_.value).mkString("、")}（先上传再引用）"))
+      }

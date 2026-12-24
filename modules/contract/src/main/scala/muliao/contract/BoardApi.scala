@@ -84,6 +84,7 @@ final case class IssueLink(id: IssueId, title: String, status: IssueStatus) deri
   * @param session 发生在哪个会话（agent 经工具做的、会话失败）
   * @param text    一句话说明
   * @param comment 评论、打回理由、留言的正文（Markdown）
+  * @param files   这条动态带的附件（评论、建 issue 时附上的）
   */
 final case class IssueEventView(
     id: Long,
@@ -91,7 +92,8 @@ final case class IssueEventView(
     actor: String,
     session: Option[SessionId],
     text: String,
-    comment: Option[String]
+    comment: Option[String],
+    files: List[FileView] = Nil
 ) derives JsonCodec, Schema
 
 /** 处理这个 issue 的一个会话。 */
@@ -108,7 +110,7 @@ final case class IssueDetail(
     sessions: List[IssueSessionView]
 ) derives JsonCodec, Schema
 
-/** 新建一个 issue。 */
+/** 新建一个 issue。`files`：先上传的附件，挂在「建了这个 issue」这条动态上。 */
 final case class NewIssue(
     title: String,
     owner: AgentId,
@@ -116,7 +118,8 @@ final case class NewIssue(
     status: IssueStatus = IssueStatus.Backlog,
     priority: Priority = Priority.Unset,
     assignee: Option[Assignee] = None,
-    dependsOn: List[IssueId] = Nil
+    dependsOn: List[IssueId] = Nil,
+    files: List[FileId] = Nil
 ) derives JsonCodec, Schema
 
 /** 改一个 issue：只改给出的字段（界面只提交改过的，不覆盖别人同时改的其他字段）。`unassign` 去掉指派。`dependsOn` 是完整的新列表。 */
@@ -131,7 +134,8 @@ final case class IssuePatch(
     dependsOn: Option[List[IssueId]] = None
 ) derives JsonCodec, Schema
 
-final case class CommentIn(body: String) derives JsonCodec, Schema
+/** 评论：正文与先上传的附件，至少有一样。 */
+final case class CommentIn(body: String, files: List[FileId] = Nil) derives JsonCodec, Schema
 
 /** 打回的理由。 */
 final case class SendBackIn(reason: String) derives JsonCodec, Schema

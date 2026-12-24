@@ -19,11 +19,11 @@ final case class BoardHttp(board: Board):
       BoardApi.get.secured(board.show),
       BoardApi.create.secured(n =>
         board
-          .create(By.user, List(Draft(None, n.title, n.owner, n.description, n.status, n.priority, n.assignee, n.dependsOn.map(Upstream.Existing(_)))))
+          .create(By.user, List(Draft(None, n.title, n.owner, n.description, n.status, n.priority, n.assignee, n.dependsOn.map(Upstream.Existing(_)), n.files)))
           .flatMap(ids => board.show(ids.head))
       ),
       BoardApi.update.secured((id, p) => patch(p).flatMap(board.update(By.user, id, _)) *> board.show(id)),
-      BoardApi.comment.secured((id, c) => board.comment(By.user, id, c.body).unit),
+      BoardApi.comment.secured((id, c) => board.comment(By.user, id, c.body, c.files).unit),
       BoardApi.approve.secured(board.approve),
       BoardApi.sendBack.secured((id, r) => board.sendBack(id, r.reason)),
       BoardApi.stop.secured((id, s) => ZIO.fromEither(Halt.make(s.status, s.message)).mapError(AppError.invalid).flatMap(board.stop(By.user, id, _))),

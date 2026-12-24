@@ -39,7 +39,7 @@ object HistorySpec extends ZIOSpecDefault:
       gen  = GeneralSettings(d.data, d.assets)
       b   <- Board.layer.build.provideSomeEnvironment[Scope](_ ++ env.add(n).add(gen)).map(_.get[Board])
       h   <- History.layer.build.provideSomeEnvironment[Scope](_ ++ env.add(n).add(b).add(gen)).map(_.get[History])
-      all  = env.add(n).add(b).add(gen).add(h).add(d)
+      all  = env.add(n).add(b).add(gen).add(h).add(d).add[muliao.workspace.FileAccess](muliao.board.PlainFileAccess)
       p   <- probe
       a <- (for
              cs <- ZIO.collectAll(List(SessionLink.contribution, BoardLink.contribution, HistoryLink.contribution))
