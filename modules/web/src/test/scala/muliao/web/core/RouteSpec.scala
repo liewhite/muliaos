@@ -15,8 +15,6 @@ object RouteSpec extends ZIOSpecDefault:
     Route.newSession(),
     Route.newSession(Some(AgentId.wrap("a b"))),
     Route.session(SessionId.wrap("s/1")),
-    Route.session(SessionId.wrap("s/1"), Some(AgentId.wrap("a b"))),
-    Route.Sessions(Some(AgentId.wrap("x")), None),
     Route.agents,
     Route.agentNew,
     Route.agent(AgentId.wrap("x")),

@@ -81,6 +81,9 @@ object AssetGuard:
         case Location.Inside(real, AssetPath.Hidden) => ZIO.succeed(Vetted.Asset(real, content, privateFile = false))
         case Location.Inside(real, AssetPath.Directory(_) | AssetPath.Misplaced) =>
           ZIO.fail(refuse("Layout")(s"${real.path} 不是资源文件的规定位置。${AssetPath.layoutHint}"))
+        // 文件工具只写文本，写出来的头像一定是坏图（先于读旧文件：旧头像不是文本）
+        case Location.Inside(real, AssetPath.Avatar(_, _)) =>
+          ZIO.fail(refuse("Avatar")(s"头像是图片，文件工具只写文本：用 shell 把图片复制到 ${real.path}"))
         case Location.Inside(real, file: ResourceFile) =>
           for
             old <- read(real.path)
@@ -124,9 +127,8 @@ object AssetGuard:
           ZIO
             .whenZIO(ZIO.attemptBlocking(!Files.isRegularFile(main)).orDie)(ZIO.fail(refused(s"先写 $main，再写附件")))
             .as(content)
-        // 文件工具只写文本，写出来的头像一定是坏图
-        case AssetPath.Avatar(_, _) =>
-          ZIO.fail(refused(s"头像是图片，文件工具只写文本：用 shell 把图片复制到 $path"))
+        // check 已在读旧文件前拒绝，这里只为穷尽
+        case AssetPath.Avatar(_, _) => ZIO.fail(refused("头像不经文件工具写"))
         case AssetPath.Secret(_, key) if old.isEmpty =>
           ZIO.fail(refused(s"secret 文件不能手写新建：用 vault_set 存 $key 的值（要明文保存带 plain=true）"))
         case f: ParsedFile =>

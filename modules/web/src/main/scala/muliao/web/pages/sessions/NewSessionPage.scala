@@ -35,7 +35,7 @@ object NewSessionPage:
       }
     )
 
-  /** @param preset 预选的 agent（地址 `?agent=`，左列正开着它的会话列表）：返回回到那个列表，建好后左列换成实际选用的 agent */
+  /** @param preset 预选的 agent（地址 `?agent=`） */
   def view(preset: Option[AgentId]): HtmlElement =
     val agents  = AgentsData.all
     val chosen  = Var(preset)
@@ -57,11 +57,11 @@ object NewSessionPage:
         agentNow.now().foreach { a =>
           action
             .fire(
-              Http.call(SessionsApi.create)(NewSession(a, prompt.now().trim, uploads.done.map(_._2.id), model.now())).map(c => Router.update(Route.session(c.id, preset.map(_ => a)))),
+              Http.call(SessionsApi.create)(NewSession(a, prompt.now().trim, uploads.done.map(_._2.id), model.now())).map(c => Router.update(Route.session(c.id))),
               leave = Some(() => ())
             )
         }
-    Ui.page("新会话", back = Some(Route.Sessions(preset, None)))(
+    Ui.page("新会话", back = Some(Route.home))(
       canStart --> canNow,
       agent --> agentNow,
       Ui.loading(agents) { data =>

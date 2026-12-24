@@ -15,8 +15,10 @@ object SessionList:
   /** 一页的会话数（服务端上限 200）。 */
   private val PageSize = 200
 
-  // 选中的分类跨刷新记住（不放地址：宽屏分屏时右侧切会话会换掉地址）
+  // 选中的分类与打开的 agent 跨刷新记住（不放地址：宽屏分屏时右侧切会话会换掉地址；会话页的各种链接也不用带着它）
   private val filter = Stored.choice("muliao.sessions.filter", Filter.values.toList, Filter.Chat)
+  /** 左列打开的 agent（编号）；空是头像网格 */
+  private val opened = Stored.text("muliao.sessions.agent", "")
 
   /** 取够 `count` 条：第一页之后按游标接着取。 */
   private def fetch(agent: Option[AgentId], filter: Filter, keyword: String, count: Int): Future[List[SessionSummary]] =
@@ -65,14 +67,9 @@ object SessionList:
     case WorkState.Waiting => "border-l-4 border-accent/40"
     case WorkState.Idle    => ""
 
-  /** 右侧现在打开的（换左列时保留）。 */
-  private def paneNow(l: Router.Location): Option[SessionPane] = l.route.collect { case Route.Sessions(_, p) => p }.flatten
-
-  /** 一张会话卡片；`withAgent` 时（置顶区、搜索结果）带上 agent 名与它现在配置的模型；会话指定了模型的显示指定的。
-    * `list`：点开后左列显示的 agent 列表。
-    */
-  private def card(id: SessionId, s: Signal[SessionSummary], withAgent: Boolean, list: Option[AgentId]): HtmlElement =
-    Ui.linkCard(Route.session(id, list).url, Router.location.map(l => paneNow(l).contains(SessionPane.Open(id))))(
+  /** 一张会话卡片；`withAgent` 时（置顶区、搜索结果）带上 agent 名与它现在配置的模型；会话指定了模型的显示指定的。 */
+  private def card(id: SessionId, s: Signal[SessionSummary], withAgent: Boolean): HtmlElement =
+    Ui.linkCard(Route.session(id).url, Router.location.map(_.route.contains(Route.session(id))))(
       cls <-- s.map(x => stateCard(x.state)),
       div(
         cls := "card__content flex flex-row items-center gap-3",
@@ -107,15 +104,14 @@ object SessionList:
       )
     )
 
-  private def cards(data: Signal[List[SessionSummary]], withAgent: Boolean, list: Option[AgentId]): HtmlElement =
-    div(cls := "flex flex-col gap-2", children <-- data.splitSeq(_.id)(s => card(s.now().id, s, withAgent, list)))
+  private def cards(data: Signal[List[SessionSummary]], withAgent: Boolean): HtmlElement =
+    div(cls := "flex flex-col gap-2", children <-- data.splitSeq(_.id)(s => card(s.now().id, s, withAgent)))
 
-  /** 网格里的一格：头像加角标（运行中转圈、等待中黄点、未读红色数字），下面是名字。点开换成它的会话列表，右侧打开的保留。 */
+  /** 网格里的一格：头像加角标（运行中转圈、等待中黄点、未读红色数字），下面是名字。点开换成它的会话列表（右侧打开的不动）。 */
   private def tile(id: AgentId, t: Signal[AgentTile]): HtmlElement =
-    val target = Router.location.map(l => Route.Sessions(Some(id), paneNow(l)).url)
-    a(
-      href <-- target,
-      onClick.filter(e => !(e.metaKey || e.ctrlKey || e.shiftKey || e.button != 0)).preventDefault(_.sample(target)) --> (url => Router.go(url)),
+    button(
+      tpe := "button",
+      onClick --> (_ => opened.set(id.value)),
       cls := "flex min-w-0 flex-col items-center gap-1 rounded-lg p-2 transition-colors hover:bg-surface-hover",
       cls <-- t.map(x => if x.agent.state == AgentState.Archived then "opacity-60" else ""),
       title <-- t.map(x => x.agent.description.fold(x.agent.name.value)(d => s"${x.agent.name.value}：$d")),
@@ -151,7 +147,7 @@ object SessionList:
         div(
           cls := "flex flex-col gap-4",
           child <-- l.keyword.map(_.nonEmpty).distinct.map {
-            case true => div(cls := "flex flex-col gap-4", l.emptyHint(data), cards(data, withAgent = true, None), l.moreButton(data))
+            case true => div(cls := "flex flex-col gap-4", l.emptyHint(data), cards(data, withAgent = true), l.moreButton(data))
             case false =>
               val active = data.map(Model.active)
               div(
@@ -161,7 +157,7 @@ object SessionList:
                     sectionTag(
                       cls := "flex flex-col gap-2",
                       div(cls := "flex items-center gap-2 text-sm font-semibold text-accent", Ui.spinner("spinner--sm spinner--current"), span("进行中"), span(cls := "font-normal", as.size.toString)),
-                      cards(active, withAgent = true, None)
+                      cards(active, withAgent = true)
                     )
                   )
                 ),
@@ -175,28 +171,28 @@ object SessionList:
       }
     )
 
-  /** 选了 agent：它的会话列表；返回回到网格（右侧打开的保留）。 */
+  /** 选了 agent：它的会话列表；返回回到网格（右侧打开的不动）。 */
   private def agentSessions(id: AgentId): HtmlElement =
     val l     = Listing(Some(id))
     val agent = AgentsData.list.map(_.find(_.id == id))
     Ui.page(
       title = span(
         cls := "flex min-w-0 items-center gap-2",
+        // 不是换页面（地址不变），所以不用页面框架的返回键
+        Ui.iconBtn("ChevronLeft", "回到头像网格")(onClick --> (_ => opened.set(""))),
         child.maybe <-- agent.splitOption(a => AgentAvatar(a, "size-7 text-sm")),
         span(cls := "truncate", child.text <-- agent.map(_.fold(id.value)(_.name.value)))
       ),
-      backTo = Some(() => Route.Sessions(None, paneNow(Router.now))),
       actions = Ui.iconBtn("MessageSquarePlus", "和它开新会话")(onClick --> (_ => Router.go(Route.newSession(Some(id)))))
     )(
       l.controls,
       Ui.loading(l.sessions) { data =>
-        div(cls := "flex flex-col gap-2", l.emptyHint(data), cards(data, withAgent = false, Some(id)), l.moreButton(data))
+        div(cls := "flex flex-col gap-2", l.emptyHint(data), cards(data, withAgent = false), l.moreButton(data))
       }
     )
 
-  /** @param agent 左列打开的 agent（地址 `?agent=`）；没有是头像网格 */
-  def view(agent: Signal[Option[AgentId]]): HtmlElement =
-    div(cls := "h-full", child <-- agent.map {
+  def view(): HtmlElement =
+    div(cls := "h-full", child <-- opened.signal.map(v => AgentId.make(v).toOption).distinct.map {
       case None     => grid()
       case Some(id) => agentSessions(id)
     })

@@ -170,7 +170,8 @@ object Scanner:
       val used   = sorted.head
       sorted.tail.foreach(p => problems += Problem(p, s"已有头像 ${used.getFileName}，这份不用", Some(Owner.Agent(a)), None))
       val attrs = Files.readAttributes(used, classOf[java.nio.file.attribute.BasicFileAttributes])
-      a -> AvatarFile(used, s"${attrs.size.toHexString}-${attrs.lastModifiedTime.toMillis.toHexString}")
+      // 与整体指纹同一口径（大小、修改时间、文件本身）
+      a -> AvatarFile(used, s"${attrs.size}-${attrs.lastModifiedTime.toMillis}-${attrs.fileKey}".hashCode.toHexString)
     }
 
     val misplaced = classes.collect { case (p, AssetPath.Misplaced) => p }

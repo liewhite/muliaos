@@ -197,9 +197,8 @@ object SessionView:
     val parent  = summary.map(_.flatMap(_.origin match
       case Origin.Thread(p, _) => p
       case _                   => None))
-    // 返回：thread 回发起会话，其余回左列正开着的列表（某个 agent 的或头像网格；来源页优先，见 Router.back）
-    val listed  = Router.location.map(_.route.collect { case Route.Sessions(a, _) => a }.flatten)
-    val backTo  = parent.combineWith(listed).map((p, a) => p.fold(Route.Sessions(a, None))(Route.session(_)))
+    // 返回：thread 回发起会话，其余回列表（来源页优先，见 Router.back）
+    val backTo  = parent.map(_.fold(Route.home)(p => Route.session(p)))
     val backNow = Var[Route](Route.home)
 
     def remove(): Unit =

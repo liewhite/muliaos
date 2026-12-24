@@ -6,8 +6,9 @@ import muliao.web.core.*
 
 /** agent 头像：放了头像文件（资源目录 `<agent>/avatar.*`）的显示图片；没放或图片坏了，显示名字首字，底色是这个 agent 的颜色。 */
 object AgentAvatar:
-  /** 名字的第一个字（拉丁字母转大写）。 */
-  def initial(name: String): String = name.headOption.fold("?")(_.toUpper.toString)
+  /** 名字的第一个字（按码点取，emoji 不被截半；拉丁字母转大写）。 */
+  def initial(name: String): String =
+    if name.isEmpty then "?" else String(Character.toChars(name.codePointAt(0))).toUpperCase
 
   /** @param sizeCls 尺寸与字号（如 `size-12 text-lg`） */
   def apply(agent: Signal[AgentSummary], sizeCls: String): HtmlElement =
