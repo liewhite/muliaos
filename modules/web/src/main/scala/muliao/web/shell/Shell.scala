@@ -56,13 +56,13 @@ object Nav:
     )
 
 object Shell:
-  /** 列表 + 详情：宽屏左列表右详情；窄屏只显示其一，打开详情时列表隐藏。 */
-  private def listDetail[P](list: HtmlElement, detail: Signal[Option[P]], empty: String)(render: P => HtmlElement): HtmlElement =
+  /** 列表 + 详情：宽屏左列表右详情；窄屏只显示其一，打开详情时列表隐藏。`listWidth`：宽屏时列表的宽度（Tailwind 类）。 */
+  private def listDetail[P](list: HtmlElement, detail: Signal[Option[P]], empty: String, listWidth: String = "xl:w-96")(render: P => HtmlElement): HtmlElement =
     div(
       cls := "flex h-full",
       div(
         cls <-- detail.map(d =>
-          "h-full min-w-0 flex-col xl:flex xl:w-96 xl:flex-none xl:border-r xl:border-separator " + (if d.isDefined then "hidden" else "flex flex-1")
+          s"h-full min-w-0 flex-col xl:flex $listWidth xl:flex-none xl:border-r xl:border-separator " + (if d.isDefined then "hidden" else "flex flex-1")
         ),
         list
       ),
@@ -98,7 +98,8 @@ object Shell:
       cls := "h-full",
       child <-- route.splitMatchOne
         .handleCase { case Route.Sessions(p) => p } { pane =>
-          listDetail(pages.sessions.SessionList.view(), pane, "选择一个会话") {
+          // 会话列表左边多一竖列 agent（4.5rem），宽一些
+          listDetail(pages.sessions.SessionList.view(), pane, "选择一个会话", "xl:w-[28.5rem]") {
             case SessionPane.New(agent) => pages.sessions.NewSessionPage.view(agent)
             case SessionPane.Open(id)   => pages.sessions.SessionView.view(id)
           }

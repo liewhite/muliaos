@@ -16,15 +16,7 @@ object Model:
     case OriginKind.Thread  => "委派"
     case OriginKind.Issue   => "Issue"
 
-  /** 会话列表的分类：每个来源恰好属于一类；「全部」不筛。 */
-  enum Filter(val label: String, val origins: List[OriginKind]) extends muliao.web.core.Shown.Self:
-    case All  extends Filter("全部", Nil)
-    case Chat extends Filter("对话", List(OriginKind.User, OriginKind.Thread))
-    case Iss  extends Filter("issue", List(OriginKind.Issue))
-    case Auto extends Filter("自动任务", List(OriginKind.Trigger))
-
-
-  /** 头像网格的一格：agent 与它在已取到的会话里的统计。`work` 是它的会话里最忙的状态（有运行中的就是运行中）。 */
+  /** agent 竖栏的一项：agent 与它在已取到的会话里的统计。`work` 是它的会话里最忙的状态（有运行中的就是运行中）。 */
   final case class AgentTile(agent: AgentSummary, work: WorkState, unread: Int, lastActive: Option[Long]):
     /** 要用户注意（运行、等待或有未读）的排在前面。 */
     def notable: Boolean = work != WorkState.Idle || unread > 0
@@ -34,7 +26,7 @@ object Model:
     case (WorkState.Waiting, _) | (_, WorkState.Waiting) => WorkState.Waiting
     case _                                               => WorkState.Idle
 
-  /** 网格里的格子：没归档的 agent 都在（找人用），归档的只在有会话时出现。要注意的在前，其余按最近活动；都没会话的保持 agent 列表的顺序。 */
+  /** 竖栏里的 agent：没归档的 agent 都在（找人用），归档的只在有会话时出现。要注意的在前，其余按最近活动；都没会话的保持 agent 列表的顺序。 */
   def tiles(agents: List[AgentSummary], sessions: List[SessionSummary]): List[AgentTile] =
     val byAgent = sessions.groupBy(_.agent)
     agents
@@ -49,8 +41,6 @@ object Model:
       .sortBy((t, i) => (!t.notable, t.lastActive.fold(Long.MaxValue)(-_), i))
       .map(_._1)
 
-  /** 进行中（运行或等待）的会话：置顶显示。 */
-  def active(list: List[SessionSummary]): List[SessionSummary] = list.filter(_.state != WorkState.Idle)
 
   // ---- 工具调用 ----
 
