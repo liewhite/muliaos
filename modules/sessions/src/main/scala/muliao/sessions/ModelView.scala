@@ -118,7 +118,7 @@ private[sessions] object ModelView:
     a.uploads.get(id) match
       case None => Chunk(UserPart.Text(s"[附件 ${id.value} 不存在]"))
       case Some(u) =>
-        val where = s"[附件 ${u.name}（${u.mediaType}，${u.size} 字节）：${a.path(u.sha256)}]"
+        val where = Files.describe(u, a.path(u.sha256))
         (u.mediaType, a.bytes.get(u.sha256)) match
           case (t, Some(b)) if imageTypes(t)         => Chunk(UserPart.Text(where), UserPart.Image(t, b))
           case ("application/pdf", Some(b))          => Chunk(UserPart.Text(where), UserPart.Pdf(b))

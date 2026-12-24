@@ -135,7 +135,7 @@ object Board:
       yield ()
 
     /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言；`attached`：这批动态带的附件，已在事务外查到），
-      * 返回投给了谁（投不进的也算，时间线上有记）。
+      * 返回投给了谁（投不进的也算，时间线上有记）。附件跟着整批投：带附件的（建 issue、评论）每批只有这一条动态。
       */
     private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[List[AgentId]] =
       for
@@ -309,7 +309,7 @@ object Board:
              }
         keyGraph = drafts.flatMap(d => d.key.map(k => k -> d.dependsOn.collect { case Upstream.Key(u) => u })).toMap
         _ <- ZIO.foreachDiscard(Rules.cycle(keyGraph))(c => ZIO.fail(AppError.invalid(s"这一批的依赖成环：${c.mkString(" → ")}")))
-        attached <- ZIO.foreach(drafts)(d => files.find(d.files))
+        attached <- ZIO.foreach(drafts)(d => files.find(d.files.distinct))
         ids <- db.write(
                  for
                    t   <- now

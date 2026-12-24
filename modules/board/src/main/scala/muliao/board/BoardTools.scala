@@ -204,7 +204,7 @@ object BoardTools:
 
     def links(ls: List[IssueLink]): String = if ls.isEmpty then "无" else ls.map(l => s"#${l.id.value} (${l.status.label})").mkString(", ")
 
-    def show(d: IssueDetail, recent: Option[Int], where: FileId => String): String =
+    def show(d: IssueDetail, recent: Option[Int], where: FileView => String): String =
       val s       = d.summary
       val kept    = recent.fold(d.events)(d.events.takeRight)
       val omitted = d.events.size - kept.size
@@ -213,7 +213,7 @@ object BoardTools:
         if d.sessions.isEmpty then "" else "\n处理它的会话：" + d.sessions.map(v => s"${v.agentName}（${v.state}，${v.session.value}）").mkString("，")
       val events = kept.map { e =>
         val head  = s"- [${time.format(Instant.ofEpochMilli(e.at))}] ${e.actor} ${e.text}"
-        val lines = e.comment.toList.flatMap(_.linesIterator) ++ e.files.map(f => s"[附件 ${f.name}（${f.mediaType}，${f.size} 字节）：${where(f.id)}]")
+        val lines = e.comment.toList.flatMap(_.linesIterator) ++ e.files.map(where)
         if lines.isEmpty then head else head + "：\n" + lines.map("  " + _).mkString("\n")
       }
       s"""# Issue #${s.id.value}：${s.title}
@@ -232,7 +232,7 @@ object BoardTools:
           (r, id) <- recent.zip(issueId(in.issueId))
           d       <- board.show(id)
           rows    <- files.lookup(d.events.flatMap(_.files.map(_.id)))
-        yield show(d, r, f => rows.get(f).fold("已不在附件库")(u => files.path(u.sha256).toString))
+        yield show(d, r, f => rows.get(f.id).fold(s"[附件 ${f.name}：已不在附件库]")(u => Files.describe(u, files.path(u.sha256))))
       )(identity)
     }
 

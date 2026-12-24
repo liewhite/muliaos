@@ -26,6 +26,9 @@ trait Files:
 object Files:
   val layer: URLayer[SessionPaths & Database & SessionSettings, Files] = ZLayer.derive[Live]
 
+  /** 给模型看的一行附件说明（名字、类型、大小、本机位置；会话来信与 issue_show 共用）。 */
+  def describe(u: UploadRow, at: Path): String = s"[附件 ${u.name}（${u.mediaType}，${u.size} 字节）：$at]"
+
   def sha256(bytes: Chunk[Byte]): String =
     MessageDigest.getInstance("SHA-256").digest(bytes.toArray).map(b => f"${b & 0xff}%02x").mkString
 
