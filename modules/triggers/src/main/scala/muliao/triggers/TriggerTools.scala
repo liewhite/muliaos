@@ -2,6 +2,7 @@ package muliao.triggers
 
 import muliao.contract.*
 import muliao.platform.AppError
+import muliao.resources.access.Glob
 import muliao.resources.agents.Agents
 import muliao.sessions.RunContext
 import muliao.toolkit.*
@@ -56,7 +57,9 @@ object TriggerTools:
   given Schema[NoIn] = DeriveSchema.gen[NoIn]
 
   final case class ListIn(
-      @description("true：列已结束的一次性触发器（它们开过的会话在 last_session_id）") finished: Boolean = false
+      @description("true：列已结束的一次性触发器（它们开过的会话在 last_session_id）") finished: Boolean = false,
+      @description("只列名字匹配的：`*` 任意串、`?` 任一字符，如 `deploy-*`；不给是全部") name: Option[String] = None,
+      @description("只列这个 agent 处理的（名字）；不给是全部 agent") agent: Option[String] = None
   )
   given Schema[ListIn] = DeriveSchema.gen[ListIn]
 
@@ -144,7 +147,7 @@ object TriggerTools:
   val specs: List[ToolSpec] = List(TriggerKindsDef, TriggerListDef, TriggerCreateDef, TriggerUpdateDef, TriggerRunDef, TriggerDeleteDef).map(_.spec)
 
   def all(t: Triggers, agents: Agents): List[Tool[RunContext, Nothing]] =
-    List(kinds(t), list(t), create(t, agents), update(t), run(t), delete(t))
+    List(kinds(t), list(t, agents), create(t, agents), update(t), run(t), delete(t))
 
   private def iso(ms: Long, zone: java.time.ZoneId): String = java.time.OffsetDateTime.ofInstant(java.time.Instant.ofEpochMilli(ms), zone).toString
 
@@ -162,10 +165,15 @@ object TriggerTools:
       ZIO.succeed(ToolOutcome.text(t.kinds.toJsonPretty))
     )
 
-  private def list(t: Triggers): Tool[RunContext, Nothing] =
+  private def list(t: Triggers, agents: Agents): Tool[RunContext, Nothing] =
     TriggerListDef((in, _) =>
-      t.list(in.finished)
-        .map(vs => vs.map(v => listed(v, t.zone, Streams.logName(v.name))))
+      (for
+        agent <- ZIO.foreach(in.agent)(agents.resolve(_).map(_.id))
+        glob   = in.name.map(Glob(_))
+        vs    <- t.list(in.finished)
+      yield vs
+        .filter(v => glob.forall(_.matches(v.name.value)) && agent.forall(_ == v.agent))
+        .map(v => listed(v, t.zone, Streams.logName(v.name))))
         .mapBoth(fail, ls => ToolOutcome.text(ls.toJsonPretty))
     )
 

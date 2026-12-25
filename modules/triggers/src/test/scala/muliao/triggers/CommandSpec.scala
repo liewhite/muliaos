@@ -187,6 +187,10 @@ object CommandSpec extends ZIOSpecDefault:
           ok    <- call("trigger_create", """{"name":"daily","kind":"schedule","prompt":"每天","config":{"cron":"0 9 * * *"},"agent":"helper","precheck":{"command":"echo hi"}}""")
           dup   <- call("trigger_create", """{"name":"daily","kind":"schedule","prompt":"p","config":{"cron":"0 9 * * *"}}""")
           list  <- call("trigger_list", "{}")
+          byNA  <- call("trigger_list", """{"name":"dai*","agent":"HELPER"}""")
+          byA   <- call("trigger_list", """{"agent":"bot"}""")
+          byN   <- call("trigger_list", """{"name":"dail?x"}""")
+          noA   <- call("trigger_list", """{"agent":"nobody"}""")
           upd   <- call("trigger_update", """{"name":"daily","enabled":false,"remove_precheck":true}""")
           run   <- call("trigger_run", """{"name":"daily"}""")
           v     <- byName("daily")
@@ -204,6 +208,9 @@ object CommandSpec extends ZIOSpecDefault:
           ok.contains("已创建触发器 daily") && ok.contains("helper") && ok.contains("下次触发"),
           dup.contains("已有触发器"),
           list.contains("\"next_run_at\"") && list.contains("\"fire_when\" : \"output\""),
+          byNA.contains("\"daily\""),
+          !byA.contains("daily") && !byN.contains("daily"),
+          noA.contains("没有叫 nobody 的 agent"),
           upd.contains("停用"),
           v.agent == b,
           v.precheck.isEmpty,
