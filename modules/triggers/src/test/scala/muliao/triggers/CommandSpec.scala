@@ -190,6 +190,7 @@ object CommandSpec extends ZIOSpecDefault:
           byNA  <- call("trigger_list", """{"name":"dai*","agent":"HELPER"}""")
           byA   <- call("trigger_list", """{"agent":"bot"}""")
           byN   <- call("trigger_list", """{"name":"dail?x"}""")
+          byQ   <- call("trigger_list", """{"name":"dail?"}""")
           noA   <- call("trigger_list", """{"agent":"nobody"}""")
           upd   <- call("trigger_update", """{"name":"daily","enabled":false,"remove_precheck":true}""")
           run   <- call("trigger_run", """{"name":"daily"}""")
@@ -209,7 +210,7 @@ object CommandSpec extends ZIOSpecDefault:
           dup.contains("已有触发器"),
           list.contains("\"next_run_at\"") && list.contains("\"fire_when\" : \"output\""),
           byNA.contains("\"daily\""),
-          !byA.contains("daily") && !byN.contains("daily"),
+          byA.trim == "[]" && byN.trim == "[]" && byQ.contains("\"daily\""),
           noA.contains("没有叫 nobody 的 agent"),
           upd.contains("停用"),
           v.agent == b,
