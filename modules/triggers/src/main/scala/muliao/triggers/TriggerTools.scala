@@ -21,7 +21,7 @@ object TriggerTools:
       @description("schedule：5 段 cron 表达式（分 时 日 月 周），按服务器时区") cron: Option[String] = None,
       @description("once：ISO 8601 时刻，如 2026-10-22T10:30（不带时区按服务器时区），须在将来") at: Option[String] = None,
       @description("stream：常驻的 bash 命令，标准输出每行一个事件") command: Option[String] = None,
-      @description("stream：作为同名环境变量注入的 secret（vault 里的 key）") secrets: Option[List[String]] = None,
+      @description("stream：作为同名环境变量注入的 secret（vault 里的 key）；passkey 加密的没有生效授权时要等用户在界面上授权才启动，用户不在就一直不启动，没人在场的触发器别用") secrets: Option[List[String]] = None,
       @fieldName("debounce_seconds") @description("stream：第一行到达后多少秒内的行合成一次触发，默认 5") debounceSeconds: Option[Double] = None
   ) derives JsonEncoder:
     /** 按种类读：只认这个种类用得上的字段，多给了别的字段也报错（多半是种类写错了）。 */
@@ -48,7 +48,7 @@ object TriggerTools:
       @description("触发前先跑的 bash 命令（在 agent 的工作目录里，开了 pipefail）；常驻流的事件行从标准输入喂给它") command: String,
       @fieldName("fire_when") @description("output：退出码 0 且标准输出非空才触发，输出替换事件；changed：输出与上次不同才触发，事件是 diff 加当前输出（第一次只记基线）")
       fireWhen: FireWhen = FireWhen.Output,
-      @description("作为同名环境变量注入的 secret（vault 里的 key）") secrets: List[String] = Nil
+      @description("作为同名环境变量注入的 secret（vault 里的 key）；passkey 加密的没有生效授权时要等用户在界面上授权才检查，用户不在就卡在检查中、之后到点都跳过，没人在场的触发器别用") secrets: List[String] = Nil
   ) derives JsonEncoder:
     def toSpec: PrecheckSpec = PrecheckSpec(command, fireWhen, secrets)
   given Schema[PrecheckIn] = DeriveSchema.gen[PrecheckIn]
