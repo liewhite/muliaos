@@ -342,5 +342,26 @@ object ModelsSpec extends ZIOSpecDefault:
         val r = ModelSettings.validate(ModelSettings(ModelRef("q", "m"), Map("p" -> p)))
         assertTrue(r.left.exists(m => m.contains("max_concurrency") && m.contains("默认模型")), !p.toString.contains("k)"))
       }
+    ),
+    suite("写错的模型名找相近的")(
+      test("按叫法（没有服务商、版本号连写）找到各服务商的完整写法") {
+        val catalog = List(
+          ModelRef("strata-openai", "gpt-6.3-astra"),
+          ModelRef("openai", "gpt-6.3-astra"),
+          ModelRef("openai", "gpt-6.3"),
+          ModelRef("claude", "claude-opus-5-5"),
+          ModelRef("strata", "fable-5.2")
+        )
+        assertTrue(
+          ModelRef.near("astra6.3", catalog) == List(ModelRef("openai", "gpt-6.3-astra"), ModelRef("strata-openai", "gpt-6.3-astra")),
+          ModelRef.near("astra:astra6.3", catalog) == List(ModelRef("openai", "gpt-6.3-astra"), ModelRef("strata-openai", "gpt-6.3-astra")),
+          ModelRef.near("claude:opus5.5", catalog) == List(ModelRef("claude", "claude-opus-5-5")),
+          ModelRef.near("x:fable5.2", catalog) == List(ModelRef("strata", "fable-5.2"))
+        )
+      },
+      test("只有数字对得上、或什么都对不上：不给候选") {
+        val catalog = List(ModelRef("openai", "gpt-6.3"), ModelRef("claude", "claude-opus-5-5"))
+        assertTrue(ModelRef.near("nope:x6.3", catalog).isEmpty, ModelRef.near("ghost", catalog).isEmpty)
+      }
     )
   )

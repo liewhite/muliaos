@@ -291,7 +291,7 @@ object SessionsSpec extends ZIOSpecDefault:
         )
       }
     },
-    test("会话级模型：委派开 thread 时定死模型，同名 thread 换模型被拒，没有的服务商或模型名被拒并列出可用名，查不到列表时放行（#2031）") {
+    test("会话级模型：委派开 thread 时定死模型，同名 thread 换模型被拒，没有的服务商或模型名被拒并列出可用名和全部服务商里名字相近的（#2399），查不到列表时放行（#2031）") {
       fresh { req =>
         val last = lastUserText(req)
         def delegate(id: String, model: String, thread: String = "r1") =
@@ -300,6 +300,7 @@ object SessionsSpec extends ZIOSpecDefault:
         else if last == "开" then delegate("m1", "fake:other")
         else if last == "换" then delegate("m2", "fake:m")
         else if last == "坏" then delegate("m3", "nope:x")
+        else if last == "相近" then delegate("m6", "other2", "r4")
         else if last == "错名" then delegate("m4", "fake:ghost", "r2")
         else if last == "查不到" then delegate("m5", "fake:ghost", "r3")
         else Script.Say(List(text("好")))
@@ -315,6 +316,7 @@ object SessionsSpec extends ZIOSpecDefault:
           tlOwn <- timeline(id)
           _     <- say(id, "换") *> idle(id)
           _     <- say(id, "坏") *> idle(id)
+          _     <- say(id, "相近") *> idle(id)
           _     <- say(id, "错名") *> idle(id)
           _     <- ZIO.succeed { fm.listed = ZIO.fail(AppError.Unavailable("查模型列表超时")) }
           _     <- say(id, "查不到") *> idle(id)
@@ -327,11 +329,12 @@ object SessionsSpec extends ZIOSpecDefault:
             replyModels(tlR1) == List("fake:other"),
             replyModels(tlOwn) == List("fake:m"),
             sumOwn.model.isEmpty,
-            calls.size == 5,
+            calls.size == 6,
             calls(1).result.exists(r => r.isError && r.text.contains("fake:m") && r.text.contains("换个 thread 名")),
-            calls(2).result.exists(r => r.isError && r.text.contains("nope:x")),
-            calls(3).result.exists(r => r.isError && r.text.contains("没有模型 ghost") && r.text.contains("m、other")),
-            calls(4).result.exists(r => !r.isError && r.text.contains("r3"))
+            calls(2).result.exists(r => r.isError && r.text.contains("nope:x") && !r.text.contains("相近")),
+            calls(3).result.exists(r => r.isError && r.text.contains("other2 用不了") && r.text.contains("名字相近的：fake:other") && !r.text.contains("fake:m")),
+            calls(4).result.exists(r => r.isError && r.text.contains("没有模型 ghost") && r.text.contains("m、other") && !r.text.contains("相近")),
+            calls(5).result.exists(r => !r.isError && r.text.contains("r3"))
           )
       }
     },

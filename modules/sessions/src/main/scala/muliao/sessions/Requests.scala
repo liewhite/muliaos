@@ -189,16 +189,29 @@ private[sessions] object Requests:
   /** 建会话时指定的模型（用户新建、委派开 thread）：空白等于没给；给了就要是配置里有的服务商，且模型名在服务商返回的列表里
     * （模型会话建好后不变，写错要到运行时才 400、还得换 thread 名，所以在这里拦下并列出可用的名字）。
     * 列表查不到（超时、网络）时只按服务商校验放行，不因此挡住委派。
+    * 写错时（写法、服务商或模型名不对）再在全部服务商的模型里找名字相近的，附上完整写法。
     */
   def pin(models: Models, raw: Option[String]): IO[AppError, Option[ModelRef]] =
     ZIO.foreach(raw.map(_.trim).filter(_.nonEmpty)) { m =>
-      for
-        _   <- ZIO.foreachDiscard(models.problem(m))(p => ZIO.fail(AppError.invalid(s"模型 $m 用不了：$p")))
-        ref <- ZIO.fromEither(ModelRef.parse(m)).mapError(AppError.invalid)
-        _ <- models.listModels(ref.provider).option.flatMap {
-               case Some(names) if names.nonEmpty && !names.contains(ref.model) =>
-                 ZIO.fail(AppError.invalid(s"服务商 ${ref.provider} 没有模型 ${ref.model}；它的模型有：${names.sorted.mkString("、")}"))
-               case _ => ZIO.unit
-             }
-      yield ref
+      val checked: IO[String, ModelRef] =
+        for
+          _   <- ZIO.foreachDiscard(models.problem(m))(p => ZIO.fail(s"模型 $m 用不了：$p"))
+          ref <- ZIO.fromEither(ModelRef.parse(m))
+          _ <- models.listModels(ref.provider).option.flatMap {
+                 case Some(names) if names.nonEmpty && !names.contains(ref.model) =>
+                   ZIO.fail(s"服务商 ${ref.provider} 没有模型 ${ref.model}；它的模型有：${names.sorted.mkString("、")}")
+                 case _ => ZIO.unit
+               }
+        yield ref
+      checked.flatMapError(reason => near(models, m).map(hint => AppError.invalid(reason + hint)))
     }
+
+  /** 全部服务商里和 `m` 名字相近的模型，写成报错的后半句；查不到列表的服务商跳过。 */
+  private def near(models: Models, m: String): UIO[String] =
+    ZIO
+      .foreachPar(models.providers)(p => models.listModels(p).option.map(_.toList.flatten.map(ModelRef(p, _))))
+      .map { all =>
+        ModelRef.near(m, all.flatten) match
+          case Nil => ""
+          case cs  => s"。全部服务商里名字相近的：${cs.mkString("、")}"
+      }
