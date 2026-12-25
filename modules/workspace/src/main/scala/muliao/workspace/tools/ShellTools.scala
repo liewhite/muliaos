@@ -65,7 +65,7 @@ object ShellTools:
       @description("前台必须给：最多等多少秒，到时结束整组进程（按命令预计要多久估）；后台不给") timeout: Option[Double] = None,
       @description("true：后台运行，立即返回任务号；输出写进工作目录的 jobs/<任务号>.log，结束时结果作为事件回到这个会话") background: Boolean = false,
       @fieldName("heartbeat_seconds") @description("仅后台：每隔多少秒给你投一条检查（运行时长与最后几行输出）") heartbeatSeconds: Option[Double] = None,
-      @description("要作为同名环境变量注入的 secret（vault 里的 key）；输出里出现它们的值会被换成 [secret:KEY]") secrets: List[String] = Nil
+      @description("要作为同名环境变量注入的 secret（vault 里的 key）；输出里出现它们的值会被换成 [secret:KEY]。passkey 加密的要先等用户在界面上授权，等多久都不算进 timeout，用户不在时会一直等") secrets: List[String] = Nil
   )
   given Schema[ShellIn] = DeriveSchema.gen[ShellIn]
 

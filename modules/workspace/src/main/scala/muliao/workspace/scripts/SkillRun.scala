@@ -22,7 +22,7 @@ object SkillRun:
       @description("skill 名（skill 索引里的）") skill: String,
       @description("脚本相对 skill 目录的路径，如 scripts/deploy.py；要有可执行位和 shebang 行") script: String,
       @description("传给脚本的参数，原样传入（不经 shell 解析）") args: List[String] = Nil,
-      @description("作为同名环境变量注入的 secret；可以用只给脚本的（usage = scripts）secret") secrets: List[String] = Nil,
+      @description("作为同名环境变量注入的 secret；可以用只给脚本的（usage = scripts）secret。passkey 加密的要先等用户在界面上授权，等多久都不算进 timeout，用户不在时会一直等") secrets: List[String] = Nil,
       @description("前台必须给：最多等多少秒；后台不给") timeout: Option[Double] = None,
       @description("true：后台运行，同 run_shell") background: Boolean = false,
       @fieldName("heartbeat_seconds") @description("仅后台：每隔多少秒投一条检查") heartbeatSeconds: Option[Double] = None
