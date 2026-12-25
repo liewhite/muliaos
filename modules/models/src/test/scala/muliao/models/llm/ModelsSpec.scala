@@ -350,6 +350,8 @@ object ModelsSpec extends ZIOSpecDefault:
           ModelRef("openai", "gpt-6.3-astra"),
           ModelRef("openai", "gpt-6.3"),
           ModelRef("claude", "claude-opus-5-5"),
+          ModelRef("claude", "claude-opus-5"),
+          ModelRef("claude", "claude-opus-4-5-20251101"),
           ModelRef("strata", "fable-5.2")
         )
         assertTrue(

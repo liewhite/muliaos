@@ -110,7 +110,7 @@ object ModelRef:
   given JsonCodec[ModelRef] = JsonCodec.string.transformOrFail(parse, _.toString)
 
   /** 在 `catalog` 里找和 `query`（写错的模型写法，可以没有服务商）名字相近的：只比模型名（服务商正是写不准的那部分，按它比会把
-    * 整家的模型都带出来），两边都拆成字母段和数字段（`astra6.3` → astra、6、3；`gpt-6.3-astra` → gpt、6、3、astra），取共有段最多的那些；
+    * 整家的模型都带出来），两边都拆成字母段和数字段（`astra6.3` → astra、6、3；`gpt-6.3-astra` → gpt、6、3、astra），取共有段最多的那些（按多重集合算，重复的段各算一次：`opus5.5` 和 `opus-5-5` 共有 opus、5、5，比 `opus-4-5` 多一段）；
     * 共有段里至少要有一个字母段，免得只凭版本号里的一个数字凑上。用户按叫法说模型（「astra6.3」）时，agent 写错一次就能从报错里拿到完整写法。
     */
   def near(query: String, catalog: Iterable[ModelRef]): List[ModelRef] =
@@ -123,4 +123,4 @@ object ModelRef:
 
   private val Segment = "[a-z]+|[0-9]+".r
 
-  private def segments(s: String): Set[String] = Segment.findAllIn(s.toLowerCase).toSet
+  private def segments(s: String): List[String] = Segment.findAllIn(s.toLowerCase).toList

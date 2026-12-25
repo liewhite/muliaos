@@ -203,15 +203,16 @@ private[sessions] object Requests:
                  case _ => ZIO.unit
                }
         yield ref
-      checked.flatMapError(reason => near(models, m).map(hint => AppError.invalid(reason + hint)))
+      checked.flatMapError { reason =>
+        near(models, m).map {
+          case Nil => AppError.invalid(reason)
+          case cs  => AppError.invalid(s"$reason。全部服务商里名字相近的：${cs.mkString("、")}")
+        }
+      }
     }
 
-  /** 全部服务商里和 `m` 名字相近的模型，写成报错的后半句；查不到列表的服务商跳过。 */
-  private def near(models: Models, m: String): UIO[String] =
+  /** 全部服务商里和 `m` 名字相近的模型；查不到列表的服务商跳过。 */
+  private def near(models: Models, m: String): UIO[List[ModelRef]] =
     ZIO
       .foreachPar(models.providers)(p => models.listModels(p).option.map(_.toList.flatten.map(ModelRef(p, _))))
-      .map { all =>
-        ModelRef.near(m, all.flatten) match
-          case Nil => ""
-          case cs  => s"。全部服务商里名字相近的：${cs.mkString("、")}"
-      }
+      .map(all => ModelRef.near(m, all.flatten))
