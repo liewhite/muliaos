@@ -1,6 +1,6 @@
 package muliao.sessions
 
-import muliao.contract.{AgentName, SessionId, ThreadName, WorkState}
+import muliao.contract.{AgentName, SessionId, ThreadName}
 import muliao.models.llm.Models
 import muliao.resources.agents.Agents
 import muliao.platform.AppError
@@ -178,9 +178,8 @@ private[sessions] object SessionTools:
       (for
         agent <- ZIO.foreach(in.agent)(a => agents.resolve(a.value))
         row   <- delegations.findThread(ctx.session, name, agent)
-        st    <- states.state(row.id)
-        _     <- control.stop(List(row.id))
-      yield ToolOutcome.text(if st == WorkState.Idle then s"thread「${name.value}」本来就空闲。" else s"已停下 thread「${name.value}」。")).mapError(fail)
+        any   <- control.stop(List(row.id))
+      yield ToolOutcome.text(if any then s"已停下 thread「${name.value}」（连同它开出的、还在跑的 thread）。" else s"thread「${name.value}」本来就空闲。")).mapError(fail)
     }
 
     val wakeMe = WakeMeDef { (in, ctx) =>
