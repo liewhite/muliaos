@@ -149,7 +149,7 @@ object IssueView:
     Ui.card(
       div(
         cls := "card__content flex flex-col gap-3",
-        p(cls := "text-sm font-medium", "叫停：停掉指派的 agent 处理它的会话，再改状态"),
+        p(cls := "text-sm font-medium", "叫停：停掉处理它的会话（连同开出的 thread），再改状态"),
         Fields.segmented("叫停后改成", halt.signal, halt.set, Halt.values.toList, showLabel = true),
         Fields.area(
           "留言（记成评论并交给那个会话，让它收尾或按新方向做）",

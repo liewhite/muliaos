@@ -302,6 +302,29 @@ object BoardSpec extends ZIOSpecDefault:
         )
       ))
     },
+    test("叫停已改指派给用户的 issue：原先处理它的会话已空闲，它开出的 thread 还在跑，也一并停下（#2486）") {
+      ZIO.scoped(fresh { req =>
+        if isAgent(req, "carol") then Script.Hang(List(text("carol 做到一半")))
+        else if says(req, "有新动态") && says(req, "【派线程】") then Script.Say(List(call("d1", "delegate_task", """{"agent":"carol","task":"慢慢做","thread":"side"}""")))
+        else Script.Say(List(text("好")))
+      }(
+        for
+          bob   <- agent("bob")
+          _     <- agent("carol")
+          b     <- board
+          _     <- b.create(By.user, List(draft("派活【派线程】", bob, assignee = Some(bob))))
+          s     <- eventually("bob 在处理")(sessionOf(1, bob))(_.isDefined).map(_.get)
+          th    <- eventually("thread 在跑")(ZIO.serviceWithZIO[SessionConsole](_.list(None, None, None, 50)))(
+                     _.items.exists(i => i.origin == Origin.Thread(Some(s), ThreadName.wrap("side")) && i.state == WorkState.Running)
+                   ).map(_.items.find(_.origin == Origin.Thread(Some(s), ThreadName.wrap("side"))).get.id)
+          _     <- settled(1, bob, 2) // 建立的信 + 请表态
+          _     <- b.update(By.user, iid(1), Patch(status = Some(IssueStatus.Blocked), assignee = Some(Some(Assignee.User))))
+          _     <- b.stop(By.user, iid(1), Halt.make(IssueStatus.Cancelled, None).toOption.get)
+          st    <- idle(th)
+          sum   <- summary(1)
+        yield assertTrue(st == WorkState.Idle, sum.status == IssueStatus.Cancelled)
+      ))
+    },
     test("工具：一批建（键互相引用）、列表 JSON、详情文字；参数不合法时告诉模型哪里错") {
       val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()
       ZIO.scoped(fresh { req =>

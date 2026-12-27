@@ -27,31 +27,38 @@ private[sessions] final case class Control(
 
   // ---- 停止 ----
 
-  /** 停止一个会话连同它开出的、没空闲的 thread（逐层）：先挡住它们的驱动，再在一个事务里记下全部停止的现场（保存已生成的部分，
+  /** 停止这些会话连同它们开出的、没空闲的 thread（逐层）：先挡住它们的驱动，再在一个事务里记下全部停止的现场（保存已生成的部分，
     * 没结果的调用补上说明，丢弃排队的信，放弃等待中的工作，交回「被停止」），提交后结束等待中的后台任务。
-    * 一个事务记下整棵，服务在中间重启也不会留下「上面停了、thread 还在跑」。
-    * 会话空闲时什么也不停。
-    * `also`：调用方要和停止一起提交的改动（看板叫停 issue：改状态、投叫停留言），写在停止之后，所以投给这个会话的信不会被丢弃；会话空闲时单独提交。
+    * 一个事务记下全部，服务在中间重启也不会留下「上面停了、thread 还在跑」。
+    * 会话自己空闲、但开出的 thread（或更下层）还在跑时也停（它放弃委派，下面停下的结果就不再交回把它唤醒，#2486）；整棵都空闲的不停。
+    * `also`：调用方要和停止一起提交的改动（看板叫停 issue：改状态、投叫停留言），写在停止之后，所以投给这些会话的信不会被丢弃；没什么可停时单独提交。
     */
-  def stop(id: SessionId, also: Tx[Unit] = ZIO.unit): IO[AppError, Unit] =
-    states.state(id).flatMap {
-      case WorkState.Idle => db.write(also)
-      case _ =>
+  def stop(ids: List[SessionId], also: Tx[Unit] = ZIO.unit): IO[AppError, Unit] =
+    ZIO.filter(ids.distinct)(busy).flatMap {
+      case Nil => db.write(also)
+      case roots =>
         for
           held <- Ref.make(List.empty[SessionId])
-          tree <- (haltTree(id, held).flatMap(t => stopped(t, also).as(t))).ensuring(held.get.flatMap(ZIO.foreachDiscard(_)(slots.release)))
+          tree <- (ZIO.foreach(roots)(haltTree(_, held)).map(_.flatten).flatMap(t => stopped(t, also).as(t)))
+                    .ensuring(held.get.flatMap(ZIO.foreachDiscard(_)(slots.release)))
           _    <- ZIO.foreachDiscard(tree)((s, _) => ringIfMail(s))
         yield ()
     }
 
-  /** 挡住会话的驱动，再逐层挡住它开出的、没空闲的 thread，按先上后下返回。挡之前先把编号记进 `held`（调用方据此放开，挡到一半被打断也不漏）。 */
+  /** 会话自己没空闲，或它开出的 thread（逐层）有没空闲的。 */
+  private def busy(id: SessionId): IO[AppError, Boolean] =
+    states.state(id).flatMap {
+      case WorkState.Idle => db.read(Repo.threadsOf(id)).flatMap(ks => ZIO.exists(ks.map(_.id))(busy))
+      case _              => ZIO.succeed(true)
+    }
+
+  /** 挡住会话的驱动，再逐层挡住它开出的、要停的 thread（见 [[busy]]），按先上后下返回。挡之前先把编号记进 `held`（调用方据此放开，挡到一半被打断也不漏）。 */
   private def haltTree(id: SessionId, held: Ref[List[SessionId]]): IO[AppError, List[(SessionId, Slot)]] =
     for
       // 记编号与挡住不可分：只记不挡时被打断，放开的会是正在跑的驱动自己的槽，可能再起一个驱动
       slot <- (held.update(id :: _) *> slots.halt(id)).uninterruptible
       kids <- db.read(Repo.threadsOf(id)).map(_.map(_.id))
-      st   <- states.states(kids)
-      rest <- ZIO.foreach(kids.filter(k => st.get(k).exists(_ != WorkState.Idle)))(haltTree(_, held))
+      rest <- ZIO.foreach(kids)(k => ZIO.ifZIO(busy(k))(haltTree(k, held), ZIO.succeed(Nil)))
     yield (id, slot) :: rest.flatten
 
   /** 一个要停的会话：挡住时的槽，停止前读好的基本信息和交回的文字。 */
@@ -198,7 +205,7 @@ private[sessions] final case class Control(
 
   /** 删 agent 时删掉它的全部会话（可重复执行）。 */
   def agentCleanup(agent: AgentId): IO[AppError, Unit] =
-    db.read(Repo.sessionsOfAgent(agent)).flatMap(ZIO.foreachDiscard(_)(s => stop(s.id) *> remove(s.id)))
+    db.read(Repo.sessionsOfAgent(agent)).flatMap(ZIO.foreachDiscard(_)(s => stop(List(s.id)) *> remove(s.id)))
 
 private[sessions] object Control:
   val layer: URLayer[Kernel & Slots & States & Doorbell & Mailbox & Waits & Delegations & Requests & Compaction, Control] = ZLayer.derive[Control]

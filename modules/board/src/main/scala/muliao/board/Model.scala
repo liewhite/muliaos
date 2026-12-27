@@ -128,7 +128,7 @@ final case class Filter(statuses: Set[IssueStatus] = Set.empty, assignee: Option
   def accepts(i: Issue): Boolean =
     (statuses.isEmpty || statuses(i.status)) && assignee.forall(a => i.assignee.contains(a)) && owner.forall(o => i.owner.contains(o))
 
-/** 叫停：停掉处理它的会话后改成 `status`，`message` 记成评论并投给那个会话（让它收尾或改方向）。
+/** 叫停：停掉处理它的会话后改成 `status`，`message` 记成评论并投给指派的 agent（让它收尾或改方向）。
   * 只能由 [[Halt.make]] 造出：停下不是做完，不能交审或完成；改成 in_progress 是改方向，必须留言。
   */
 final case class Halt private (status: IssueStatus, message: Option[String])

@@ -338,10 +338,12 @@ object SessionsSpec extends ZIOSpecDefault:
           )
       }
     },
-    test("停止：保存已生成的部分，逐层停下 thread，丢弃排队的信") {
+    test("停止：保存已生成的部分，逐层停下 thread，丢弃排队的信；自己空闲、开出的 thread 还在跑的也停（#2486）") {
       fresh { req =>
         if isAgent(req, "bob") then Script.Hang(List(text("bob 想到一半")))
         else if lastUserText(req) == "等 bob" then Script.Say(List(call("d1", "ask_agent", """{"agent":"bob","message":"慢慢做","thread":"slow"}""")))
+        else if lastUserText(req) == "派了不等" then Script.Say(List(call("d3", "delegate_task", """{"agent":"bob","task":"慢慢做","thread":"free"}""")))
+        else if userTexts(req).contains("派了不等") then Script.Say(List(text("派出去了")))
         else Script.Hang(List(text("写到一半")))
       } { (_, _, _) =>
         for
@@ -351,7 +353,7 @@ object SessionsSpec extends ZIOSpecDefault:
           id1 <- userSession(alice, "写")
           _   <- eventually("开始生成")(console.flatMap(s => ZIO.scoped(s.subscribe(id1).map(_._1))))(_.exists(_.nonEmpty))
           _   <- say(id1, "排队的")
-          _   <- sessions.flatMap(_.stop(id1))
+          _   <- sessions.flatMap(_.stop(List(id1)))
           s1  <- stateOf(id1)
           tl1 <- timeline(id1)
           d1  <- console.flatMap(_.detail(id1))
@@ -360,11 +362,22 @@ object SessionsSpec extends ZIOSpecDefault:
           th  <- eventually("bob 的 thread 在跑")(console.flatMap(_.list(None, None, None, 50)))(_.items.exists(i => threadName(i).contains("slow") && i.state == WorkState.Running))
                    .map(_.items.find(threadName(_).contains("slow")).get.id)
           _   <- eventually("alice 在等")(stateOf(id2))(_ == WorkState.Waiting)
-          _   <- sessions.flatMap(_.stop(id2))
+          _   <- sessions.flatMap(_.stop(List(id2)))
           s2  <- stateOf(id2)
           st  <- idle(th)
           tl2 <- timeline(id2)
           tlt <- timeline(th)
+          // 发起方已空闲、不等回报的 thread 还在跑：停发起方把 thread 一并停下，发起方不被「被停止」唤醒
+          id3 <- userSession(alice, "派了不等")
+          th3 <- eventually("free 在跑")(console.flatMap(_.list(None, None, None, 50)))(_.items.exists(i => threadName(i).contains("free") && i.state == WorkState.Running))
+                   .map(_.items.find(threadName(_).contains("free")).get.id)
+          _   <- idle(id3)
+          _   <- sessions.flatMap(_.stop(List(id3)))
+          s3t <- idle(th3)
+          _   <- Clock.sleep(300.millis)
+          s3  <- stateOf(id3)
+          tl3 <- timeline(id3)
+          tl3t <- timeline(th3)
         yield assertTrue(
           s1 == WorkState.Idle,
           tl1.exists(i => i.kind == "reply" && i.interrupted && i.parts.head.text.contains("写到一半")),
@@ -374,7 +387,11 @@ object SessionsSpec extends ZIOSpecDefault:
           s2 == WorkState.Idle,
           st == WorkState.Idle,
           tl2.flatMap(_.parts.flatMap(_.call)).head.result.exists(r => r.isError && r.text.contains("被停止")),
-          tlt.exists(i => i.interrupted && i.parts.head.text.contains("bob 想到一半"))
+          tlt.exists(i => i.interrupted && i.parts.head.text.contains("bob 想到一半")),
+          s3t == WorkState.Idle,
+          s3 == WorkState.Idle,
+          tl3.last.noticeKind.contains("Stopped"),
+          tl3t.exists(i => i.interrupted && i.parts.head.text.contains("bob 想到一半"))
         )
       }
     },
@@ -512,7 +529,7 @@ object SessionsSpec extends ZIOSpecDefault:
           _     <- eventually("在跑")(stateOf(id))(_ == WorkState.Running)
           busy  <- console.flatMap(_.delete(id)).either
           agentBusy <- ZIO.serviceWithZIO[Agents](_.delete(alice)).either
-          _     <- sessions.flatMap(_.stop(id))
+          _     <- sessions.flatMap(_.stop(List(id)))
           _     <- console.flatMap(_.delete(id))
           gone  <- sessions.flatMap(_.info(id)).either
           // 发起会话删了，thread 留下
@@ -549,7 +566,7 @@ object SessionsSpec extends ZIOSpecDefault:
           _     <- eventually("回到等待")(stateOf(id))(_ == WorkState.Waiting)
           th    <- console.flatMap(_.list(None, None, None, 50)).map(_.items.find(threadName(_).contains("long")).get.id)
           d     <- console.flatMap(_.detail(id))
-          _     <- sessions.flatMap(_.stop(id))
+          _     <- sessions.flatMap(_.stop(List(id)))
           s1    <- stateOf(id)
           s2    <- idle(th)
           d2    <- console.flatMap(_.detail(id))

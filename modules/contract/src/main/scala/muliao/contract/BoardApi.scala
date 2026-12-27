@@ -181,7 +181,7 @@ object BoardApi:
 
   val stop: Endpoint[Option[String], (IssueId, StopIssueIn), ApiError, Unit, Any] =
     one.post.in("stop").in(jsonBody[StopIssueIn]).out(statusCode(StatusCode.NoContent)).name("stopIssue")
-      .description("叫停：停掉指派的 agent 处理它的会话，再改状态；有留言时记成评论并投给那个会话让它收尾或改方向。")
+      .description("叫停：停掉处理它的全部会话（不管现在指派给谁，连同开出的 thread），再改状态；有留言时记成评论并投给指派的 agent 让它收尾或改方向。")
 
   val start: Endpoint[Option[String], IssueId, ApiError, Unit, Any] =
     one.post.in("start").out(statusCode(StatusCode.NoContent)).name("startIssue")

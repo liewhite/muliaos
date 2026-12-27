@@ -311,7 +311,7 @@ object WorkspaceSpec extends ZIOSpecDefault:
                    _     <- S.idle(a)
                    b     <- S.userSession(alice, "起一个")
                    _     <- S.eventually("等后台任务")(S.stateOf(b))(_ == WorkState.Waiting)
-                   _     <- ZIO.serviceWithZIO[Sessions](_.stop(b))
+                   _     <- ZIO.serviceWithZIO[Sessions](_.stop(List(b)))
                    r2    <- S.eventually("任务被结束")(jobRow(2))(_.state == JobStatus.Killed)
                    r1    <- jobRow(1)
                    n     <- ZIO.serviceWithZIO[Jobs](_.running(alice))

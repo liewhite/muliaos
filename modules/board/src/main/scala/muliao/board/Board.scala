@@ -36,7 +36,7 @@ trait Board:
   /** 打回：回到 in_progress，指派回把它交给用户的 agent，理由投给它。 */
   def sendBack(id: IssueId, reason: String): IO[AppError, Unit]
 
-  /** 叫停：停掉指派的 agent 处理它的会话，再改状态；有留言时记成评论并投给那个会话。不能在这个 issue 自己的会话里叫停。 */
+  /** 叫停：停掉处理它的全部会话（不管现在指派给谁，连同开出的 thread），再改状态；有留言时记成评论并投给指派的 agent。不能在这个 issue 自己的会话里叫停。 */
   def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Unit]
 
   /** 用户点「开始」：改成 in_progress 并投给指派的 agent（已在做就重新投一次）。 */
@@ -391,12 +391,11 @@ object Board:
     def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Unit] =
       for
         _      <- ZIO.fail(AppError.invalid("不能在这个 issue 自己的会话里叫停它：要改状态用 issue_update")).when(by.inIssue.contains(id))
-        issue  <- db.read(Repo.require(id))
+        _      <- db.read(Repo.require(id))
         links  <- sessions.issueSessions(List(id))
-        worker  = issue.assignedAgent
-        change  = halted(by, id, halt)
+        // 停这个 issue 的全部会话（连同开出的 thread），不只现在指派的 agent 的：改过指派、指派给用户后，原先的会话开出的 thread 可能还在跑（#2486）。
         // 停会话与改 issue、投叫停留言同一事务提交；留言写在停止之后，不会被停止丢弃
-        _ <- links.find(l => worker.contains(l.agent)).fold(db.write(change))(l => sessions.stop(l.session, change))
+        _ <- sessions.stop(links.map(_.session), halted(by, id, halt))
       yield ()
 
     /** 叫停后 issue 的改动：记叫停、改状态、留言投给指派的 agent。 */

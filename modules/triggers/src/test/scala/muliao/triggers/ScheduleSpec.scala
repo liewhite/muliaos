@@ -69,7 +69,7 @@ object ScheduleSpec extends ZIOSpecDefault:
           v2 <- eventually("跳过两次")(byName("tick"))(_.skipped == 2)
           _  <- pause(200.millis)
           n2 <- inbox
-          _  <- ZIO.serviceWithZIO[Sessions](_.stop(s1))
+          _  <- ZIO.serviceWithZIO[Sessions](_.stop(List(s1)))
           _  <- eventually("停下")(stateOf(s1))(_ == WorkState.Idle)
           _  <- TestClock.adjust(60.seconds)
           ss <- eventually("挡路的停了，照常触发")(triggerSessions(a))(_.size == 2)
@@ -99,7 +99,7 @@ object ScheduleSpec extends ZIOSpecDefault:
           _  <- TestClock.adjust(60.seconds)
           v1 <- eventually("跳过一次")(byName("tick"))(_.skipped == 1)
           _  <- ZIO.attemptBlocking(java.nio.file.Files.delete(ws.resolve("flag"))).orDie
-          _  <- ZIO.serviceWithZIO[Sessions](_.stop(s1))
+          _  <- ZIO.serviceWithZIO[Sessions](_.stop(List(s1)))
           _  <- eventually("停下")(stateOf(s1))(_ == WorkState.Idle)
           _  <- TestClock.adjust(60.seconds)
           v2 <- eventually("没被挡的一轮清零")(byName("tick"))(_.skipped == 0)
@@ -119,7 +119,7 @@ object ScheduleSpec extends ZIOSpecDefault:
           _ <- TestClock.adjust(60.seconds)
           v <- eventually("跳过")(byName("tick"))(_.skipped == 1)
           n <- inbox
-          _ <- ZIO.serviceWithZIO[Sessions](_.stop(s))
+          _ <- ZIO.serviceWithZIO[Sessions](_.stop(List(s)))
         yield assertTrue(n.isEmpty, v.lastSession.contains(s))
       ))
     },
