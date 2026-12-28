@@ -41,6 +41,11 @@ object ToolSpecSpec extends ZIOSpecDefault:
   final case class Stop(@description("叫停后的状态") status: Halt, other: Halt = Halt.Backlog)
   given Schema[Stop] = DeriveSchema.gen[Stop]
 
+  /** Labeled 枚举的数组被写成 JSON 文本（#2544 线上最常见的 `statuses`）。 */
+  final case class Picks(states: List[RunState])
+  given Schema[Picks] = DeriveSchema.gen[Picks]
+  val PicksDef        = ToolDef[ToolContext, Picks]("picks", "", Access.Read)
+
   val PickDef = ToolDef[ToolContext, Pick]("pick", "", Access.Read, display = in => Display.Terminal(Some(s"job ${in.job.value}")))
 
   final case class Ctx(agent: AgentId, session: SessionId, call: CallId) extends ToolContext
@@ -110,7 +115,9 @@ object ToolSpecSpec extends ZIOSpecDefault:
         ok      <- run.invoke(parse("""{"state":"finished","job":3}"""), ctx)
         badCase <- run.invoke(parse("""{"state":"Finished","job":3}"""), ctx).either
         badId   <- run.invoke(parse("""{"job":0}"""), ctx).either
+        many    <- PicksDef((in, _) => ZIO.succeed(ToolOutcome.text(in.states.map(_.label).mkString(",")))).invoke(parse("""{"states":"[\"finished\",\"failed\"]"}"""), ctx)
       yield assertTrue(
+        many == ToolOutcome.text("finished,failed"),
         field("state") == parse("""{"type":"string","enum":["running","suspended","finished","failed","stopped"],"default":"running"}"""),
         field("job") == parse("""{"type":"integer"}"""),
         ok == ToolOutcome.text("finished:3"),

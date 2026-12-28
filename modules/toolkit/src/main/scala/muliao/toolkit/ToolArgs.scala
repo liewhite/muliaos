@@ -18,7 +18,7 @@ object ToolArgs:
 
   /** 模型有时把整次调用的非字符串参数都写成 JSON 文本（`"secrets": "[\"K\"]"`、`"timeout": "120"`，#2544：
     * 经某些中转约 3% 的调用如此）。数字的 zio-json 自己认；这里把期望数组、对象、布尔的字段上能解析成那种值的文本换成解析结果，
-    * 期望字符串或类型不明的字段原样不动。
+    * 期望字符串或类型不明的字段原样不动。只递归进 Record 字段与数组元素；分支类型、Map 内部单个字段被写成文本的不处理（未见过）。
     */
   private def unquote(schema: Schema[?], json: Json): Json = (unwrapOptional(schema), json) match
     case (r: Schema.Record[?], Json.Obj(fs)) =>
