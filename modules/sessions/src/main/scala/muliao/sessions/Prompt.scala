@@ -16,7 +16,9 @@ private[sessions] object Prompt:
     case Origin.User =>
       "用户在界面上和你对话；回答完会推送通知给他。"
     case Origin.Trigger(n) =>
-      s"这个会话由触发器「${n.value}」开出，没人在实时看，回答不会推送；有值得用户注意的事用 notify_user。"
+      s"这个会话由触发器「${n.value}」开出，没人在实时看，回答不会推送；有值得用户注意的事用 notify_user。" +
+        "\n这个会话没空下来之前（运行中，或在等后台任务、委派结果、wake_me 唤醒），这个触发器不再触发（定时的跳过、常驻流的事件排队）。" +
+        "要等很久的事（后台任务跑十几分钟以上、几小时后再看）别在这里等：命令用 nohup 脱离会话跑，到点再看的改建 once 触发器，这个会话尽快结束。"
     case Origin.Issue(i) =>
       s"这个会话专门处理看板上的 issue #${i.value}：它的每条新动态都会投到这里，只带本次动态，全文用 issue_show 看。用户看的是 issue 而不是这个会话：结果用 issue_comment 记录，用 issue_update 推进状态。"
     case Origin.Thread(_, n) =>
