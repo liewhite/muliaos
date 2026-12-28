@@ -1,6 +1,7 @@
 package muliao.toolkit
 
 import zio.Chunk
+import zio.json.*
 import zio.json.ast.Json
 import muliao.contract.choices
 import zio.schema.{Schema, StandardType}
@@ -13,7 +14,41 @@ object ToolArgs:
   /** 解码参数。失败时只说哪个字段、哪类问题，不回显参数值（以免把密钥带进会话记录）。 */
   def decoder[A](schema: Schema[A]): Json => Either[String, A] =
     val d = JsonCodec.jsonDecoder(schema)
-    json => d.fromJsonAST(json).left.map(describe)
+    json => d.fromJsonAST(unquote(schema, json)).left.map(describe)
+
+  /** 模型有时把整次调用的非字符串参数都写成 JSON 文本（`"secrets": "[\"K\"]"`、`"timeout": "120"`，#2544：
+    * 经某些中转约 3% 的调用如此）。数字的 zio-json 自己认；这里把期望数组、对象、布尔的字段上能解析成那种值的文本换成解析结果，
+    * 期望字符串或类型不明的字段原样不动。
+    */
+  private def unquote(schema: Schema[?], json: Json): Json = (unwrapOptional(schema), json) match
+    case (r: Schema.Record[?], Json.Obj(fs)) =>
+      val bySchema = r.fields.map(f => f.name.toString -> f.schema).toMap
+      Json.Obj(fs.map((k, v) => k -> bySchema.get(k).fold(v)(unquote(_, v))))
+    case (s: Schema.Sequence[?, ?, ?], Json.Arr(xs)) => Json.Arr(xs.map(unquote(s.elementSchema, _)))
+    case (s: Schema.Set[?], Json.Arr(xs))            => Json.Arr(xs.map(unquote(s.elementSchema, _)))
+    case (expected, Json.Str(text)) =>
+      Kind.of(expected)
+        .flatMap(kind => text.fromJson[Json].toOption.filter(kind.accepts))
+        .fold(json)(unquote(schema, _))
+    case _ => json
+
+  /** 参数里会被写成文本的非字符串值的种类。 */
+  private enum Kind:
+    case Array, Object, Bool
+    def accepts(j: Json): Boolean = (this, j) match
+      case (Array, _: Json.Arr) | (Object, _: Json.Obj) | (Bool, _: Json.Bool) => true
+      case _                                                                  => false
+
+  private object Kind:
+    def of(s: Schema[?]): Option[Kind] = s match
+      case _: Schema.Sequence[?, ?, ?] | _: Schema.Set[?]                   => Some(Kind.Array)
+      case _: Schema.Record[?] | _: Schema.Map[?, ?] | Tagged(_, _)         => Some(Kind.Object)
+      case Schema.Primitive(StandardType.BoolType, _)                       => Some(Kind.Bool)
+      case _                                                                => None
+
+  private def unwrapOptional(s: Schema[?]): Schema[?] = unwrap(s) match
+    case o: Schema.Optional[?] => unwrapOptional(o.schema)
+    case other                 => other
 
   private[toolkit] def describe(err: String): String =
     val path   = err.takeWhile(_ != '(').stripPrefix(".")

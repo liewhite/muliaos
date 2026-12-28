@@ -118,6 +118,30 @@ object ToolSpecSpec extends ZIOSpecDefault:
         badId.isLeft
       )
     },
+    test("非字符串参数被写成 JSON 文本时照收；字符串参数不动、解不开的照常报错（#2544）") {
+      final case class Edit(oldText: String, newText: String)
+      final case class Args(path: String, edits: List[Edit] = Nil, secrets: List[String] = Nil, timeout: Option[Int] = None, background: Boolean = false, note: Option[Edit] = None)
+      given Schema[Edit] = DeriveSchema.gen[Edit]
+      given Schema[Args] = DeriveSchema.gen[Args]
+      val run = ToolDef[ToolContext, Args]("t", "", Access.Read)((in, _) => ZIO.succeed(ToolOutcome.text(in.toString)))
+      val stringified = Json.Obj(
+        "path"       -> Json.Str("[\"a\"]"),
+        "edits"      -> Json.Str("""[{"oldText":"x","newText":"[1]"}]"""),
+        "secrets"    -> Json.Str("""["K"]"""),
+        "timeout"    -> Json.Str("120"),
+        "background" -> Json.Str("true"),
+        "note"       -> Json.Str("""{"oldText":"o","newText":"n"}""")
+      )
+      for
+        ok  <- run.invoke(stringified, ctx)
+        bad <- run.invoke(parse("""{"path":"p","secrets":"K"}"""), ctx).either
+        obj <- run.invoke(parse("""{"path":"p","secrets":"{}"}"""), ctx).either
+      yield assertTrue(
+        ok == ToolOutcome.text(Args("[\"a\"]", List(Edit("x", "[1]")), List("K"), Some(120), true, Some(Edit("o", "n"))).toString),
+        bad.left.toOption.exists(_.toString.contains("secrets")),
+        obj.isLeft
+      )
+    },
     test("同一个参数写两遍：报「写了不止一次」，不说类型不对（#1986）") {
       for e <- tool.invoke(parse("""{"key":"k","value":"v","key":"k"}"""), ctx).either
       yield assertTrue(e.left.toOption.exists(_.toString.contains("写了不止一次")))
