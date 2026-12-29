@@ -76,9 +76,9 @@ object PasskeyVaultSpec extends ZIOSpecDefault:
         shell <- vault.reveal(a.id, List("PK_TOKEN"), SecretUse.Shell, in("s1", "x")).either
         f1    <- use(vault, a.id, in("s1", "cmd1")).fork
         _     <- asks(1)
+        note  <- sub.take // 登记与发布是两步：先取 cmd1 那条再 fork cmd2，否则 cmd2 可能先发布（#2631）
         f2    <- use(vault, a.id, in("s2", "cmd2")).fork
         w2    <- asks(2)
-        note  <- sub.take
         _     <- answer(w2.find(_.purpose.what == "cmd2").get.id, AskDecision.Once("v-once"))
         r2    <- f2.join
         w1    <- asks(1)
