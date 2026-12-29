@@ -30,8 +30,8 @@ enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFa
 
   /** 前置检查要 passkey secret 时，授权请求记在谁名下。 */
   def askOrigin: AskOrigin = this match
-    case Manual(by) => by
-    case _          => AskOrigin.Background
+    case Manual(by)         => by
+    case Due | Events(_)    => AskOrigin.Background
 
   /** 交给前置检查（标准输入）和 agent（`<event>`）的事件行。 */
   def eventLines: List[String] = this match
