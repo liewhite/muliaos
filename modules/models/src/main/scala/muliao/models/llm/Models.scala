@@ -58,10 +58,33 @@ trait Models:
   /** 配置了的服务商名。 */
   def providers: Chunk[String]
 
-  /** 模型写法（`<服务商>:<模型名>`）能不能用：不能用时给出原因（写法不对、服务商没配置）。建 agent、改模型时校验，
-    * 组装时包成资源领域的 `ModelCheck`。
-    */
+  /** 模型写法（`<服务商>:<模型名>`）在配置上能不能用：不能用时给出原因（写法不对、服务商没配置）。不查服务商的模型列表，完整校验用 [[check]]。 */
   def problem(model: String): Option[String]
+
+  /** 模型写法能不能跑（建 agent、改 agent 的模型、委派开 thread 时校验，组装时也包成资源领域的 `ModelCheck`）：写法与服务商要对，
+    * 模型名要在服务商返回的列表里；列表查不到（超时、网络）时只按服务商放行，不因此挡住调用方。
+    * 不能跑时失败，带整句原因；写错的（写法、服务商或模型名不对）再附上全部服务商里名字相近的完整写法。
+    */
+  final def check(model: String): IO[String, ModelRef] =
+    val checked: IO[String, ModelRef] =
+      for
+        _   <- ZIO.foreachDiscard(problem(model))(p => ZIO.fail(s"模型 $model 用不了：$p"))
+        ref <- ZIO.fromEither(ModelRef.parse(model))
+        _ <- listModels(ref.provider).option.flatMap {
+               case Some(names) if names.nonEmpty && !names.contains(ref.model) =>
+                 ZIO.fail(s"服务商 ${ref.provider} 没有模型 ${ref.model}；它的模型有：${names.sorted.mkString("、")}")
+               case _ => ZIO.unit
+             }
+      yield ref
+    checked.flatMapError { reason =>
+      ZIO
+        .foreachPar(providers)(p => listModels(p).option.map(_.toList.flatten.map(ModelRef(p, _))))
+        .map(all => ModelRef.near(model, all.flatten)) // 查不到列表的服务商跳过
+        .map {
+          case Nil => reason
+          case cs  => s"$reason。全部服务商里名字相近的：${cs.mkString("、")}"
+        }
+    }
 
   /** 请求一次。占用服务商的一个并发名额直到流结束；最后一个事件是 [[ReplyEvent.Finished]]。图片在这里按服务商限制整理。 */
   def request(model: ModelRef, req: ModelRequest): ZStream[Any, AppError, ReplyEvent]

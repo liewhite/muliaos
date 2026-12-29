@@ -27,7 +27,7 @@ object AgentTools:
   final case class CreateAgent(
       @description("显示名，唯一（不分大小写），不能叫 user") name: String,
       @description("它是干什么的；它自己看得到，别的 agent 按它决定把活交给谁") description: String,
-      @description("`<服务商>:<模型>`；省略用默认模型") model: Option[String] = None,
+      @description("`<服务商>:<模型>`；省略用默认模型。写错（服务商或模型名不对）不建，报错并给出全部服务商里名字相近的完整写法") model: Option[String] = None,
       @description("分组，如同一批做同类事的 agent") group: Option[String] = None,
       @description("base 之外的角色（get_agent 列出全部角色）") roles: List[RoleName] = Nil,
       @description("额外允许的规则 `动作:种类:名字`，如 `use:skill:relay-host`、`use:secret:RELAY_*`、`write:path:~/projects/x`") allow: List[String] = Nil,

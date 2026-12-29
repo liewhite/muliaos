@@ -69,8 +69,8 @@ final case class ResourcePaths(assets: Path, workspaces: Path, state: Path, priv
 /** 模型配置（由模型领域在组装时提供）：默认模型、某个模型写法能不能跑。 */
 trait ModelCheck:
   def defaultModel: String
-  /** 不能跑时说明原因。 */
-  def check(model: String): Option[String]
+  /** 不能跑时失败，带整句原因（可能要查服务商的模型列表，别在持锁时调）。 */
+  def check(model: String): IO[String, Unit]
 
 /** 平台的全部内置工具的名字与类别，用于按规则分发和校验新规则。 */
 final case class ToolInfo(name: String, access: Access)

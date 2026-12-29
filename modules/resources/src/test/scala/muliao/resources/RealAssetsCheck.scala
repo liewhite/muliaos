@@ -44,7 +44,7 @@ object RealAssetsCheck extends ZIOAppDefault:
                   ZLayer.succeed(ResourcesSettings()),
                   ZLayer.succeed(VaultSettings(key)),
                   ZLayer.succeed(ToolCatalog(toolNames.map(ToolInfo(_, _)))),
-                  ZLayer.succeed(new ModelCheck { val defaultModel = "x:y"; def check(m: String) = None }),
+                  ZLayer.succeed(new ModelCheck { val defaultModel = "x:y"; def check(m: String) = ZIO.unit }),
                   access.AccessEditor.layer,
                   agents.Agents.layer,
                   Resources.layer,

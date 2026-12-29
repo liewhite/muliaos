@@ -117,8 +117,8 @@ object TestEnv:
     ToolCatalog(List("echo", "keep_secret", "block", "approve_me").map(ToolInfo(_, Access.Write)) ++ ToolCatalog.of(Sessions.specs ++ more).tools)
 
   val modelCheck: ModelCheck = new ModelCheck:
-    val defaultModel                         = "fake:m"
-    def check(model: String): Option[String] = Option.unless(model.startsWith("fake:"))("只有 fake")
+    val defaultModel                             = "fake:m"
+    def check(model: String): IO[String, Unit] = ZIO.unless(model.startsWith("fake:"))(ZIO.fail(s"模型 $model 用不了：只有 fake")).unit
 
   /** 全部会话事件（启动时作为订阅方接上）。 */
   final class EventLog(val events: Ref[List[SessionEvent]])

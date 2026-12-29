@@ -104,8 +104,8 @@ object Assembly:
     )
 
   private def modelCheck(m: Models): ModelCheck = new ModelCheck:
-    val defaultModel: String                 = m.defaultModel.toString
-    def check(model: String): Option[String] = m.problem(model)
+    val defaultModel: String                     = m.defaultModel.toString
+    def check(model: String): IO[String, Unit] = m.check(model).unit
 
   private def optional(web: Option[WebSettings], tr: Option[TranscriptionSettings]): URLayer[OutboundHttp, Optional] =
     ZLayer.fromFunction((http: OutboundHttp) =>

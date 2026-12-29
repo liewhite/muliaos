@@ -156,7 +156,7 @@ object AssetGuard:
           yield content
         case Parsed.Memory(_) => memory(content, old, refused)
         case Parsed.Agent(p) =>
-          ZIO.foreachDiscard(models.check(p.model))(r => ZIO.fail(refused(s"模型 ${p.model} 不能用：$r"))).as(content)
+          models.check(p.model).mapError(refused).as(content)
         case Parsed.Skill(_) => ZIO.succeed(content)
         case Parsed.Mcp(doc) => secretRefs(actor, doc.config.secretRefs, refused).as(content)
         case Parsed.Secret(doc) =>

@@ -158,7 +158,7 @@ object Agents:
       yield p
 
     private def checkModel(model: String): IO[AppError, Unit] =
-      ZIO.foreachDiscard(models.check(model))(r => ZIO.fail(AppError.invalid(s"模型 $model 不能用：$r")))
+      models.check(model).mapError(AppError.invalid)
 
     /** 解析规则原文，并要求新加的（不在 `known` 里的）每条至少匹配一个现有的工具或资源（多半是名字写错了）。 */
     private def parseRules(texts: List[String], known: Set[String] = Set.empty): IO[AppError, List[Rule]] =
@@ -192,13 +192,13 @@ object Agents:
     private def setGrants(id: AgentId, f: AgentGrants => AgentGrants): IO[AppError, Unit] =
       editor.modify(c => Right(c.copy(agents = c.agents.updated(id, f(c.grantsOf(id))).filterNot(_._2.isEmpty)))).unit
 
+    // 模型校验可能要查服务商的模型列表（最多等几十秒），放在锁外，不挡别的建、改
     def create(req: NewAgent): IO[AppError, AgentRecord] =
-      lock.withPermit {
+      val model = req.model.map(_.trim).filter(_.nonEmpty).getOrElse(models.defaultModel)
+      checkModel(model) *> lock.withPermit {
         for
           name  <- ZIO.fromEither(validateName(req.name)).mapError(AppError.invalid)
           _     <- ZIO.when(req.description.trim.isEmpty)(ZIO.fail(AppError.invalid("描述不能为空：别的 agent 按它决定找谁")))
-          model  = req.model.map(_.trim).filter(_.nonEmpty).getOrElse(models.defaultModel)
-          _     <- checkModel(model)
           allow <- parseRules(req.allow)
           deny  <- parseRules(req.deny)
           access <- store.access
@@ -225,7 +225,7 @@ object Agents:
       }
 
     def update(id: AgentId, patch: AgentPatch): IO[AppError, AgentRecord] =
-      lock.withPermit {
+      ZIO.foreachDiscard(patch.model.map(_.trim))(checkModel) *> lock.withPermit {
         for
           a <- get(id)
           _ <- ZIO.unless(a.live)(ZIO.fail(AppError.notFound(s"agent ${a.name.value} 已删除")))
@@ -245,7 +245,6 @@ object Agents:
           desc = p.description.map(_.trim).getOrElse(old.description)
           _   <- ZIO.when(desc.isEmpty)(ZIO.fail(AppError.invalid("描述不能为空")))
           model = p.model.map(_.trim).getOrElse(old.model)
-          _   <- ZIO.when(p.model.isDefined)(checkModel(model))
           next = AgentProfile(desc, model, p.group.fold(old.group)(_.map(_.trim).filter(_.nonEmpty)))
           _   <- store.write(AssetPath.AgentFile(a.name), Formats.renderAgent(next))
         yield ()

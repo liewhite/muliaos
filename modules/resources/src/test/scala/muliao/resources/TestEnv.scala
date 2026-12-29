@@ -37,8 +37,8 @@ object TestEnv:
 
   val models: ModelCheck = new ModelCheck:
     val defaultModel = "claude:test-model"
-    def check(model: String): Option[String] =
-      Option.unless(model.startsWith("claude:") || model.startsWith("deepseek:"))("没有这个服务商")
+    def check(model: String): IO[String, Unit] =
+      ZIO.unless(model.startsWith("claude:") || model.startsWith("deepseek:"))(ZIO.fail(s"模型 $model 用不了：没有这个服务商")).unit
 
   /** 一个可控的「忙」登记：测试里改 busy 的内容。 */
   final class FakeHook(val busyFor: Ref[Map[muliao.contract.AgentId, String]], val cleaned: Ref[List[muliao.contract.AgentId]], val failOnce: Ref[Boolean]):

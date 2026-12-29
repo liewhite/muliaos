@@ -364,6 +364,33 @@ object ModelsSpec extends ZIOSpecDefault:
       test("只有数字对得上、或什么都对不上：不给候选") {
         val catalog = List(ModelRef("openai", "gpt-6.3"), ModelRef("claude", "claude-opus-5-5"))
         assertTrue(ModelRef.near("nope:x6.3", catalog).isEmpty, ModelRef.near("ghost", catalog).isEmpty)
+      },
+      test("check：服务商对、模型名不在列表里拒绝并列出相近的完整写法（#2630 建 agent 写成 openai:astra6.3），列表查不到时只按服务商放行") {
+        def fake(lists: Map[String, IO[AppError, Chunk[String]]]): Models = new Models:
+          val defaultModel                                = ModelRef("claude", "claude-opus-5-5")
+          val providers                                   = Chunk.fromIterable(lists.keys.toList.sorted)
+          def problem(model: String)                      =
+            ModelRef.parse(model).left.toOption.orElse(Option.unless(lists.contains(model.takeWhile(_ != ':')))("没有配置这个服务商"))
+          def request(model: ModelRef, req: ModelRequest) = ZStream.empty: ZStream[Any, AppError, ReplyEvent]
+          def listModels(provider: String)                = lists(provider)
+        val ok = fake(
+          Map(
+            "openai"        -> ZIO.succeed(Chunk("gpt-6.3")),
+            "strata-openai" -> ZIO.succeed(Chunk("gpt-6.3-astra")),
+            "claude"        -> ZIO.fail(AppError.Unavailable("超时"))
+          )
+        )
+        for
+          wrong   <- ok.check("openai:astra6.3").flip
+          noProv  <- ok.check("x:astra6.3").flip
+          right   <- ok.check("strata-openai:gpt-6.3-astra")
+          offline <- ok.check("claude:whatever")
+        yield assertTrue(
+          wrong.contains("服务商 openai 没有模型 astra6.3") && wrong.contains("名字相近的：strata-openai:gpt-6.3-astra"),
+          noProv.contains("没有配置这个服务商") && noProv.contains("strata-openai:gpt-6.3-astra"),
+          right == ModelRef("strata-openai", "gpt-6.3-astra"),
+          offline == ModelRef("claude", "whatever")
+        )
       }
     )
   )
