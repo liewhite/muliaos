@@ -18,7 +18,7 @@ object PlainSecretSpec extends ZIOSpecDefault:
   def guard(actor: Actor, p: Path, content: String) =
     ZIO.serviceWithZIO[AssetGuard](_.check(actor, p, content, Expectation.Unconditional))
 
-  val why = AskPurpose(None, "测试")
+  val why = AskPurpose(muliao.contract.AskOrigin.Background, "测试")
 
   def spec = suite("明文保存的 secret")(
     test("文件格式：value 往返（含换行与引号）；只能是口令；与 ciphertext、[passkey] 只能有一个") {

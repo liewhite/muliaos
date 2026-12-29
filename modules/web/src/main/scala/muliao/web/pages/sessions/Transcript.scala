@@ -13,8 +13,11 @@ import Model.*
 /** 画会话条目要用到的会话信息。
   * @param runActive 最近一次运行还在进行（没有结果的调用是在执行，而不是没做完）
   * @param threads   这个会话开出的 thread（委派），按调用参数里的 agent 与 thread 名对上
+  * @param authorizing 在等 passkey 授权的调用（命令还没开始，#2593）
   */
-final case class TranscriptCtx(session: SessionId, runActive: Boolean, threads: List[SessionSummary]):
+final case class TranscriptCtx(session: SessionId, runActive: Boolean, threads: List[SessionSummary], authorizing: Set[CallId]):
+  def statusOf(c: CallView, live: Boolean): ToolStatus = toolStatus(c, live, runActive, authorizing)
+
   /** 委派调用开出（或续写）的 thread。 */
   def threadOf(c: CallView): Option[SessionSummary] = c.display match
     case Display.Delegate(agent, thread) => threads.find(t => t.origin == Origin.Thread(Some(session), thread) && t.agentName == agent.value)
@@ -41,7 +44,7 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   /** 一次调用。详情只在这次调用的数据变了（参数长了、有了结果）时重画，「原文」切换记在页面里。 */
   private def toolBlock(first: CallView, call: Signal[CallView], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
     val id     = first.id
-    val status = call.combineWith(ctx).map((c, x) => toolStatus(c, live, x.runActive)).distinct
+    val status = call.combineWith(ctx).map((c, x) => x.statusOf(c, live)).distinct
     collapsible(
       s"tool:$id",
       Seq[Modifier[HtmlElement]](
@@ -84,8 +87,8 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
     */
   private def process(key: String, steps: Signal[List[Step]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
     val calls     = steps.map(_.map(_.call))
-    val status    = steps.combineWith(ctx).map((s, x) => stepsStatus(s, live, x.runActive)).distinct
-    val isRunning = (x: TranscriptCtx) => (c: CallView) => toolStatus(c, live, x.runActive) == ToolStatus.Running
+    val status    = steps.combineWith(ctx).map((s, x) => stepsStatus(s, live, x.runActive, x.authorizing)).distinct
+    val isRunning = (x: TranscriptCtx) => (c: CallView) => x.statusOf(c, live) == ToolStatus.Running
     div(
       cls := "flex flex-col gap-1.5 self-stretch",
       collapsible(

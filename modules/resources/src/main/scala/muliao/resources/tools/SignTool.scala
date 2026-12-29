@@ -1,6 +1,6 @@
 package muliao.resources.tools
 
-import muliao.contract.{AskPurpose, Labeled, Labels, MessageBytes, SignContent, Signing, SolanaOffchain}
+import muliao.contract.{AskOrigin, AskPurpose, Labeled, Labels, MessageBytes, SignContent, Signing, SolanaOffchain}
 import muliao.contract.chain.*
 import muliao.platform.AppError
 import muliao.resources.vault.Vault
@@ -125,6 +125,6 @@ object SignTool:
     SignDef { (in, ctx) =>
       (for
         c   <- ZIO.fromEither(content(in.content)).mapError(AppError.invalid)
-        out <- vault.sign(ctx.agent, in.key, c, AskPurpose(Some(ctx.session), Signing.title(c)))
+        out <- vault.sign(ctx.agent, in.key, c, AskPurpose(AskOrigin.Call(ctx.session, ctx.call), Signing.title(c)))
       yield ToolOutcome.text(s"已签好（只签名，没有广播）：\n$out")).mapError(ToolFailure.fromAppError)
     }

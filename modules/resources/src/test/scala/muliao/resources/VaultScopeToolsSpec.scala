@@ -56,17 +56,17 @@ object VaultScopeToolsSpec extends ZIOSpecDefault:
         file   = dirs.assets.resolve("alice/secrets/ALICE_TOKEN.toml")
         raw   <- ZIO.succeed(Files.readString(file))
         perm  <- ZIO.succeed(Files.getPosixFilePermissions(file).toString)
-        s1    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试"))
-        e1    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Shell, muliao.contract.AskPurpose(None, "测试")).either
-        e2    <- vault.reveal(b.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试")).either
+        s1    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试"))
+        e1    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Shell, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试")).either
+        e2    <- vault.reveal(b.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试")).either
         e3    <- vault.set("ALICE_TOKEN", muliao.resources.vault.SecretInput.ByAgent(b.id, "hack", None, NewStorage.Encrypted), None).either
         _     <- agents.flatMap(_.update(b.id, AgentPatch(allow = Some(List("use:secret:ALICE_*")))))
-        s2    <- vault.reveal(b.id, List("ALICE_TOKEN"), SecretUse.Mcp, muliao.contract.AskPurpose(None, "测试"))
+        s2    <- vault.reveal(b.id, List("ALICE_TOKEN"), SecretUse.Mcp, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试"))
         n2    <- vault.set("ALICE_TOKEN", muliao.resources.vault.SecretInput.ByAgent(a.id, "v2", None, NewStorage.Encrypted), Some(""))
-        s3    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试"))
+        s3    <- vault.reveal(a.id, List("ALICE_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试"))
         raw2  <- ZIO.succeed(Files.readString(file))
         e4    <- vault.set("bad-key", muliao.resources.vault.SecretInput.ByAgent(a.id, "v", None, NewStorage.Encrypted), None).either
-        e5    <- vault.reveal(a.id, List("NOPE"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试")).either
+        e5    <- vault.reveal(a.id, List("NOPE"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试")).either
       yield assertTrue(
         n1,
         !raw.contains("明文 v1"),
@@ -196,8 +196,8 @@ object VaultScopeToolsSpec extends ZIOSpecDefault:
         vs     = tools("vault_set").spec
         args   = """{"key":"MY_TOKEN","value":"top-secret","usage":"scripts"}""".fromJson[Json].toOption.get
         out   <- tools("vault_set").invoke(args, Ctx(b.id))
-        got   <- vault.reveal(b.id, List("MY_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试"))
-        sh    <- vault.reveal(b.id, List("MY_TOKEN"), SecretUse.Shell, muliao.contract.AskPurpose(None, "测试")).either
+        got   <- vault.reveal(b.id, List("MY_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试"))
+        sh    <- vault.reveal(b.id, List("MY_TOKEN"), SecretUse.Shell, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试")).either
         pl    <- tools("vault_set").invoke(Json.Obj("key" -> Json.Str("MY_URL"), "value" -> Json.Str("https://x.example"), "plain" -> Json.Bool(true)), Ctx(b.id))
         pl2   <- tools("vault_set").invoke(Json.Obj("key" -> Json.Str("MY_TOKEN"), "value" -> Json.Str("v2"), "plain" -> Json.Bool(true)), Ctx(b.id))
         ga    <- tools("get_agent").invoke(Json.Obj("agent" -> Json.Str("BOB")), Ctx(a.id))

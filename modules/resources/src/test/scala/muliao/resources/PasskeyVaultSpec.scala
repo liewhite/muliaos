@@ -27,7 +27,7 @@ object PasskeyVaultSpec extends ZIOSpecDefault:
 
   def answer(id: AskId, d: AskDecision) = ZIO.serviceWithZIO[Grants](_.answer(id, d))
 
-  def in(session: String, what: String) = AskPurpose(Some(SessionId.wrap(session)), what)
+  def in(session: String, what: String) = AskPurpose(muliao.contract.AskOrigin.Session(SessionId.wrap(session)), what)
 
   def use(vault: Vault, agent: AgentId, p: AskPurpose = in("s1", "echo $PK_TOKEN")) = vault.reveal(agent, List("PK_TOKEN"), SecretUse.Script, p)
 
@@ -60,7 +60,7 @@ object PasskeyVaultSpec extends ZIOSpecDefault:
         raw   <- ZIO.succeed(Files.readString(dirs.assets.resolve("alice/secrets/PK_TOKEN.toml")))
         e1    <- vault.set("PK_TOKEN", SecretInput.ByAgent(a.id, "降级", None, NewStorage.Encrypted), None).either
         n     <- vault.set("PK_TOKEN", SecretInput.ByUser(SecretValue.Server("用户改回普通的", SecretShape.Opaque(RevealScope.Scripts)), Owner.Platform), None)
-        v     <- vault.reveal(a.id, List("PK_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(None, "测试"))
+        v     <- vault.reveal(a.id, List("PK_TOKEN"), SecretUse.Script, muliao.contract.AskPurpose(muliao.contract.AskOrigin.Background, "测试"))
       yield assertTrue(
         raw.contains("[passkey]"),
         raw.contains("usage = \"scripts\""),
@@ -196,7 +196,7 @@ object PasskeyVaultSpec extends ZIOSpecDefault:
               r.principals == List("admin@relay", "root@jlp") && r.minutes == 10 && r.keyId == "muliao:alice:s" && SshCert.readPublic(r.publicKey).isRight
             case _ => false
           ,
-          w1.head.purpose.session.contains(SessionId.wrap("s")),
+          w1.head.purpose.origin == AskOrigin.Call(SessionId.wrap("s"), CallId.wrap("c")), // 会话页据此把这次调用标成「等你授权」（#2593）
           note.want == want,
           reason(once).contains("不符"),
           reason(span).contains("不符"),

@@ -188,9 +188,11 @@ object SessionView:
     })
 
     val transcript = new TranscriptView((entry, call, a) => Http.call(SessionsApi.answer)(CallAnswer(id, entry, call, a)))
+    val asks = SecretAsks.of(id)
     val ctx = detail
       .map(_.data)
-      .map(d => TranscriptCtx(id, d.flatMap(_.run).exists(_.state == RunState.Running), d.map(_.threads).getOrElse(Nil)))
+      .combineWith(asks.map(_.flatMap(_.purpose.origin.callId).toSet).distinct)
+      .map((d, waiting) => TranscriptCtx(id, d.flatMap(_.run).exists(_.state == RunState.Running), d.map(_.threads).getOrElse(Nil), waiting))
       .distinct
 
     val summary = detail.map(_.data.map(_.summary))
@@ -317,7 +319,7 @@ object SessionView:
           div(cls := "flex flex-col gap-3", children <-- d.map(_.queued).splitSeq(_.id)(q => transcript.queued(q.now()))),
           child.maybe <-- d.map(_.run).distinct.map(r => runStatus(r, () => action.fire(Http.call(SessionsApi.retry)(id)))),
           // 正在跑的命令要用 passkey secret，在这里批准（#915）
-          SecretAsks.forSession(id),
+          SecretAsks.forSession(asks),
           Waits.panel(d, action)
         )
       }

@@ -225,7 +225,7 @@ object AgentTools:
         key <- SshKeys.generate
         req  = muliao.contract.SshCertRequest(key.publicKey.line(""), in.logins.distinct, in.minutes, in.sourceAddress.map(_.trim).filter(_.nonEmpty), s"muliao:${me.name.value}:${ctx.session.value}")
         what = s"签 SSH 证书：可登 ${req.principals.mkString("、")}，${req.minutes} 分钟${req.sourceAddress.fold("")(a => s"，只限从 $a")}"
-        cert <- vault.sign(ctx.agent, in.ca, muliao.contract.SignContent.SshCert(req), muliao.contract.AskPurpose(Some(ctx.session), what))
+        cert <- vault.sign(ctx.agent, in.ca, muliao.contract.SignContent.SshCert(req), muliao.contract.AskPurpose(muliao.contract.AskOrigin.Call(ctx.session, ctx.call), what))
         path <- SshKeys.save(key, cert, req.keyId)
       yield ToolOutcome.text(
         s"证书已签好，可登 ${req.principals.mkString("、")}，批准后 ${req.minutes} 分钟内有效。\n钥匙：$path（证书 $path-cert.pub）\n用法：ssh -i $path -l <账户> <ssh 主机>"

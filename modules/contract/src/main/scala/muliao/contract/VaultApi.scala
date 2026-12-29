@@ -165,8 +165,32 @@ object SecretValue:
     given sttp.tapir.generic.Configuration = sttp.tapir.generic.Configuration.default.withDiscriminator("kind")
     Schema.derived
 
-/** 要 secret 做什么：哪个会话（触发器等没有会话的为空）、拿去跑什么（命令全文、skill 脚本与参数、要连的 MCP）。给用户判断批不批。 */
-final case class AskPurpose(session: Option[SessionId], what: String) derives JsonCodec, Schema
+/** 谁在等 secret：会话里的某次工具调用（会话页据此把那次调用显示成「等你授权」，而不是「运行中」，#2593）、会话本身（运行开头连 MCP），
+  * 或没有会话的后台（触发器的前置检查、常驻命令）。JSON 里 `kind` 是分支名。
+  */
+@jsonDiscriminator("kind")
+enum AskOrigin derives JsonCodec:
+  case Call(session: SessionId, call: CallId)
+  case Session(session: SessionId)
+  case Background
+
+  def sessionId: Option[SessionId] = this match
+    case Call(s, _) => Some(s)
+    case Session(s) => Some(s)
+    case Background => None
+
+  def callId: Option[CallId] = this match
+    case Call(_, c) => Some(c)
+    case _          => None
+
+object AskOrigin:
+  given Schema[AskOrigin] =
+    import Tagged.config
+    Schema.derived
+
+/** 要 secret 做什么：谁在等、拿去跑什么（命令全文、skill 脚本与参数、要连的 MCP）。给用户判断批不批。 */
+final case class AskPurpose(origin: AskOrigin, what: String) derives JsonCodec, Schema:
+  def session: Option[SessionId] = origin.sessionId
 
 /** 请 SSH CA 签一张用户证书（#938）：`publicKey` 是平台现生成的临时公钥（`ssh-ed25519 …` 一行），`principals` 是能登录的「账户@主机」，
   * 有效 `minutes` 分钟（从用户批准时算起），`sourceAddress` 是只许从哪些地址用（CIDR，逗号分隔），`keyId` 记在证书里、服务器日志可见。

@@ -67,10 +67,26 @@ object SessionModelSpec extends ZIOSpecDefault:
     },
     test("工具状态：退回、完成；没结果的在当前运行里是运行中，历史里是未完成") {
       assertTrue(
-        toolStatus(call("a", result = Some(ResultView("x", Nil, true))), live = false, runActive = false) == ToolStatus.Rejected,
-        toolStatus(call("a"), live = false, runActive = false) == ToolStatus.Done,
-        toolStatus(call("a", state = CallState.Running, result = None), live = true, runActive = false) == ToolStatus.Running,
-        toolStatus(call("a", state = CallState.Running, result = None), live = false, runActive = false) == ToolStatus.Unfinished
+        toolStatus(call("a", result = Some(ResultView("x", Nil, true))), live = false, runActive = false, Set.empty) == ToolStatus.Rejected,
+        toolStatus(call("a"), live = false, runActive = false, Set.empty) == ToolStatus.Done,
+        toolStatus(call("a", state = CallState.Running, result = None), live = true, runActive = false, Set.empty) == ToolStatus.Running,
+        toolStatus(call("a", state = CallState.Running, result = None), live = false, runActive = false, Set.empty) == ToolStatus.Unfinished
+      )
+    },
+    test("在等 passkey 授权的调用显示「等你授权」，不转圈、不计「已运行」（#2593）") {
+      val waiting = call("a", state = CallState.Running, result = None)
+      val other   = call("b", state = CallState.Running, result = None)
+      val auth    = Set(CallId.wrap("a"))
+      val alone   = stepsStatus(List(Step(waiting, 1)), live = false, runActive = true, auth)
+      val both    = stepsStatus(List(Step(waiting, 1), Step(other, 1)), live = false, runActive = true, auth)
+      assertTrue(
+        toolStatus(waiting, live = false, runActive = true, auth) == ToolStatus.Authorizing,
+        toolStatus(other, live = false, runActive = true, auth) == ToolStatus.Running,
+        // 运行结束后历史里的不算在等
+        toolStatus(waiting, live = false, runActive = false, auth) == ToolStatus.Unfinished,
+        alone == (None, "等你授权：run_shell"),
+        both._1.contains("run_shell") && both._2 == "运行中：run_shell",
+        !spanLabel(List(waiting.copy(startedAt = Some(0L))), c => toolStatus(c, false, true, auth) == ToolStatus.Running, 60000).exists(_.startsWith("已运行"))
       )
     },
     test("实时回复：开始清空、分段增长；时间线已包含时算存进库了") {

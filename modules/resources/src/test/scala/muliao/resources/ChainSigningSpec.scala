@@ -121,6 +121,7 @@ object ChainSigningSpec extends ZIOSpecDefault:
           txMsg.left.toOption.exists(_.toString.contains("solana_transaction")),
           pending.isEmpty,
           w.head.want == AskWant.Sign(SignContent.EthMessage(MessageBytes.Text("hi")), ethId),
+          w.head.purpose.origin == AskOrigin.Call(SessionId.wrap("s"), CallId.wrap("c")),
           // 服务端保管的公开身份是服务端从私钥算的；agent 在 get_agent 里看得到（#1098）
           text(ga).contains(s"secret:ETH_KEY（secp256k1 ${s("ethAddress")}）"),
           text(ga).contains(s"secret:SOL_KEY（ed25519 ${s("solana", "publicKey")}）"),

@@ -1,6 +1,6 @@
 package muliao.triggers
 
-import muliao.contract.{AgentId, AskPurpose, FireWhen, TriggerName}
+import muliao.contract.{AgentId, AskOrigin, AskPurpose, FireWhen, TriggerName}
 import muliao.exec.{Exec, Line, Program, Stderr}
 import muliao.platform.AppError
 import muliao.resources.AgentExec
@@ -38,7 +38,7 @@ object Checks:
     */
   def run(exec: AgentExec, agent: AgentId, trigger: TriggerName, p: Precheck, stdin: List[String], timeout: Duration): IO[AppError, Either[String, String]] =
     val program = Program.Shell("set -o pipefail\n" + p.command)
-    exec.command(agent, program, p.secrets, SecretUse.Shell, AskPurpose(None, s"触发器 ${trigger.value} 的前置检查：\n${p.command}")).either.flatMap {
+    exec.command(agent, program, p.secrets, SecretUse.Shell, AskPurpose(AskOrigin.Background, s"触发器 ${trigger.value} 的前置检查：\n${p.command}")).either.flatMap {
       case Left(e) => ZIO.succeed(Left(s"起不来：${e.message}"))
       case Right(cmd) =>
         Ref

@@ -20,9 +20,12 @@ object SecretAsks:
   def list(asks: Signal[List[SecretAsk]], place: SecretAsk => Todo.Place = away): HtmlElement =
     div(cls := "flex flex-col gap-2", children <-- asks.splitSeq(_.id)(s => card(s.now(), place(s.now()))))
 
-  /** 这个会话里在等的请求。 */
-  def forSession(id: SessionId): HtmlElement =
-    list(Remote(VaultApi.vaultState)(()).map(_.data.toList.flatMap(_.asks).filter(_.purpose.session.contains(id))), _ => Todo.Place.InSession)
+  /** 这个会话里在等的请求（会话页还据此把等授权的调用标成「等你授权」）。 */
+  def of(id: SessionId): Signal[List[SecretAsk]] =
+    Remote(VaultApi.vaultState)(()).map(_.data.toList.flatMap(_.asks).filter(_.purpose.session.contains(id)))
+
+  /** 会话页里的卡片。 */
+  def forSession(asks: Signal[List[SecretAsk]]): HtmlElement = list(asks, _ => Todo.Place.InSession)
 
   def away(a: SecretAsk): Todo.Place = Todo.Place.Away(a.agent, a.purpose.session)
 

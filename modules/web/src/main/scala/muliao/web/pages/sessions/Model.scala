@@ -46,19 +46,22 @@ object Model:
   /** 工具调用的状态（展示用的唯一判定）。 */
   enum ToolStatus(val label: String):
     case Running    extends ToolStatus("运行中")
+    /** 在等用户用 passkey 授权 secret，命令还没开始（#2593） */
+    case Authorizing extends ToolStatus("等你授权")
     case Unfinished extends ToolStatus("未完成")
     /** 参数不合法或工具报了可纠正的错误，模型会据此修正（不是故障） */
     case Rejected   extends ToolStatus("被退回")
     case Done       extends ToolStatus("完成")
 
-  /** live：调用来自正在生成的回复。没有结果的调用只有在当前运行里才在执行；历史里的是没做完。 */
-  def toolStatus(c: CallView, live: Boolean, runActive: Boolean): ToolStatus = c.result match
+  /** live：调用来自正在生成的回复。没有结果的调用只有在当前运行里才在执行；历史里的是没做完。`authorizing`：在等 passkey 授权的调用。 */
+  def toolStatus(c: CallView, live: Boolean, runActive: Boolean, authorizing: Set[CallId]): ToolStatus = c.result match
     case Some(r) if r.isError => ToolStatus.Rejected
     case Some(_)              => ToolStatus.Done
     case None =>
       c.state match
-        case CallState.Running | CallState.Approved | CallState.ApprovedAlways | CallState.Pending if live || runActive => ToolStatus.Running
-        case _                                                                                                       => ToolStatus.Unfinished
+        case CallState.Running | CallState.Approved | CallState.ApprovedAlways | CallState.Pending if live || runActive =>
+          if authorizing.contains(c.id) then ToolStatus.Authorizing else ToolStatus.Running
+        case _ => ToolStatus.Unfinished
 
   /** 参数原文里值得显示的：没有参数（空串、空对象）时为 None；是 JSON 的按缩进排版。 */
   def argsShown(args: String): Option[String] =
@@ -163,16 +166,18 @@ object Model:
   /** 一组步骤的标题：如「8 次工具调用」。 */
   def stepsLabel(steps: List[Step]): String = s"${steps.size} 次工具调用"
 
-  /** 一组步骤的状态一句话。 */
-  def stepsStatus(steps: List[Step], live: Boolean, runActive: Boolean): (Option[String], String) =
+  /** 一组步骤的状态一句话；第一项是在跑的调用名（有它才转圈，等授权的不转）。 */
+  def stepsStatus(steps: List[Step], live: Boolean, runActive: Boolean, authorizing: Set[CallId]): (Option[String], String) =
     val calls    = steps.map(_.call)
-    val statuses = calls.map(c => c -> toolStatus(c, live, runActive))
+    val statuses = calls.map(c => c -> toolStatus(c, live, runActive, authorizing))
     val running  = statuses.collectFirst { case (c, ToolStatus.Running) => c.name }
+    val waiting  = statuses.collectFirst { case (c, ToolStatus.Authorizing) => c.name }
     val unfinished = statuses.count(_._2 == ToolStatus.Unfinished)
     val rejected   = statuses.count(_._2 == ToolStatus.Rejected)
-    val text = running match
-      case Some(n) => s"运行中：$n"
-      case None    => ((if unfinished > 0 then s"$unfinished 次未完成" else "完成") :: Option.when(rejected > 0)(s"$rejected 次被退回").toList).mkString(" · ")
+    val text = (running, waiting) match
+      case (Some(n), _)    => s"运行中：$n"
+      case (None, Some(n)) => s"等你授权：$n"
+      case (None, None)    => ((if unfinished > 0 then s"$unfinished 次未完成" else "完成") :: Option.when(rejected > 0)(s"$rejected 次被退回").toList).mkString(" · ")
     (running, text)
 
   // ---- 时间 ----

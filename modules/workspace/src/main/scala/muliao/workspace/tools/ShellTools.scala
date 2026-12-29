@@ -1,6 +1,6 @@
 package muliao.workspace.tools
 
-import muliao.contract.{AskPurpose, JobId}
+import muliao.contract.{AskOrigin, AskPurpose, JobId}
 import muliao.exec.{Ending, Exec, Program}
 import muliao.platform.AppError
 import muliao.resources.AgentExec
@@ -34,7 +34,7 @@ final class CommandRunner(exec: AgentExec, jobs: Jobs):
 
   def run(ctx: RunContext, program: Program, secrets: List[String], use: SecretUse, mode: RunMode, label: String): IO[AppError, String] =
     for
-      cmd <- exec.command(ctx.agent, program, secrets, use, AskPurpose(Some(ctx.session), AgentExec.describe(program)))
+      cmd <- exec.command(ctx.agent, program, secrets, use, AskPurpose(AskOrigin.Call(ctx.session, ctx.call), AgentExec.describe(program)))
       out <- mode match
                case RunMode.Foreground(timeout) =>
                  Exec.run(cmd.spec, timeout).flatMap { f =>
