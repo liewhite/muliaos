@@ -54,7 +54,9 @@ private[sessions] final case class Requests(
       (model, whose) <- i.model match
                           case Some(m) => ZIO.succeed(m -> "会话指定的")
                           case None    => ZIO.fromEither(ModelRef.parse(r.profile.model)).mapBoth(AppError.invalid, _ -> "agent 的")
-      _     <- ZIO.foreachDiscard(models.problem(model.toString))(p => ZIO.fail(AppError.invalid(s"${whose}模型 $model 用不了：$p")))
+      _     <- ZIO.unless(models.providers.contains(model.provider))(
+                 ZIO.fail(AppError.invalid(s"${whose}模型 $model 用不了：没有配置服务商 ${model.provider}（已配置：${models.providers.mkString("、")}）"))
+               )
       ws    <- paths.ensureWorkspace(i.agent)
       builtin <- ports.tools.map(_.filter(t => r.tools(t.spec.name)))
       conn    <- connectMcp(i, r, ws)

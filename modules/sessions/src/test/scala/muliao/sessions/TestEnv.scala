@@ -51,7 +51,6 @@ object TestEnv:
   final class FakeModels(val handler: Ref[ModelRequest => Script], val seen: Ref[Chunk[ModelRequest]]) extends Models:
     val defaultModel: ModelRef   = ModelRef("fake", "m")
     val providers: Chunk[String] = Chunk("fake")
-    def problem(model: String): Option[String] = Option.unless(model.startsWith("fake:"))("只有 fake")
     /** 服务商返回的模型列表；测试可换成失败（模拟查不到） */
     @volatile var listed: IO[AppError, Chunk[String]]              = ZIO.succeed(Chunk("m", "other"))
     def listModels(provider: String): IO[AppError, Chunk[String]] = listed

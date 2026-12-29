@@ -143,7 +143,7 @@ object GuardSpec extends ZIOSpecDefault:
         a4    <- guard(Actor.User, f, s"description = \"说明\"\nkeypair = \"ed25519\"\naddress = \"39nhYfstc6AJ9wHfERt9BZfSiTa5ZpSE15cWVGkgEr7c\"\n$ct\n").either
       yield assertTrue(reason(a1).contains("vault_set"), reason(a2).contains("只能手改"), a3.isRight, reason(a4).contains("只能手改"))
     },
-    test("agent.toml：未知字段、空描述、模型不能用都拒绝") {
+    test("agent.toml：未知字段、空描述、模型不能用都拒绝；模型没变不重新校验（旧模型下架也能改描述）") {
       for
         dirs <- ZIO.service[TestEnv.Dirs]
         _    <- alice
@@ -152,7 +152,9 @@ object GuardSpec extends ZIOSpecDefault:
         b    <- guard(Actor.User, f, "description = \" \"\nmodel = \"claude:y\"\n").either
         c    <- guard(Actor.User, f, "description = \"x\"\nmodel = \"nope:y\"\n").either
         d    <- guard(Actor.User, f, "description = \"x\"\nmodel = \"claude:y\"\ngroup = \"g\"\n").either
-      yield assertTrue(reason(a).contains("id"), reason(b).contains("description"), reason(c).contains("nope:y"), d.isRight)
+        _     = write(f, "description = \"x\"\nmodel = \"nope:y\"\n")
+        e    <- guard(Actor.User, f, "description = \"新描述\"\nmodel = \"nope:y\"\n").either
+      yield assertTrue(reason(a).contains("id"), reason(b).contains("description"), reason(c).contains("nope:y"), d.isRight, e.isRight)
     },
     test("access.toml：新规则至少匹配一项；只拦新出现的问题，原有的问题不挡路") {
       for

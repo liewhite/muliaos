@@ -325,9 +325,6 @@ object ModelsSpec extends ZIOSpecDefault:
           after  <- started.get
           reqs   <- seen.get
         yield assertTrue(
-          models.problem("p:any").isEmpty,
-          models.problem("q:any").exists(_.contains("没有配置服务商 q")),
-          models.problem("nocolon").exists(_.contains("<服务商>:<模型名>")),
           before == 1,
           after == 2,
           finished(r1).toolCalls.size == 1,
@@ -369,8 +366,6 @@ object ModelsSpec extends ZIOSpecDefault:
         def fake(lists: Map[String, IO[AppError, Chunk[String]]]): Models = new Models:
           val defaultModel                                = ModelRef("claude", "claude-opus-5-5")
           val providers                                   = Chunk.fromIterable(lists.keys.toList.sorted)
-          def problem(model: String)                      =
-            ModelRef.parse(model).left.toOption.orElse(Option.unless(lists.contains(model.takeWhile(_ != ':')))("没有配置这个服务商"))
           def request(model: ModelRef, req: ModelRequest) = ZStream.empty: ZStream[Any, AppError, ReplyEvent]
           def listModels(provider: String)                = lists(provider)
         val ok = fake(
@@ -381,13 +376,15 @@ object ModelsSpec extends ZIOSpecDefault:
           )
         )
         for
+          bad     <- ok.check("nocolon").flip
           wrong   <- ok.check("openai:astra6.3").flip
           noProv  <- ok.check("x:astra6.3").flip
           right   <- ok.check("strata-openai:gpt-6.3-astra")
           offline <- ok.check("claude:whatever")
         yield assertTrue(
+          bad.contains("<服务商>:<模型名>"),
           wrong.contains("服务商 openai 没有模型 astra6.3") && wrong.contains("名字相近的：strata-openai:gpt-6.3-astra"),
-          noProv.contains("没有配置这个服务商") && noProv.contains("strata-openai:gpt-6.3-astra"),
+          noProv.contains("没有配置服务商 x") && noProv.contains("strata-openai:gpt-6.3-astra"),
           right == ModelRef("strata-openai", "gpt-6.3-astra"),
           offline == ModelRef("claude", "whatever")
         )

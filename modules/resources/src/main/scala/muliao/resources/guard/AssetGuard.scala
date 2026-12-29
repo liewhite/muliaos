@@ -155,8 +155,10 @@ object AssetGuard:
             _ <- ZIO.fromEither(AccessValidation.check(before, next, live, snap, tools.tools.map(_.name))).mapError(refused)
           yield content
         case Parsed.Memory(_) => memory(content, old, refused)
+        // 只在模型变了时校验（同 Agents.update）：服务商下架了旧模型时，改描述不受牵连
         case Parsed.Agent(p) =>
-          models.check(p.model).mapError(refused).as(content)
+          val unchanged = old.flatMap(o => Formats.parseAgent(o).toOption).exists(_.model == p.model)
+          ZIO.unless(unchanged)(models.check(p.model).mapError(refused)).as(content)
         case Parsed.Skill(_) => ZIO.succeed(content)
         case Parsed.Mcp(doc) => secretRefs(actor, doc.config.secretRefs, refused).as(content)
         case Parsed.Secret(doc) =>

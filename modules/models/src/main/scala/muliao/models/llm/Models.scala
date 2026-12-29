@@ -58,9 +58,6 @@ trait Models:
   /** 配置了的服务商名。 */
   def providers: Chunk[String]
 
-  /** 模型写法（`<服务商>:<模型名>`）在配置上能不能用：不能用时给出原因（写法不对、服务商没配置）。不查服务商的模型列表，完整校验用 [[check]]。 */
-  def problem(model: String): Option[String]
-
   /** 模型写法能不能跑（建 agent、改 agent 的模型、委派开 thread 时校验，组装时也包成资源领域的 `ModelCheck`）：写法与服务商要对，
     * 模型名要在服务商返回的列表里；列表查不到（超时、网络）时只按服务商放行，不因此挡住调用方。
     * 不能跑时失败，带整句原因；写错的（写法、服务商或模型名不对）再附上全部服务商里名字相近的完整写法。
@@ -68,8 +65,7 @@ trait Models:
   final def check(model: String): IO[String, ModelRef] =
     val checked: IO[String, ModelRef] =
       for
-        _   <- ZIO.foreachDiscard(problem(model))(p => ZIO.fail(s"模型 $model 用不了：$p"))
-        ref <- ZIO.fromEither(ModelRef.parse(model))
+        ref <- ZIO.fromEither(configured(model)).mapError(p => s"模型 $model 用不了：$p")
         _ <- listModels(ref.provider).option.flatMap {
                case Some(names) if names.nonEmpty && !names.contains(ref.model) =>
                  ZIO.fail(s"服务商 ${ref.provider} 没有模型 ${ref.model}；它的模型有：${names.sorted.mkString("、")}")
@@ -85,6 +81,12 @@ trait Models:
           case cs  => s"$reason。全部服务商里名字相近的：${cs.mkString("、")}"
         }
     }
+
+  /** 写法对、服务商配置了（不查模型列表）。 */
+  private def configured(model: String): Either[String, ModelRef] =
+    ModelRef.parse(model).flatMap(ref =>
+      Either.cond(providers.contains(ref.provider), ref, s"没有配置服务商 ${ref.provider}（已配置：${providers.mkString("、")}）")
+    )
 
   /** 请求一次。占用服务商的一个并发名额直到流结束；最后一个事件是 [[ReplyEvent.Finished]]。图片在这里按服务商限制整理。 */
   def request(model: ModelRef, req: ModelRequest): ZStream[Any, AppError, ReplyEvent]
@@ -110,12 +112,6 @@ object Models:
 
     private def provider(name: String): IO[AppError, ProviderSettings] =
       ZIO.fromOption(settings.providers.get(name)).orElseFail(AppError.invalid(s"没有配置服务商 $name（已配置：${providers.mkString("、")}）"))
-
-    def problem(model: String): Option[String] =
-      ModelRef.parse(model).left.toOption.orElse {
-        val p = model.takeWhile(_ != ':')
-        Option.unless(settings.providers.contains(p))(s"没有配置服务商 $p（已配置：${providers.mkString("、")}）")
-      }
 
     private def base(p: ProviderSettings) = p.baseUrl.stripSuffix("/")
 
