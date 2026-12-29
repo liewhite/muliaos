@@ -45,9 +45,9 @@ object CommandSpec extends ZIOSpecDefault:
           ws <- workspaceOf(a)
           tg <- triggers
           t  <- tg.create(schedule("check", a, yearly, "看看", Some(PrecheckSpec("cat flag 2>/dev/null; true"))))
-          r1 <- tg.run(t.id)
+          r1 <- tg.run(t.id, muliao.contract.AskOrigin.Background)
           _  <- write(ws.resolve("flag"), "hello\n")
-          r2 <- tg.run(t.id)
+          r2 <- tg.run(t.id, muliao.contract.AskOrigin.Background)
           _  <- eventually("agent 收到事件")(seen(m))(_.exists(_.contains("<event>\nhello\n</event>")))
           v  <- tg.view(t.id)
         yield assertTrue(r1.session.isEmpty, r1.note.contains("没事"), r2.session.nonEmpty, v.lastSession == r2.session, v.faults.isEmpty)
@@ -61,12 +61,12 @@ object CommandSpec extends ZIOSpecDefault:
           tg <- triggers
           _  <- write(ws.resolve("state.txt"), "a\n")
           t  <- tg.create(schedule("watch", a, yearly, "变了", Some(PrecheckSpec("cat state.txt", FireWhen.Changed))))
-          r1 <- tg.run(t.id)
-          r2 <- tg.run(t.id)
+          r1 <- tg.run(t.id, muliao.contract.AskOrigin.Background)
+          r2 <- tg.run(t.id, muliao.contract.AskOrigin.Background)
           _  <- write(ws.resolve("state.txt"), "a\nb\n")
-          r3 <- tg.run(t.id)
+          r3 <- tg.run(t.id, muliao.contract.AskOrigin.Background)
           _  <- eventually("agent 收到 diff")(seen(m))(_.exists(_.contains("+ b\n\n当前输出：\na\nb")))
-          r4 <- eventually("会话做完后再查")(tg.run(t.id))(r => !r.note.contains("没做完"))
+          r4 <- eventually("会话做完后再查")(tg.run(t.id, muliao.contract.AskOrigin.Background))(r => !r.note.contains("没做完"))
         yield assertTrue(r1.note.contains("基线"), r2.note.contains("没事"), r3.session.nonEmpty, r4.note.contains("没事"))
       ))
     },
@@ -77,9 +77,9 @@ object CommandSpec extends ZIOSpecDefault:
           tg <- triggers
           t1 <- tg.create(schedule("pipe", a, yearly, "x", Some(PrecheckSpec("false | cat"))))
           t2 <- tg.create(schedule("slow", a, yearly, "x", Some(PrecheckSpec("sleep 5; echo late"))))
-          r1 <- tg.run(t1.id)
+          r1 <- tg.run(t1.id, muliao.contract.AskOrigin.Background)
           c0 <- Clock.nanoTime
-          r2 <- tg.run(t2.id)
+          r2 <- tg.run(t2.id, muliao.contract.AskOrigin.Background)
           c1 <- Clock.nanoTime
           v  <- tg.list(finished = false)
           ss <- triggerSessions(a)

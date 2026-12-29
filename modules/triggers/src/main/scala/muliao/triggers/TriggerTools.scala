@@ -199,8 +199,8 @@ object TriggerTools:
     }
 
   private def run(t: Triggers): Tool[RunContext, Nothing] =
-    TriggerRunDef { (in, _) =>
-      t.named(in.name).flatMap(t.run).mapBoth(fail, r => ToolOutcome.text(r.note))
+    TriggerRunDef { (in, ctx) =>
+      t.named(in.name).flatMap(t.run(_, AskOrigin.Call(ctx.session, ctx.call))).mapBoth(fail, r => ToolOutcome.text(r.note))
     }
 
   private def delete(t: Triggers): Tool[RunContext, Nothing] =

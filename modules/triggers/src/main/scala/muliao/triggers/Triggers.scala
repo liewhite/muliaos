@@ -38,8 +38,8 @@ trait Triggers:
 
   def delete(id: TriggerId): IO[AppError, Unit]
 
-  /** 立即运行：走同一个触发出口（先跑前置检查、防重叠），不消耗一次性的那次；前置检查失败只报给调用方。 */
-  def run(id: TriggerId): IO[AppError, FireResult]
+  /** 立即运行：走同一个触发出口（先跑前置检查、防重叠），不消耗一次性的那次；前置检查失败只报给调用方。`by`：谁在等（前置检查要 passkey 授权时显示在哪）。 */
+  def run(id: TriggerId, by: AskOrigin): IO[AppError, FireResult]
 
   /** 删除 agent 时删掉它的全部触发器（可重复执行）。 */
   def forgetAgent(agent: AgentId): IO[AppError, Unit]
@@ -215,11 +215,11 @@ object Triggers:
     def delete(id: TriggerId): IO[AppError, Unit] =
       db.write(Repo.get(id).someOrFail(missing(id)) *> Repo.delete(id) *> changed) *> signal.ping
 
-    def run(id: TriggerId): IO[AppError, FireResult] =
+    def run(id: TriggerId, by: AskOrigin): IO[AppError, FireResult] =
       for
         t <- load(id).someOrFail(missing(id))
         _ <- ZIO.when(t.mode.finished)(ZIO.fail(AppError.conflict(s"触发器 ${t.name.value} 已结束，不能再运行")))
-        r <- fire(t, Occasion.Manual)
+        r <- fire(t, Occasion.Manual(by))
       yield r.result
 
     /** 删 agent 时：删掉它的全部触发器（含已结束的），常驻命令随之结束。 */

@@ -177,7 +177,7 @@ object ScheduleSpec extends ZIOSpecDefault:
           v    <- eventually("结束")(tg.view(t.id))(_.finishedAt.nonEmpty)
           live <- tg.list(finished = false)
           done <- tg.list(finished = true)
-          run  <- tg.run(t.id).either
+          run  <- tg.run(t.id, muliao.contract.AskOrigin.Background).either
           upd  <- tg.update(t.id, TriggerPatch(prompt = Some("x"))).either
           same <- tg.create(NewTrigger("remind", a, TriggerConfig.Once("2026-01-02T08:00:00"), "名字可以重用"))
         yield assertTrue(

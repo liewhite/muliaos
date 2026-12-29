@@ -25,8 +25,13 @@ enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFa
   case Due extends Occasion(countsSkip = true, notifiesBlock = true, recordsFault = true)
   /** 常驻流的事件（每项一行） */
   case Events(lines: Chunk[String]) extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = true)
-  /** 立即运行（界面或 trigger_run） */
-  case Manual extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false)
+  /** 立即运行（界面或 trigger_run）；`by` 是谁在等（会话里 trigger_run 的那次调用，或界面上的后台），前置检查要等 passkey 授权时据此显示（#2593） */
+  case Manual(by: AskOrigin) extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false)
+
+  /** 前置检查要 passkey secret 时，授权请求记在谁名下。 */
+  def askOrigin: AskOrigin = this match
+    case Manual(by) => by
+    case _          => AskOrigin.Background
 
   /** 交给前置检查（标准输入）和 agent（`<event>`）的事件行。 */
   def eventLines: List[String] = this match
@@ -189,7 +194,7 @@ private[triggers] final case class Core(
     t.precheck match
       case None => start(t, event, None, checkedAt = None)
       case Some(p) =>
-        Checks.run(exec, t.agent, t.name, p, cause.eventLines, settings.precheckTimeout).flatMap {
+        Checks.run(exec, t.agent, t.name, p, cause.eventLines, cause.askOrigin, settings.precheckTimeout).flatMap {
           case Left(err) =>
             recordFault(t, FaultSource.Precheck, err).when(cause.recordsFault).as(Fired.NotDone(s"前置检查失败：$err"))
           case Right(out) =>

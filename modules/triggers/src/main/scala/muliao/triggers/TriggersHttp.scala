@@ -14,6 +14,6 @@ final case class TriggersHttp(triggers: Triggers):
       TriggersApi.kinds.secured(_ => ZIO.succeed(triggers.kinds)),
       TriggersApi.create.secured(triggers.create),
       TriggersApi.update.secured((id, patch) => triggers.update(id, patch)),
-      TriggersApi.run.secured(triggers.run),
+      TriggersApi.run.secured(triggers.run(_, AskOrigin.Background)),
       TriggersApi.delete.secured(triggers.delete)
     )
