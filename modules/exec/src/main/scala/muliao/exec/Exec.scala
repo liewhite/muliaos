@@ -67,6 +67,9 @@ trait AttachedCommand:
 
   def exitCode: UIO[Int]
 
+  /** 现在是否已退出（不等）。 */
+  def exited: UIO[Boolean]
+
   /** 结束整个进程组：先 TERM，等一会儿还在就 KILL。 */
   def kill: UIO[Unit]
 
@@ -208,6 +211,7 @@ object Exec:
     def stdout: ZStream[Any, Nothing, String] = process.stdout.linesStream.orElse(ZStream.empty)
     def stderr: ZStream[Any, Nothing, String] = process.stderr.linesStream.orElse(ZStream.empty).map(masker.mask)
     def exitCode: UIO[Int]                    = exit.join
+    def exited: UIO[Boolean]                  = exit.poll.map(_.isDefined)
     def kill: UIO[Unit]                       = killGroup(pid, exit)
 
   private def killGroup(pid: Long, exit: Fiber[Nothing, Int]): UIO[Unit] =

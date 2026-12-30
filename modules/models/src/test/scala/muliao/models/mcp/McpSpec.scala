@@ -165,6 +165,41 @@ object McpSpec extends ZIOSpecDefault:
         l5 <- alive(p5)
       yield assertTrue(p2 == p1, p3 != p1, l1, p4 != p1, p5 != p4, !d1, !d4, l5)
     },
+    test("被替下时还有人在用：等最后一个放手才断开") {
+      val a = AgentId.wrap("retire-a")
+      for
+        dir   <- tempDir
+        get    = (s: McpServerSpec) => ZIO.serviceWithZIO[McpConnector](_.connectAll(a, Chunk(s), secrets, Launch(dir, Sandbox.Unrestricted)))
+        r     <- ZIO.scoped {
+                   for
+                     c1   <- get(stdio("demo"))
+                     p1   <- pidIn(dir)
+                     _    <- ZIO.scoped(get(stdio("demo", Map("TOKEN" -> "${vault:TOKEN}", "X" -> "2"))))
+                     _    <- ZIO.sleep(300.millis)
+                     held <- alive(p1)
+                     echo <- call(c1.tools, "demo_echo", """{"text":"still"}""")
+                   yield (p1, held, echo)
+                 }
+        (p1, held, echo) = r
+        _     <- ZIO.sleep(300.millis)
+        after <- alive(p1)
+      yield assertTrue(held, text(echo) == "still", !after)
+    },
+    test("服务关闭时全部断开") {
+      for
+        dir <- tempDir
+        pid <- ZIO.scoped {
+                 for
+                   env <- (SystemProxy.fixed(ProxySettings.direct) >>> McpConnector.layer()).build
+                   _   <- ZIO.scoped(env.get[McpConnector].connectAll(owner, Chunk(stdio("demo")), secrets, Launch(dir, Sandbox.Unrestricted)))
+                   p   <- pidIn(dir)
+                   up  <- alive(p)
+                 yield (p, up)
+               }
+        _    <- ZIO.sleep(300.millis)
+        down <- alive(pid._1)
+      yield assertTrue(pid._2, !down)
+    },
     test("server 进程退出后作废，下次用时重连") {
       val a = AgentId.wrap("crash-a")
       for
