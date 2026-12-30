@@ -175,22 +175,22 @@ private[sessions] final case class Delegations(kernel: Kernel, mailbox: Mailbox,
   def threads(requester: SessionId): IO[AppError, List[ThreadView]] =
     for
       rows <- db.read(Repo.threadsOf(requester))
-      st   <- states.states(rows.map(_.id))
+      act  <- states.statuses(rows.map(_.id))
       ns   <- agents.names(rows.map(_.agentId))
       out <- ZIO.foreach(rows) { r =>
                for
                  i      <- SessionInfo.decode(r)
-                 agent   = ns(r.agentId)
-                 run    <- db.read(Repo.lastRun(r.id))
                  answer <- lastAnswer(r.id)
-               yield ThreadView(
-                 thread = ThreadName.wrap(threadName(i)),
-                 agent = agent,
-                 session = r.id,
-                 state = st.getOrElse(r.id, WorkState.Idle),
-                 failure = run.filter(_.state == RunState.Failed).flatMap(_.error),
-                 answer = Option(answer).filter(_.nonEmpty)
-               )
+               yield
+                 val a = act(r.id)
+                 ThreadView(
+                   thread = ThreadName.wrap(threadName(i)),
+                   agent = ns(r.agentId),
+                   session = r.id,
+                   state = a.work,
+                   failure = Some(a).collect { case SessionStatus.Failed(e, _) => e },
+                   answer = Option(answer).filter(_.nonEmpty)
+                 )
              }
     yield out
 

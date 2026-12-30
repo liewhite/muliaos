@@ -45,8 +45,10 @@ a delegated task answers the delegating agent; sessions opened by triggers do no
 
 ### Working states
 
-Every session is *running*, *waiting* (for a background job, a delegated thread, a timed wake-up, your answer or your approval)
-or *idle*. The same definition is used everywhere: the session list, the issue board and trigger overlap protection.
+Every session is *running* (including the few seconds it takes to prepare a run right after a message arrives), *waiting*
+(for a background job, a delegated thread, a timed wake-up, your answer, your approval or your passkey authorization)
+or *idle*. Messages that arrive while it waits for a delegated thread queue until the thread answers. The same definition is
+used everywhere: the session list, the session page, the issue board and trigger overlap protection.
 
 ## Tools
 

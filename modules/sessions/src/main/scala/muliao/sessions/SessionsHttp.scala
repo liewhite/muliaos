@@ -14,7 +14,7 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
 
   private def view(e: LiveEvent, d: Timeline.Shows): LiveView = e match
     case LiveEvent.Begin         => LiveView.Begin
-    case LiveEvent.Part(i, p)    => LiveView.Part(i, Timeline.part(p, Map.empty, d))
+    case LiveEvent.Part(i, p)    => LiveView.Part(i, Timeline.live(p, d))
     case LiveEvent.Grew(i, g, t) => LiveView.Grew(i, g, t)
     case LiveEvent.Changed       => LiveView.Changed
 
@@ -23,7 +23,7 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
     SessionsApi.live.securedFeed { id =>
       (sessions.info(id) *> console.display).map { d =>
         console.subscribe(id).map { (snap, stream) =>
-          ZStream.fromIterable(snap.map(ps => LiveView.Snapshot(ps.toList.map(Timeline.part(_, Map.empty, d))))) ++ stream.map(view(_, d))
+          ZStream.fromIterable(snap.map(ps => LiveView.Snapshot(ps.toList.map(Timeline.live(_, d))))) ++ stream.map(view(_, d))
         }
       }
     }

@@ -5,6 +5,7 @@ import muliao.models.llm.{ModelRef, ReplyBuilder}
 import muliao.platform.{AppError, GeneralSettings}
 import muliao.platform.db.{Database, Read, Tx, TxHooks}
 import muliao.platform.events.ChangeBus
+import muliao.resources.vault.Grants
 import muliao.sessions.store.*
 import zio.*
 import zio.json.*
@@ -178,28 +179,38 @@ private[sessions] final class Doorbell(queue: Queue[SessionId]):
 private[sessions] object Doorbell:
   val layer: ULayer[Doorbell] = ZLayer(Queue.unbounded[SessionId].map(Doorbell(_)))
 
-/** 工作状态：全系统唯一的判断。有运行中的运行、有驱动或有排队的信是运行中；有挂起的运行或等待中的工作是等待中；否则空闲。 */
-private[sessions] final case class States(db: Database, slots: Slots):
-  def states(ids: List[SessionId]): IO[AppError, Map[SessionId, WorkState]] =
+/** 会话在做什么：取齐现状交给 [[Plan.status]]（全系统唯一的判断），工作状态是它的粗分。 */
+private[sessions] final case class States(db: Database, slots: Slots, grants: Grants):
+  def statuses(ids: List[SessionId]): IO[AppError, Map[SessionId, SessionStatus]] =
     if ids.isEmpty then ZIO.succeed(Map.empty)
     else
       for
-        active  <- db.read(Repo.activeRuns(ids))
+        last    <- db.read(Repo.lastRuns(ids)).flatMap(Decode.runs).map(_.map(r => r.session -> r).toMap)
+        busy     = last.values.filter(_.active.isDefined).map(_.session).toList
+        rows    <- if busy.isEmpty then ZIO.succeed(Nil) else db.read(Repo.openCallsOf(busy))
+        open    <- ZIO.foreach(rows)(r => Decode.call(r).map(r.sessionId -> _)).map(_.groupMap(_._1)(_._2))
         queued  <- db.read(Repo.queuedCounts(ids))
         waiting <- db.read(Repo.waitCounts(ids))
         driving <- slots.busy
-      yield
-        val byRun = active.groupMapReduce(_.sessionId)(_.state)((a, b) => if a == RunState.Running then a else b)
-        ids.map { id =>
-          val runState = byRun.get(id)
-          val st =
-            if runState.contains(RunState.Running) || driving(id) || queued.contains(id) then WorkState.Running
-            else if runState.contains(RunState.Suspended) || waiting.contains(id) then WorkState.Waiting
-            else WorkState.Idle
-          id -> st
-        }.toMap
+        asks    <- asking
+      yield ids.map { id =>
+        id -> Plan.status(Facts(last.get(id), open.getOrElse(id, Nil), queued.contains(id), waiting.contains(id), driving(id), authorizingOf(asks, id)))
+      }.toMap
 
-  def state(id: SessionId): IO[AppError, WorkState] = states(List(id)).map(_.getOrElse(id, WorkState.Idle))
+  /** 这个会话在等 passkey 授权的请求（时间线据此把调用标成等你授权）。 */
+  def authorizing(id: SessionId): UIO[Authorizing] = asking.map(authorizingOf(_, id))
+
+  /** vault 里在等授权的请求是谁发的。 */
+  private def asking: UIO[List[AskOrigin]] = grants.view.map(_._1.map(_.purpose.origin))
+
+  private def authorizingOf(asks: List[AskOrigin], id: SessionId): Authorizing =
+    Authorizing(session = asks.contains(AskOrigin.Session(id)), calls = asks.collect { case AskOrigin.Call(`id`, c) => c }.toSet)
+
+  def status(id: SessionId): IO[AppError, SessionStatus] = statuses(List(id)).map(_(id))
+
+  def states(ids: List[SessionId]): IO[AppError, Map[SessionId, WorkState]] = statuses(ids).map(_.view.mapValues(_.work).toMap)
+
+  def state(id: SessionId): IO[AppError, WorkState] = status(id).map(_.work)
 
   /** 要求会话空闲（删除、重试、手动压缩前）。`doing` 写在冲突说明里。 */
   def requireIdle(id: SessionId, doing: String): IO[AppError, Unit] =
@@ -210,4 +221,4 @@ private[sessions] final case class States(db: Database, slots: Slots):
     }
 
 private[sessions] object States:
-  val layer: URLayer[Database & Slots, States] = ZLayer.derive[States]
+  val layer: URLayer[Database & Slots & Grants, States] = ZLayer.derive[States]

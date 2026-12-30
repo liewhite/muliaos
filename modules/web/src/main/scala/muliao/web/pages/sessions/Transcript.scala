@@ -10,14 +10,10 @@ import scala.concurrent.Future
 
 import Model.*
 
-/** 画会话条目要用到的会话信息。
-  * @param runActive 最近一次运行还在进行（没有结果的调用是在执行，而不是没做完）
-  * @param threads   这个会话开出的 thread（委派），按调用参数里的 agent 与 thread 名对上
-  * @param authorizing 在等 passkey 授权的调用（命令还没开始，#2593）
+/** 画会话条目要用到的会话信息（调用的状态由后端给在每个调用上，不在这里）。
+  * @param threads 这个会话开出的 thread（委派），按调用参数里的 agent 与 thread 名对上
   */
-final case class TranscriptCtx(session: SessionId, runActive: Boolean, threads: List[SessionSummary], authorizing: Set[CallId]):
-  def statusOf(c: CallView, live: Boolean): ToolStatus = toolStatus(c, live, runActive, authorizing)
-
+final case class TranscriptCtx(session: SessionId, threads: List[SessionSummary]):
   /** 委派调用开出（或续写）的 thread。 */
   def threadOf(c: CallView): Option[SessionSummary] = c.display match
     case Display.Delegate(agent, thread) => threads.find(t => t.origin == Origin.Thread(Some(session), thread) && t.agentName == agent.value)
@@ -42,16 +38,16 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   // 不然转圈的动画每跳都从头开始、展开的详情不停重建（#2162）。
 
   /** 一次调用。详情只在这次调用的数据变了（参数长了、有了结果）时重画，「原文」切换记在页面里。 */
-  private def toolBlock(first: CallView, call: Signal[CallView], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+  private def toolBlock(first: CallView, call: Signal[CallView]): HtmlElement =
     val id     = first.id
-    val status = call.combineWith(ctx).map((c, x) => x.statusOf(c, live)).distinct
+    val status = call.map(toolStatus).distinct
     collapsible(
       s"tool:$id",
       Seq[Modifier[HtmlElement]](
         span(cls := "font-mono text-foreground", first.name),
         span(
           cls := "ml-auto flex gap-2 whitespace-nowrap text-xs",
-          span(cls := "tabular-nums", child.text <-- now.combineWith(call, status).map((n, c, st) => spanLabel(List(c), _ => st == ToolStatus.Running, n).getOrElse("")).distinct),
+          span(cls := "tabular-nums", child.text <-- now.combineWith(call).map((n, c) => spanLabel(List(c), n).getOrElse("")).distinct),
           span(child.text <-- status.map(_.label))
         )
       ),
@@ -85,27 +81,26 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
   /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、开出的 thread 是成果，显示在组下方。
     * 组内的调用按编号复用（新步骤只加一行），转圈只在「有没有在跑」变了时加上或去掉。
     */
-  private def process(key: String, steps: Signal[List[Step]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
-    val calls     = steps.map(_.map(_.call))
-    val status    = steps.combineWith(ctx).map((s, x) => stepsStatus(s, live, x.runActive, x.authorizing)).distinct
-    val isRunning = (x: TranscriptCtx) => (c: CallView) => x.statusOf(c, live) == ToolStatus.Running
+  private def process(key: String, steps: Signal[List[Step]], ctx: Signal[TranscriptCtx]): HtmlElement =
+    val calls  = steps.map(_.map(_.call))
+    val status = steps.map(stepsStatus).distinct
     div(
       cls := "flex flex-col gap-1.5 self-stretch",
       collapsible(
         key,
         Seq[Modifier[HtmlElement]](
-          child.maybe <-- status.map(_._1.isDefined).distinct.map(r => Option.when(r)(Ui.spinner("spinner--sm spinner--accent"))),
+          child.maybe <-- status.map(_._1).distinct.map(r => Option.when(r)(Ui.spinner("spinner--sm spinner--accent"))),
           span(cls := "text-foreground", child.text <-- steps.map(stepsLabel).distinct),
           span(
             cls := "ml-auto flex gap-2 whitespace-nowrap text-xs",
-            span(cls := "tabular-nums", child.text <-- now.combineWith(calls, ctx).map((n, cs, x) => spanLabel(cs, isRunning(x), n).getOrElse("")).distinct),
+            span(cls := "tabular-nums", child.text <-- now.combineWith(calls).map((n, cs) => spanLabel(cs, n).getOrElse("")).distinct),
             span(child.text <-- status.map(_._2))
           )
         )
       )(
         div(
           cls := "flex flex-col gap-2",
-          children <-- calls.splitSeq(_.id)(c => toolBlock(c.now(), c, live, ctx))
+          children <-- calls.splitSeq(_.id)(c => toolBlock(c.now(), c))
         )
       ),
       child.maybe <-- calls.map(_.flatMap(sharedFile)).distinct.map(Attachments.list(_)),
@@ -114,35 +109,23 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
 
   // ---- 提问与批准 ----
 
-  /** 在等用户的调用是待办卡片（[[CallAsks]]，与通知页同一个）；答复过的留下结果。 */
-  private def waiting(entry: Long, c: CallView): Option[HtmlElement] =
-    CallAsks.card(c, Todo.Place.InSession, answer(entry, c.id, _))
-
   private def note(icon: String, text: String): HtmlElement =
     div(cls := "flex items-center gap-1.5 self-start text-xs text-muted", Icon(icon, "size-3.5"), text)
 
-  private def askBlock(entry: Long, c: CallView): HtmlElement =
-    waiting(entry, c).getOrElse(
-      c.result match
-        case Some(r) if !r.isError => div(cls := "flex max-w-[88%] flex-col gap-1.5 self-start rounded-2xl border border-dashed border-separator px-3.5 py-2.5 text-sm whitespace-pre-wrap", r.text)
-        case Some(r)               => note("CircleHelp", r.text.linesIterator.nextOption().getOrElse("没有回答这些问题"))
-        case None                  => note("CircleHelp", "提问中…")
-    )
+  /** 不在等用户的提问：回答过的留下回答，取消的留下说明，还在写的是「提问中」。 */
+  private def questionBlock(c: CallView): HtmlElement =
+    c.phase.outcome match
+      case Some(r) if !r.isError => div(cls := "flex max-w-[88%] flex-col gap-1.5 self-start rounded-2xl border border-dashed border-separator px-3.5 py-2.5 text-sm whitespace-pre-wrap", r.text)
+      case Some(r)               => note("CircleHelp", r.text.linesIterator.nextOption().getOrElse("没有回答这些问题"))
+      case None                  => note("CircleHelp", "提问中…")
 
-  /** 要批准的调用：在等时是待办卡片；批准或拒绝后显示决定、工具与参数。 */
-  private def approvalBlock(entry: Long, c: CallView): HtmlElement =
-    waiting(entry, c).getOrElse {
-      val stateText = c.state match
-        case CallState.Approved              => "已批准"
-        case CallState.ApprovedAlways        => "已始终允许"
-        case _ if c.result.exists(_.isError) => "已拒绝或没执行"
-        case _                               => "已提交决定"
-      div(
-        cls := "flex flex-col gap-2 self-stretch rounded-xl border border-separator bg-surface p-3",
-        div(cls := "flex items-center gap-1.5 text-sm", Icon("ShieldCheck", "size-4 shrink-0 text-muted"), span(stateText), span(cls := "font-mono text-muted", c.name)),
-        ToolDetail.view(c, open(s"raw:${c.id}"))
-      )
-    }
+  /** 批准了、等接着执行的调用：显示决定、工具与参数。 */
+  private def approvedBlock(c: CallView, always: Boolean): HtmlElement =
+    div(
+      cls := "flex flex-col gap-2 self-stretch rounded-xl border border-separator bg-surface p-3",
+      div(cls := "flex items-center gap-1.5 text-sm", Icon("ShieldCheck", "size-4 shrink-0 text-muted"), span(if always then "已始终允许" else "已批准"), span(cls := "font-mono text-muted", c.name)),
+      ToolDetail.view(c, open(s"raw:${c.id}"))
+    )
 
   // ---- 来信与事件 ----
 
@@ -171,8 +154,8 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
 
   // ---- 一块 ----
 
-  /** 一块的样子。只有工具调用组要随会话信息（thread、运行状态）变，所以只有它拿 ctx。 */
-  private def block(key: String, b: Block, live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement = b match
+  /** 一块的样子。只有工具调用组要随会话信息（开出的 thread）变，所以只有它拿 ctx。 */
+  private def block(key: String, b: Block, ctx: Signal[TranscriptCtx]): HtmlElement = b match
     case Block.Context(text, _) =>
       collapsible(key, span(cls := "truncate", "本次运行的上下文"), lead = Icon("Info", "size-3.5 shrink-0"))(pre(cls := Ui.CodeBlock, text))
     case Block.Letter(f, text, files, _) => userBubble(text, files, fromLabel(f))
@@ -186,9 +169,10 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
       )(div(cls := "flex flex-col gap-2", checks.map((t, at) => div(cls := "flex flex-col gap-1", span(cls := "text-xs", Format.time(at)), pre(cls := Ui.CodeBlock, t)))))
     case Block.Assistant(text) =>
       div(cls := "max-w-[88%] self-start rounded-2xl rounded-bl-md bg-surface px-3.5 py-2.5 shadow-sm", Markdown.view(text))
-    case Block.Process(steps)        => process(key, Val(steps), live, ctx)
-    case Block.Ask(c, entry)         => askBlock(entry, c)
-    case Block.Approval(c, entry)    => approvalBlock(entry, c)
+    case Block.Process(steps)               => process(key, Val(steps), ctx)
+    case Block.Asking(c, entry, ask, since) => CallAsks.card(c, ask, since, Todo.Place.InSession, answer(entry, c.id, _))
+    case Block.Question(c)                  => questionBlock(c)
+    case Block.Approved(c, always)          => approvedBlock(c, always)
     case Block.Compaction(summary, at) =>
       val o = open(key)
       div(
@@ -216,8 +200,9 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
     raw.map { b =>
       val base = b match
         case Block.Process(Step(c, _) :: _)      => s"p:${c.id}"
-        case Block.Ask(c, _)                     => s"ask:${c.id}"
-        case Block.Approval(c, _)                => s"appr:${c.id}"
+        case Block.Asking(c, _, _, _)            => s"ask:${c.id}"
+        case Block.Question(c)                   => s"qn:${c.id}"
+        case Block.Approved(c, _)                => s"appr:${c.id}"
         case Block.Letter(_, _, _, at)           => s"l:$at"
         case Block.Event(_, _, at)               => s"e:$at"
         case Block.CheckIns(k, cs)               => s"c:${k.label}:${cs.head._2}"
@@ -231,7 +216,7 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
     }
 
   /** 一串块：每块按键和种类复用（展开状态记在页面里，不丢）。工具调用组接着按调用复用，其余块只在块本身变了时重画。 */
-  def view(blocks: Signal[List[(String, Block)]], live: Boolean, ctx: Signal[TranscriptCtx]): HtmlElement =
+  def view(blocks: Signal[List[(String, Block)]], ctx: Signal[TranscriptCtx]): HtmlElement =
     div(
       cls := "flex flex-col gap-3",
       children <-- blocks.splitSeq((k, b) => (k, b.ordinal)) { s =>
@@ -240,8 +225,8 @@ final class TranscriptView(answer: (Long, CallId, AnswerIn) => Future[Unit]):
           cls := "flex flex-col",
           first match
             // 切分的键里带了块的种类，这里的块始终是 Process
-            case Block.Process(_) => process(key, s.map { case (_, Block.Process(st)) => st; case _ => Nil }, live, ctx)
-            case _                => child <-- s.map(_._2).distinct.map(block(key, _, live, ctx))
+            case Block.Process(_) => process(key, s.map { case (_, Block.Process(st)) => st; case _ => Nil }, ctx)
+            case _                => child <-- s.map(_._2).distinct.map(block(key, _, ctx))
         )
       }
     )

@@ -122,7 +122,7 @@ object SessionsHttpSpec extends ZIOSpecDefault:
           ev.fromJson[LiveView].toOption.exists(v => v.isInstanceOf[LiveView.Snapshot] && v.parts.head.text.contains("正在写")),
           busy.status == 409,
           st.status == 204,
-          det.body.fromJson[SessionDetail].toOption.exists(_.run.exists(_.state == RunState.Stopped)),
+          det.body.fromJson[SessionDetail].toOption.exists(_.status == SessionStatus.Idle),
           lines.map(_.requests).sum == 1L,
           lines.head.agentName == "alice",
           del.status == 204,

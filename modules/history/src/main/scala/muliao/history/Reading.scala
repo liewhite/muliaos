@@ -1,6 +1,6 @@
 package muliao.history
 
-import muliao.contract.{EntryView, PartView, SourceView, TimelineItem}
+import muliao.contract.{CallPhase, EntryView, PartView, SourceView, TimelineItem}
 
 import java.time.{Instant, ZoneId}
 import java.time.format.DateTimeFormatter
@@ -39,11 +39,12 @@ object Reading:
           parts.flatMap {
               case PartView.Text(text) => List(ReadItem("ASSISTANT", None, t.startedAt, text, clippable = false))
               case PartView.Call(c) =>
-                val call = ReadItem(s"call ${c.name}", None, c.startedAt.getOrElse(t.finishedAt), c.args, clippable = true)
-                val result = c.result.map { r =>
-                  val images = if r.images.isEmpty then "" else s"\n[图片 ${r.images.size} 张]"
-                  ReadItem(s"${if r.isError then "error" else "result"} ${c.name}", None, c.finishedAt.getOrElse(t.finishedAt), r.text + images, clippable = true)
-                }
+                val call = ReadItem(s"call ${c.name}", None, c.phase.started.getOrElse(t.finishedAt), c.args, clippable = true)
+                val result = c.phase match
+                  case CallPhase.Done(r, _, finished) =>
+                    val images = if r.images.isEmpty then "" else s"\n[图片 ${r.images.size} 张]"
+                    Some(ReadItem(s"${if r.isError then "error" else "result"} ${c.name}", None, finished, r.text + images, clippable = true))
+                  case _ => None
                 call :: result.toList
           } ++ cut
     }

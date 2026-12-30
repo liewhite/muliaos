@@ -1,9 +1,9 @@
 package muliao.sessions
 
-import muliao.contract.{CallId, CallState, FileId, RunId}
+import muliao.contract.{CallId, CallState, FileId, RunId, RunState}
 import muliao.models.llm.{Message, ReplyPart, UserPart}
 import muliao.platform.AppError
-import muliao.sessions.store.{EntryRow, ToolCallRow, UploadRow}
+import muliao.sessions.store.{EntryRow, RunRow, ToolCallRow, UploadRow}
 import muliao.toolkit.ToolContent
 import zio.*
 import zio.json.*
@@ -46,6 +46,20 @@ private[sessions] object Decode:
       case (CallState.Done, _, _)               => ZIO.fail(broken(r))
 
   def callResult(s: String): IO[AppError, CallResult] = json[CallResult]("工具结果", s)
+
+  /** 库里平铺的运行列还原成 [[RunStatus]]（写入只经 [[RunTx.save]]）。失败但没记下原因、结束了却没有结束时间的只可能来自库被外部改过。 */
+  def run(r: RunRow): IO[AppError, Run] =
+    def need[A](v: Option[A]) = ZIO.fromOption(v).orElseFail(AppError.Internal(s"库里的运行 ${r.id.value} 状态不完整（${r.state.label}）"))
+    val status: IO[AppError, RunStatus] = r.state match
+      case RunState.Preparing => ZIO.succeed(RunStatus.Preparing)
+      case RunState.Running   => ZIO.succeed(RunStatus.Running(r.retryNote))
+      case RunState.Suspended => ZIO.succeed(RunStatus.Suspended)
+      case RunState.Finished  => need(r.finishedAt).map(RunStatus.Finished(_))
+      case RunState.Failed    => need(r.error).zipWith(need(r.finishedAt))(RunStatus.Failed(_, _))
+      case RunState.Stopped   => need(r.finishedAt).map(RunStatus.Stopped(_))
+    status.map(Run(r.id, r.sessionId, _, r.startedAt))
+
+  def runs(rs: List[RunRow]): IO[AppError, List[Run]] = ZIO.foreach(rs)(run)
 
   private def broken(r: ToolCallRow): AppError =
     AppError.Internal(s"库里的工具调用 ${r.callId.value} 状态不完整（${r.state.label}）")

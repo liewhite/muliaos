@@ -7,7 +7,7 @@ import zio.json.*
 
 // ---- 状态与种类 ----
 
-/** 会话的工作状态。全系统（会话列表、看板、触发器防重叠、thread 列表）都用这一个判断。 */
+/** 会话的工作状态：[[SessionStatus]] 的粗分。会话列表、看板、触发器防重叠、thread 列表都用它。 */
 enum WorkState(val label: String) extends Labeled:
   case Running extends WorkState("running")
   case Waiting extends WorkState("waiting")
@@ -21,8 +21,10 @@ enum WorkState(val label: String) extends Labeled:
 
 object WorkState extends Labels[WorkState]("工作状态", WorkState.values)
 
-/** 运行的状态。 */
+/** 运行的状态（库里存的标签；会话领域读成带数据的 RunStatus）。 */
 enum RunState(val label: String) extends Labeled:
+  /** 刚建好，在准备（读资源、连 MCP），还没写上下文、没取信 */
+  case Preparing extends RunState("preparing")
   case Running   extends RunState("running")
   /** 有工具调用挂起（等用户回答、批准，或等别的 agent 回答） */
   case Suspended extends RunState("suspended")
@@ -33,13 +35,13 @@ enum RunState(val label: String) extends Labeled:
 
   /** 还没结束（运行中或挂起）。 */
   def active: Boolean = this match
-    case Running | Suspended          => true
+    case Preparing | Running | Suspended => true
     case Finished | Failed | Stopped  => false
 
 object RunState extends Labels[RunState]("运行状态", RunState.values):
   val activeOnes: List[RunState] = values.toList.filter(_.active)
 
-/** 工具调用的状态。 */
+/** 工具调用的状态（库里存的标签；会话领域读成带数据的 CallStatus，界面看到的是 [[CallPhase]]）。 */
 enum CallState(val label: String) extends Labeled:
   /** 还没开始 */
   case Pending   extends CallState("pending")
@@ -157,33 +159,73 @@ final case class OptionView(label: String, description: String) derives JsonCode
 
 final case class QuestionView(question: String, header: String, options: List[OptionView], multiSelect: Boolean) derives JsonCodec, Schema
 
-/** 挂起的调用在等什么。JSON 里 `kind` 是分支名。 */
+/** 挂起的调用在等用户做的事。JSON 里 `kind` 是分支名。 */
+@jsonDiscriminator("kind")
+enum UserAsk derives JsonCodec:
+  /** 回答选择题 */
+  case Question(questions: List[QuestionView])
+  /** 批准 */
+  case Approval(summary: String)
+
+object UserAsk:
+  given Schema[UserAsk] =
+    import Tagged.config
+    Schema.derived
+
+/** 挂起的调用在等谁。JSON 里 `kind` 是分支名。 */
 @jsonDiscriminator("kind")
 enum PendingView derives JsonCodec:
-  /** 等用户回答选择题 */
-  case Question(questions: List[QuestionView])
-  /** 等用户批准 */
-  case Approval(summary: String)
+  /** 等用户回答或批准 */
+  case User(ask: UserAsk)
   /** 等别的 agent 的 thread 回答 */
   case Agent(thread: ThreadName, agent: AgentName)
 
 object PendingView:
   given Schema[PendingView] =
-    given sttp.tapir.generic.Configuration = sttp.tapir.generic.Configuration.default.withDiscriminator("kind")
+    import Tagged.config
+    Schema.derived
+
+/** 一次工具调用走到哪一步：后端按调用记录、vault 里在等授权的请求算好，界面照着画。JSON 里 `kind` 是分支名。 */
+@jsonDiscriminator("kind")
+enum CallPhase derives JsonCodec:
+  /** 模型还在写参数（正在生成的回复里，还没存下） */
+  case Writing
+  /** 参数写完了，排着等执行（同一回复里前面的调用还在跑） */
+  case Queued
+  case Running(startedAt: Long)
+  /** 执行到一半，在等用户用 passkey 授权 secret（命令还没开始） */
+  case Authorizing(startedAt: Long)
+  /** 挂起：等用户回答、批准，或等别的 agent 的 thread 回答 */
+  case Suspended(on: PendingView, startedAt: Long)
+  /** 用户批准了，等接着执行；`always`：以后同样的调用不再问 */
+  case Approved(always: Boolean, startedAt: Long)
+  /** 有了结果；没开始就收尾的（被打断、跳过）没有开始时间 */
+  case Done(result: ResultView, startedAt: Option[Long], finishedAt: Long)
+
+  /** 开始执行的时间（还没开始、没开始就收尾的没有）。 */
+  def started: Option[Long] = this match
+    case Writing | Queued       => None
+    case Running(t)             => Some(t)
+    case Authorizing(t)         => Some(t)
+    case Suspended(_, t)        => Some(t)
+    case Approved(_, t)         => Some(t)
+    case Done(_, t, _)          => t
+
+  def finished: Option[Long] = this match
+    case Done(_, _, t) => Some(t)
+    case _             => None
+
+  def outcome: Option[ResultView] = this match
+    case Done(r, _, _) => Some(r)
+    case _             => None
+
+object CallPhase:
+  given Schema[CallPhase] =
+    import Tagged.config
     Schema.derived
 
 /** 一次工具调用。 */
-final case class CallView(
-    id: CallId,
-    name: String,
-    args: String,
-    display: Display,
-    state: CallState,
-    result: Option[ResultView],
-    pending: Option[PendingView],
-    startedAt: Option[Long],
-    finishedAt: Option[Long]
-) derives JsonCodec, Schema
+final case class CallView(id: CallId, name: String, args: String, display: Display, phase: CallPhase) derives JsonCodec, Schema
 
 /** JSON 里 `kind` 是分支名的 ADT 的 tapir 描述（与 zio-json 的 `@jsonDiscriminator("kind")` 一致）。 */
 private object Tagged:
@@ -285,13 +327,37 @@ final case class WaitItem(id: Long, target: WaitTarget, label: String, heartbeat
 
 final case class PendingCall(entry: Long, call: CallId, name: String, pending: PendingView) derives JsonCodec, Schema
 
-/** 最近一次运行。`retryNote`：暂时失败、正在退避重试的原因。 */
-final case class RunView(id: Long, state: RunState, error: Option[String], retryNote: Option[String], startedAt: Long, finishedAt: Option[Long])
-    derives JsonCodec, Schema
+/** 会话现在在做什么：全系统唯一的判断（会话领域从最近一次运行、没结果的调用、排队的信、等待项与 passkey 授权请求算出），
+  * [[WorkState]] 是它的粗分（[[work]]）。JSON 里 `kind` 是分支名。
+  */
+@jsonDiscriminator("kind")
+enum SessionStatus derives JsonCodec:
+  case Idle
+  /** 空闲，最近一次运行最终失败（可重试） */
+  case Failed(error: String, at: Long)
+  /** 收到信了，在准备运行（读资源、连 MCP） */
+  case Preparing
+  /** 在请求模型或执行工具；`retrying`：请求模型暂时失败、正在退避重试的原因 */
+  case Running(retrying: Option[String])
+  /** 在等用户：回答提问、批准，或用 passkey 授权 secret */
+  case NeedsUser
+  /** 在等 thread 回答、后台任务或到点唤醒；这期间来的信排队到它们结束 */
+  case Waiting
+
+  def work: WorkState = this match
+    case Idle | Failed(_, _)    => WorkState.Idle
+    case Preparing | Running(_) => WorkState.Running
+    case NeedsUser | Waiting    => WorkState.Waiting
+
+object SessionStatus:
+  given Schema[SessionStatus] =
+    import Tagged.config
+    Schema.derived
 
 final case class SessionDetail(
     summary: SessionSummary,
-    run: Option[RunView],
+    /** 现在在做什么（`summary.state` 是它的粗分） */
+    status: SessionStatus,
     queued: List[QueuedView],
     waits: List[WaitItem],
     pending: List[PendingCall],
@@ -304,9 +370,9 @@ final case class SessionDetail(
 ) derives JsonCodec, Schema
 
 /** 一个在等用户的调用（ask_user 的提问、等批准的调用），跨会话列出（通知页「待你处理」，#1097）：哪个会话、
-  * 哪个 agent、哪条回复里的哪次调用（`call.pending` 是提问或批准）。答复走 [[SessionsApi.answer]]。
+  * 哪个 agent、哪条回复里的哪次调用，在等用户做什么（`ask`）、从什么时候起（`since`）。答复走 [[SessionsApi.answer]]。
   */
-final case class AwaitingCall(session: SessionId, agent: AgentId, entry: Long, call: CallView) derives JsonCodec, Schema
+final case class AwaitingCall(session: SessionId, agent: AgentId, entry: Long, call: CallView, ask: UserAsk, since: Long) derives JsonCodec, Schema
 
 /** 答复挂起的调用：提问给 `answers`（每题一个），批准给 `approved`（与 `always`）。 */
 final case class AnswerIn(answers: Option[List[String]] = None, approved: Option[Boolean] = None, always: Boolean = false)
@@ -381,7 +447,8 @@ object SessionsApi:
       )
       .out(jsonBody[SessionPage])
       .name("listSessions")
-      .refreshedBy(Topic.Sessions, Topic.Notifications)
+      // 工作状态还看 vault 里在等 passkey 授权的请求
+      .refreshedBy(Topic.Sessions, Topic.Notifications, Topic.Vault)
       .description("会话列表：按最近活动倒序，运行中/等待中的置顶（第一页）。`agent` 筛选；`q` 搜来信、回复与工具调用参数（不搜工具结果）。")
 
   val create: Endpoint[Option[String], NewSession, ApiError, Created, Any] =

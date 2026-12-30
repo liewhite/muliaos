@@ -3,6 +3,7 @@ package muliao.sessions
 import muliao.contract.*
 import muliao.models.llm.*
 import muliao.platform.AppError
+import muliao.platform.db.Tx
 import muliao.resources.{ResourcePrompt, Resources}
 import muliao.sessions.store.*
 import zio.*
@@ -42,7 +43,7 @@ private[sessions] final class Driver(
              )
            )
       _ <- ZIO.when(running.nonEmpty || pending.nonEmpty)(ZIO.logWarning(s"启动：${running.size} 个执行中、${pending.size} 个没开始的工具调用标成被打断"))
-      runs     <- db.read(Repo.runsIn(List(RunState.Running, RunState.Suspended)))
+      runs     <- db.read(Repo.runsIn(RunState.activeOnes))
       mail     <- db.read(Repo.sessionsWithMail)
       approved <- db.read(Repo.callsIn(List(CallState.Approved, CallState.ApprovedAlways)))
       unsettled <- db.read(Repo.sessionsToSettle)
@@ -79,14 +80,14 @@ private[sessions] final class Driver(
   private final case class Round(id: SessionId, slot: Slot, kit: ZIO[Scope, AppError, Kit], rejects: Ref[Map[String, Int]]):
     def loop: ZIO[Scope, AppError, Unit] =
       for
-        last   <- db.read(Repo.lastRun(id))
-        run     = last.collect { case r if r.state.active => ActiveRun(r.id, r.state == RunState.Suspended) }
+        last   <- db.read(Repo.lastRun(id)).flatMap(ZIO.foreach(_)(Decode.run))
         open   <- db.read(Repo.openCalls(id)).flatMap(Decode.calls)
         queued <- db.read(Repo.queued(id)).map(_.nonEmpty)
-        _ <- Plan.next(run, open, queued) match
-               case Next.Rest     => settleIfDone(id)
-               case Next.Pause(r) => suspend(id, r)
-               case Next.Start    => begin(id, kit) *> loop
+        _ <- Plan.next(last.flatMap(_.active), open, queued) match
+               case Next.Rest       => settleIfDone(id)
+               case Next.Pause(r)   => suspend(id, r)
+               case Next.Start      => begin(id) *> loop
+               case Next.Prepare(r) => prepare(id, r, kit) *> loop
                case Next.Request(r) =>
                  (resume(id, r) *> kit.flatMap(k => request(k, r.id, slot))).catchAll(e => failRun(id, r.id, e.message)) *> loop
                case Next.Execute(r, cs) =>
@@ -96,37 +97,41 @@ private[sessions] final class Driver(
 
   // ---- 开运行 ----
 
-  /** 开一次新运行：建运行、写本次运行上下文、取进排队的信。准备失败（如 agent 归档了）就把这次运行记成最终失败。 */
-  private def begin(id: SessionId, kit: ZIO[Scope, AppError, Kit]): ZIO[Scope, AppError, Unit] =
+  /** 开一次新运行：只建运行（准备中）并通知页面，准备是下一步（[[prepare]]），所以发信后马上看得到在处理。 */
+  private def begin(id: SessionId): IO[AppError, Unit] =
+    now.flatMap(t => db.write(Repo.insertRun(id, t) *> touched(id, t)))
+
+  /** 准备运行（读资源、连 MCP），再在一个事务里写本次运行上下文、取进排队的信（准备期间来的也一起）、改成运行中。
+    * 准备失败（如 agent 归档了）照样写上下文（说明没能开始）、取进信，再把这次运行记成最终失败：信不留在队里，也就不会反复开新运行。
+    */
+  private def prepare(id: SessionId, run: ActiveRun, kit: ZIO[Scope, AppError, Kit]): ZIO[Scope, AppError, Unit] =
     kit.either.flatMap { k =>
       for
         admins <- resources.admins.map(_.map(_.value)).orElseSucceed(Nil)
         t      <- now
-        run <- db.write(
-                 for
-                   run     <- Repo.insertRun(id, t)
-                   ctxId   <- Repo.insertEntry(EntryRow(0L, id, Some(run), EntryKind.Context, "", "", t, t))
-                   letters <- mailbox.takeMail(id, run, t)
-                   pending <- infoTx(id).map(_.pendingReply)
-                   names    = letters.collect { case Letter(Source.Delegation(from, agent), _, _, Some(ReplyTo.Delegation(d)), _) => d -> s"${agent.value}，会话 ${from.value}" }.toMap
-                   text     = k.fold(
-                                e => s"[本次运行没能开始：${e.message}]",
-                                kit => Prompt.runContext(Instant.ofEpochMilli(t), zone, Prompt.replyNote(pending, names), ResourcePrompt.notices(kit.res, admins), kit.mcpProblems)
-                              )
-                   _ <- Repo.updateEntryBody(ctxId, EntryBody.Context(text).encode, "", t)
-                   _ <- touched(id, t)
-                 yield run
-               )
-        _ <- k.fold(e => failRun(id, run, e.message), _ => ZIO.unit)
+        _ <- db.write(
+               for
+                 ctxId   <- Repo.insertEntry(EntryRow(0L, id, Some(run.id), EntryKind.Context, "", "", t, t))
+                 letters <- mailbox.takeMail(id, run.id, t)
+                 i       <- infoTx(id)
+                 names    = letters.collect { case Letter(Source.Delegation(from, agent), _, _, Some(ReplyTo.Delegation(d)), _) => d -> s"${agent.value}，会话 ${from.value}" }.toMap
+                 text     = k.fold(
+                              e => s"[本次运行没能开始：${e.message}]",
+                              kit => Prompt.runContext(Instant.ofEpochMilli(t), zone, Prompt.replyNote(i.pendingReply, names), ResourcePrompt.notices(kit.res, admins), kit.mcpProblems)
+                            )
+                 _ <- Repo.updateEntryBody(ctxId, EntryBody.Context(text).encode, "", t)
+                 _ <- k.fold(e => failTx(i, run.id, e.message, t), _ => RunTx.save(run.id, RunStatus.Running(None)) *> touched(id, t))
+               yield ()
+             )
       yield ()
     }
 
   /** 挂起后接着跑：运行状态改回运行中。 */
   private def resume(id: SessionId, run: ActiveRun): IO[AppError, Unit] =
-    now.flatMap(t => db.write(Repo.setRunState(run.id, RunState.Running, None, None) *> touched(id, t))).when(run.suspended).unit
+    now.flatMap(t => db.write(RunTx.save(run.id, RunStatus.Running(None)) *> touched(id, t))).when(run.suspended).unit
 
   private def suspend(id: SessionId, run: ActiveRun): IO[AppError, Unit] =
-    now.flatMap(t => db.write(Repo.setRunState(run.id, RunState.Suspended, None, None) *> touched(id, t))).unless(run.suspended).unit
+    now.flatMap(t => db.write(RunTx.save(run.id, RunStatus.Suspended) *> touched(id, t))).unless(run.suspended).unit
 
   // ---- 请求模型 ----
 
@@ -168,7 +173,7 @@ private[sessions] final class Driver(
                           ToolCallRow(entry, CallId.wrap(c.id), id, i, c.name, c.args, CallStatus.Pending.state, None, None, None, None)
                         ))
                    _ <- requests.recordUsage(kit, reply.usage, t)
-                   _ <- (Repo.setRunState(run, RunState.Finished, None, Some(t)) *> Repo.setSettleDue(id, true)).when(calls.isEmpty)
+                   _ <- (RunTx.save(run, RunStatus.Finished(t)) *> Repo.setSettleDue(id, true)).when(calls.isEmpty)
                    _ <- touched(id, t)
                  yield entry
                )
@@ -183,9 +188,12 @@ private[sessions] final class Driver(
   private def settleIfDone(id: SessionId): IO[AppError, Unit] =
     for
       i     <- info(id)
-      run   <- db.read(Repo.lastRun(id))
+      run   <- db.read(Repo.lastRun(id)).flatMap(ZIO.foreach(_)(Decode.run))
       waits <- db.read(Repo.waitsOf(id))
-      _     <- settle(i).when(i.settleDue && waits.isEmpty && run.exists(_.state == RunState.Finished))
+      done   = run.exists(_.status match
+                 case RunStatus.Finished(_) => true
+                 case _                     => false)
+      _     <- settle(i).when(i.settleDue && waits.isEmpty && done)
     yield ()
 
   private def settle(i: SessionInfo): IO[AppError, Unit] =
@@ -195,23 +203,20 @@ private[sessions] final class Driver(
       _      <- db.write(delegations.settleTx(i, Outcome.Answered(answer), t) *> touched(i.id, t))
     yield ()
 
-  /** 运行最终失败：没结果的调用补上说明，记下错误，交回失败。 */
+  /** 运行最终失败（见 [[failTx]]）。 */
   private def failRun(id: SessionId, run: RunId, message: String): IO[AppError, Unit] =
+    live.done(id) *> now.flatMap(t => db.write(infoTx(id).flatMap(failTx(_, run, message, t))))
+
+  /** 在写事务里记下运行最终失败：没结果的调用补上说明，记下错误，交回失败。 */
+  private def failTx(i: SessionInfo, run: RunId, message: String, t: Long): Tx[Unit] =
     for
-      t <- now
-      _ <- ZIO.logWarning(s"会话 ${id.value} 的运行 ${run.value} 最终失败：$message")
-      i <- info(id)
-      _ <- live.done(id)
-      _ <- db.write(
-             for
-               open <- Repo.openCalls(id).flatMap(Decode.calls)
-               _    <- ZIO.foreachDiscard(open)(c => CallTx.finish(c, CallResult.error(failedNote(c.status)), t))
-               _    <- Repo.setRunState(run, RunState.Failed, Some(message), Some(t))
-               _    <- noticeTx(id, Some(run), NoticeKind.Failed, message, t)
-               _    <- delegations.settleTx(i, Outcome.Failed(message), t)
-               _    <- touched(id, t)
-             yield ()
-           )
+      _    <- ZIO.logWarning(s"会话 ${i.id.value} 的运行 ${run.value} 最终失败：$message")
+      open <- Repo.openCalls(i.id).flatMap(Decode.calls)
+      _    <- ZIO.foreachDiscard(open)(c => CallTx.finish(c, CallResult.error(failedNote(c.status)), t))
+      _    <- RunTx.save(run, RunStatus.Failed(message, t))
+      _    <- noticeTx(i.id, Some(run), NoticeKind.Failed, message, t)
+      _    <- delegations.settleTx(i, Outcome.Failed(message), t)
+      _    <- touched(i.id, t)
     yield ()
 
   private def failedNote(s: CallStatus): String = s match
@@ -220,10 +225,9 @@ private[sessions] final class Driver(
     case _                          => "[运行失败，这个调用没有执行。]"
 
   private def failLastRun(id: SessionId, message: String): IO[AppError, Unit] =
-    db.read(Repo.lastRun(id)).flatMap {
-      case Some(r) if r.state.active => failRun(id, r.id, message)
-      case _                         => ZIO.logWarning(s"会话 ${id.value}：$message")
-    }
+    db.read(Repo.lastRun(id)).flatMap(ZIO.foreach(_)(Decode.run)).flatMap(_.flatMap(_.active) match
+      case Some(r) => failRun(id, r.id, message)
+      case None    => ZIO.logWarning(s"会话 ${id.value}：$message"))
 
   /** 来了新信，没答复的提问与批准当作没答复。来信可能是用户、评论、触发器或委派回报，文字不归到用户（#1428）。 */
   private def decline(id: SessionId, cs: List[Call]): IO[AppError, Unit] =

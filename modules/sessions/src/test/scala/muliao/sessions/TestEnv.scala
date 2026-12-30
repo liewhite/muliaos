@@ -300,3 +300,8 @@ object TestEnv:
         case LiveView.Snapshot(ps) => ps
         case _                     => Nil
 
+    extension (c: CallView)
+      def result: Option[ResultView] = c.phase.outcome
+      /** 阶段的分支名（Running、Done…）。 */
+      def phaseName: String = c.phase.productPrefix
+

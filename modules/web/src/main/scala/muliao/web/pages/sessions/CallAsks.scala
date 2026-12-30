@@ -12,21 +12,20 @@ import scala.concurrent.Future
 object CallAsks:
   def anchor(call: CallId): String = s"ask-${call.value}"
 
-  /** 在等的这次调用的卡片；不是在等用户的（等别的 agent 回答）没有。 */
-  def card(c: CallView, place: Todo.Place, answer: AnswerIn => Future[Unit]): Option[HtmlElement] =
-    c.pending.collect {
-      case PendingView.Approval(summary) => approval(c, summary, place, answer)
-      case PendingView.Question(qs)      => question(c, qs, place, answer)
-    }
+  /** 在等用户的这次调用的卡片：`ask` 是在等用户做什么，`since` 是从什么时候起。 */
+  def card(c: CallView, ask: UserAsk, since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
+    ask match
+      case UserAsk.Approval(summary) => approval(c, summary, since, place, answer)
+      case UserAsk.Question(qs)      => question(c, qs, since, place, answer)
 
   /** 拒绝、始终允许（以后同样的调用不再问，设置页可撤销）、批准。 */
-  private def approval(c: CallView, summary: String, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
+  private def approval(c: CallView, summary: String, since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
     def decide(ok: Boolean, always: Boolean) = () => answer(AnswerIn(approved = Some(ok), always = always))
     Todo.card(
       Todo.Kind.Approval,
       place,
       Seq(span("要你批准"), span(cls := "font-mono text-muted", c.name)),
-      c.startedAt,
+      Some(since),
       Seq(div(cls := "text-sm whitespace-pre-wrap", summary), ToolDetail.view(c)),
       List(
         Todo.Choice("拒绝", decide(false, false)),
@@ -37,7 +36,7 @@ object CallAsks:
     )
 
   /** 单选或多选，每题都可以在「其他」里自己写；全部答完才能提交。 */
-  private def question(c: CallView, qs: List[QuestionView], place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
+  private def question(c: CallView, qs: List[QuestionView], since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
     final case class Draft(selected: List[String], other: String):
       def answered: Boolean = selected.nonEmpty || other.trim.nonEmpty
       def text: String       = (selected ++ Option(other.trim).filter(_.nonEmpty)).mkString("、")
@@ -85,7 +84,7 @@ object CallAsks:
       Todo.Kind.Question,
       place,
       span("需要你回答"),
-      c.startedAt,
+      Some(since),
       Seq[Modifier[HtmlElement]](form, skip),
       List(Todo.Choice("提交回答", () => answer(AnswerIn(answers = Some(drafts.now().map(_.text)))), primary = true, enabled = drafts.signal.map(_.forall(_.answered)))),
       anchor = Some(anchor(c.id))

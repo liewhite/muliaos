@@ -149,6 +149,50 @@ enum CallStatus:
     case Pending | Approved(_, _, _) => true
     case _                           => false
 
+/** 一次运行走到哪一步，各步带着它的数据（重试原因只在运行中有、失败原因只在失败时有）。库里是平铺的列，写入只经 [[RunTx.save]]，读出经 [[Decode.run]]。 */
+private[sessions] enum RunStatus:
+  /** 刚建好，在准备（读资源、连 MCP），还没写本次运行上下文、没取信 */
+  case Preparing
+  /** `retrying`：请求模型暂时失败、正在退避重试的原因 */
+  case Running(retrying: Option[String])
+  /** 有调用挂起 */
+  case Suspended
+  case Finished(at: Long)
+  /** 最终失败，可重试 */
+  case Failed(error: String, at: Long)
+  case Stopped(at: Long)
+
+  def state: RunState = this match
+    case Preparing    => RunState.Preparing
+    case Running(_)   => RunState.Running
+    case Suspended    => RunState.Suspended
+    case Finished(_)  => RunState.Finished
+    case Failed(_, _) => RunState.Failed
+    case Stopped(_)   => RunState.Stopped
+
+  /** 结束了的话什么时候结束的。 */
+  def endedAt: Option[Long] = this match
+    case Finished(t)                        => Some(t)
+    case Failed(_, t)                       => Some(t)
+    case Stopped(t)                         => Some(t)
+    case Preparing | Running(_) | Suspended => None
+
+  /** 还没结束的话处在哪一段。 */
+  def stage: Option[Stage] = this match
+    case Preparing                               => Some(Stage.Preparing)
+    case Running(_)                              => Some(Stage.Running)
+    case Suspended                               => Some(Stage.Suspended)
+    case Finished(_) | Failed(_, _) | Stopped(_) => None
+
+/** 没结束的运行处在哪一段。 */
+private[sessions] enum Stage:
+  case Preparing, Running, Suspended
+
+/** 一次运行（解码后）。 */
+private[sessions] final case class Run(id: RunId, session: SessionId, status: RunStatus, startedAt: Long):
+  /** 没结束的话是 [[ActiveRun]]。 */
+  def active: Option[ActiveRun] = status.stage.map(ActiveRun(id, _))
+
 /** 用户对挂起调用的答复。 */
 enum Answer:
   /** 选择题的回答：每题一个（多选时用顿号连起来），「其他」时是用户自己写的话 */

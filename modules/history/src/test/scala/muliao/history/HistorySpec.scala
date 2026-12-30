@@ -53,7 +53,7 @@ object HistorySpec extends ZIOSpecDefault:
 
   /** 会话里全部工具结果（按顺序）：名字、正文、是否出错。 */
   private def results(id: SessionId): ZIO[Sessions, AppError, List[(String, String, Boolean)]] =
-    timeline(id).map(_.flatMap(_.parts.flatMap(_.call)).flatMap(c => c.result.map(r => (c.name, r.text, r.isError))))
+    timeline(id).map(_.flatMap(_.parts.flatMap(_.call)).flatMap(c => c.phase.outcome.map(r => (c.name, r.text, r.isError))))
 
   /** 用户开一个会话，等它做完，返回会话与其中的工具结果。 */
   private def ask(a: AgentId, text: String): ZIO[Sessions, AppError, (SessionId, List[(String, String, Boolean)])] =
@@ -165,7 +165,9 @@ object HistorySpec extends ZIOSpecDefault:
           today <- h.today
           (s1, _) <- ask(bob, "帮我部署")
           s2    <- userSession(bob, "这次会失败")
-          _     <- eventually("失败")(ZIO.serviceWithZIO[SessionConsole](_.detail(s2)))(_.run.exists(_.state == RunState.Failed))
+          _     <- eventually("失败")(ZIO.serviceWithZIO[SessionConsole](_.detail(s2)))(_.status match
+                     case SessionStatus.Failed(_, _) => true
+                     case _                          => false)
           (s3, _) <- ask(carol, "carol 的事")
           ids   <- b.create(By.user, List(Draft(None, "bob 的活", bob, status = IssueStatus.Backlog, assignee = Some(Assignee.Agent(bob))),
                      Draft(None, "carol 的活", carol, status = IssueStatus.Backlog)))

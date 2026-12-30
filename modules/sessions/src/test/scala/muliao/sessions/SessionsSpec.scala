@@ -75,7 +75,7 @@ object SessionsSpec extends ZIOSpecDefault:
           got   <- p.secrets.get
           calls  = tl.flatMap(_.parts.flatMap(_.call))
         yield assertTrue(
-          calls.map(_.state) == List(CallState.Done, CallState.Done, CallState.Done),
+          calls.map(_.phaseName) == List("Done", "Done", "Done"),
           calls.flatMap(_.result.map(_.text)).take(2) == List("echo:a", "echo:b"),
           userTexts(reqs(1)).containsSlice(List("echo:a", "echo:b", "收到")),
           got == List("s3cr3t"),
@@ -102,7 +102,7 @@ object SessionsSpec extends ZIOSpecDefault:
         // 第二次：重启后重新请求，模型要执行 block，block 卡住时服务又停了
         m2 <- fakeModels(_ => Script.Say(List(call("b1", "block", "{}"))))
         _ <- ZIO.scoped(layer(d, m2).build.flatMap(env =>
-               (start(p) *> eventually("block 在执行")(timeline(id))(_.exists(_.parts.exists(_.call.exists(_.state == CallState.Running))))).provideEnvironment(env)
+               (start(p) *> eventually("block 在执行")(timeline(id))(_.exists(_.parts.exists(_.call.exists(_.phaseName == "Running"))))).provideEnvironment(env)
              ))
         // 第三次：被打断的 block 补上结果，不重新执行
         m3 <- fakeModels(req => Script.Say(List(text(s"看到了：${lastUserText(req)}"))))
@@ -116,7 +116,7 @@ object SessionsSpec extends ZIOSpecDefault:
         reqs2.size == 1,
         reqs3.size == 1,
         lastUserText(reqs3.head).contains("被打断"),
-        tl.flatMap(_.parts.flatMap(_.call)).map(_.state) == List(CallState.Done),
+        tl.flatMap(_.parts.flatMap(_.call)).map(_.phaseName) == List("Done"),
         tl.last.parts.head.text.exists(_.contains("没有重新执行")),
         !gateOpen
       )
@@ -179,7 +179,9 @@ object SessionsSpec extends ZIOSpecDefault:
           q       = d1.pending.head
           w1     <- console.flatMap(_.awaiting)
           _      <- console.flatMap(_.answer(id, CallKey(q.entry, q.call), Answer.Answers(List("A"))))
-          d2     <- eventually("等批准")(console.flatMap(_.detail(id)))(_.pending.exists(_.pending.isInstanceOf[PendingView.Approval]))
+          d2     <- eventually("等批准")(console.flatMap(_.detail(id)))(_.pending.exists(_.pending match
+            case PendingView.User(UserAsk.Approval(_)) => true
+            case _                                     => false))
           a       = d2.pending.head
           w2     <- console.flatMap(_.awaiting)
           _      <- console.flatMap(_.answer(id, CallKey(a.entry, a.call), Answer.Decision(approved = true, always = true)))
@@ -191,14 +193,14 @@ object SessionsSpec extends ZIOSpecDefault:
           evs    <- events.get
         yield assertTrue(
           q.pending match
-            case PendingView.Question(qs) => qs.head.options.map(_.label) == List("A", "B")
-            case _                        => false
+            case PendingView.User(UserAsk.Question(qs)) => qs.head.options.map(_.label) == List("A", "B")
+            case _                                       => false
           ,
           tl.flatMap(_.parts.flatMap(_.call)).flatMap(_.result.map(_.text)).head.contains("方案（选哪个？）：A"),
           ok == List(true),
           evs.collect { case SessionEvent.NeedsUser(`id`, _, _, true) => 1 }.size == 2,
           // 跨会话的待办与会话详情里在等的一致，带上会话与 agent
-          w1.map(w => (w.session, w.agent, w.entry, w.call.id, w.call.pending)) == List((id, alice, q.entry, q.call, Some(q.pending))),
+          w1.map(w => (w.session, w.agent, w.entry, w.call.id, PendingView.User(w.ask))) == List((id, alice, q.entry, q.call, q.pending)),
           w2.map(w => (w.session, w.entry, w.call.id, w.call.name)) == List((id, a.entry, a.call, "approve_me")),
           w3.isEmpty
         )
@@ -383,7 +385,7 @@ object SessionsSpec extends ZIOSpecDefault:
           tl1.exists(i => i.kind == "reply" && i.interrupted && i.parts.head.text.contains("写到一半")),
           tl1.last.noticeKind.contains("Stopped"),
           d1.queued.isEmpty,
-          d1.run.map(_.state).contains(RunState.Stopped),
+          d1.status == SessionStatus.Idle,
           s2 == WorkState.Idle,
           st == WorkState.Idle,
           tl2.flatMap(_.parts.flatMap(_.call)).head.result.exists(r => r.isError && r.text.contains("被停止")),
@@ -400,7 +402,7 @@ object SessionsSpec extends ZIOSpecDefault:
         for
           alice <- agent("alice")
           id    <- userSession(alice, "开工")
-          _     <- eventually("block 在执行")(timeline(id))(_.exists(_.parts.exists(_.call.exists(_.state == CallState.Running))))
+          _     <- eventually("block 在执行")(timeline(id))(_.exists(_.parts.exists(_.call.exists(_.phaseName == "Running"))))
           _     <- say(id, "插话")
           evs <- console.flatMap(s =>
                    ZIO.scoped(s.subscribe(id).flatMap { (_, stream) =>
@@ -604,7 +606,9 @@ object SessionsSpec extends ZIOSpecDefault:
                  events <- recordEvents
                  alice  <- agent("alice")
                  id     <- userSession(alice, "试试")
-                 _      <- eventually("失败")(console.flatMap(_.detail(id)))(_.run.exists(_.state == RunState.Failed))
+                 _      <- eventually("失败")(console.flatMap(_.detail(id)))(_.status match
+                             case SessionStatus.Failed(_, _) => true
+                             case _                          => false)
                  failed <- eventually("失败通知")(events.get)(_.exists {
                              case SessionEvent.Settled(`id`, _, _, Outcome.Failed(_), true) => true
                              case _                                                     => false
@@ -617,6 +621,6 @@ object SessionsSpec extends ZIOSpecDefault:
                  _      <- n.set(1)
                yield d
              }
-      yield assertTrue(r.run.exists(_.state == RunState.Finished))
+      yield assertTrue(r.status == SessionStatus.Idle)
     }
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(60.seconds) @@ TestAspect.sequential

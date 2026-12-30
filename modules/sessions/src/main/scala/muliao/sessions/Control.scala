@@ -93,8 +93,8 @@ private[sessions] final case class Control(
       _    <- ZIO.foreachDiscard(h.partial.filter(_.builder.parts.exists(visible)))(p => savePartial(id, p, t))
       open <- Repo.openCalls(id).flatMap(Decode.calls)
       _    <- ZIO.foreachDiscard(open)(c => CallTx.finish(c, CallResult.error(stoppedNote(c.status)), t))
-      run  <- Repo.lastRun(id)
-      _    <- ZIO.foreachDiscard(run.filter(_.state.active))(r => Repo.setRunState(r.id, RunState.Stopped, None, Some(t)))
+      run  <- Repo.lastRun(id).flatMap(ZIO.foreach(_)(Decode.run))
+      _    <- ZIO.foreachDiscard(run.flatMap(_.active))(r => RunTx.save(r.id, RunStatus.Stopped(t)))
       _    <- Repo.dropQueued(id)
       ws   <- waits.dropTx(id)
       _    <- delegations.abandonTx(id)
@@ -125,13 +125,13 @@ private[sessions] final case class Control(
   def retry(id: SessionId): IO[AppError, Unit] =
     for
       _ <- states.requireIdle(id, "不用重试")
-      run <- db.read(Repo.lastRun(id)).flatMap {
-               case Some(r) if r.state == RunState.Failed => ZIO.succeed(r)
-               case _                                     => ZIO.fail(AppError.conflict("最近一次运行没有失败，没什么可重试的"))
+      run <- db.read(Repo.lastRun(id)).flatMap(ZIO.foreach(_)(Decode.run)).flatMap {
+               case Some(r @ Run(_, _, RunStatus.Failed(_, _), _)) => ZIO.succeed(r)
+               case _                                              => ZIO.fail(AppError.conflict("最近一次运行没有失败，没什么可重试的"))
              }
       t <- now
       _ <- db.write(
-             Repo.setRunState(run.id, RunState.Running, None, None) *> noticeTx(id, Some(run.id), NoticeKind.Info, "重试", t) *>
+             RunTx.save(run.id, RunStatus.Running(None)) *> noticeTx(id, Some(run.id), NoticeKind.Info, "重试", t) *>
                mailbox.addPendingReply(id, List(ReplyTo.User)) *> touched(id, t)
            )
       _ <- doorbell.ring(id)

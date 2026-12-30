@@ -362,13 +362,15 @@ object WorkspaceSpec extends ZIOSpecDefault:
                  val skill = d.assets.resolve("alice/skills/deploy")
                  def approve(id: SessionId, ok: Boolean, always: Boolean) =
                    for
-                     det <- S.eventually("等批准")(ZIO.serviceWithZIO[SessionConsole](_.detail(id)))(_.pending.exists(_.pending.isInstanceOf[PendingView.Approval]))
+                     det <- S.eventually("等批准")(ZIO.serviceWithZIO[SessionConsole](_.detail(id)))(_.pending.exists(_.pending match
+                       case PendingView.User(UserAsk.Approval(_)) => true
+                       case _                                     => false))
                      p    = det.pending.head
                      _   <- ZIO.serviceWithZIO[SessionConsole](_.answer(id, CallKey(p.entry, p.call), Answer.Decision(ok, always)))
                      _   <- S.idle(id)
                    yield p.pending match
-                     case PendingView.Approval(s) => s
-                     case _                       => ""
+                     case PendingView.User(UserAsk.Approval(s)) => s
+                     case _                                     => ""
                  for
                    _     <- start
                    alice <- S.agent("alice")

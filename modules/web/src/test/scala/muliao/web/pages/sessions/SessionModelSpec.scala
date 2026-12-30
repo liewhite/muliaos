@@ -7,8 +7,8 @@ import zio.test.*
 import Model.*
 
 object SessionModelSpec extends ZIOSpecDefault:
-  private def call(id: String, name: String = "run_shell", state: CallState = CallState.Done, result: Option[ResultView] = Some(ResultView("ok", Nil, false))) =
-    CallView(CallId.wrap(id), name, "{}", Display.Plain, state, result, None, Some(1000L), Some(2000L))
+  private def call(id: String, name: String = "run_shell", phase: CallPhase = CallPhase.Done(ResultView("ok", Nil, false), Some(1000L), 2000L)) =
+    CallView(CallId.wrap(id), name, "{}", Display.Plain, phase)
   private def reply(id: Long, parts: PartView*) = TimelineItem(id, Some(1L), 0, 0, EntryView.Reply(parts.toList, "m", UsageView(0, 0, 0, 0), interrupted = false))
   private def tool(c: CallView)                 = PartView.Call(c)
   private def text(t: String)                   = PartView.Text(t)
@@ -65,29 +65,32 @@ object SessionModelSpec extends ZIOSpecDefault:
         bs(1) == Block.Assistant("做完了")
       )
     },
-    test("工具状态：退回、完成；没结果的在当前运行里是运行中，历史里是未完成") {
+    test("工具状态照后端给的阶段：写参数不算运行、不计时；退回、完成") {
+      val writing = call("w", phase = CallPhase.Writing)
       assertTrue(
-        toolStatus(call("a", result = Some(ResultView("x", Nil, true))), live = false, runActive = false, Set.empty) == ToolStatus.Rejected,
-        toolStatus(call("a"), live = false, runActive = false, Set.empty) == ToolStatus.Done,
-        toolStatus(call("a", state = CallState.Running, result = None), live = true, runActive = false, Set.empty) == ToolStatus.Running,
-        toolStatus(call("a", state = CallState.Running, result = None), live = false, runActive = false, Set.empty) == ToolStatus.Unfinished
+        toolStatus(call("a", phase = CallPhase.Done(ResultView("x", Nil, true), Some(1L), 2L))) == ToolStatus.Rejected,
+        toolStatus(call("a")) == ToolStatus.Done,
+        toolStatus(call("a", phase = CallPhase.Running(1L))) == ToolStatus.Running,
+        toolStatus(writing) == ToolStatus.Writing,
+        stepsStatus(List(Step(writing, 1))) == (true, "写参数中：run_shell"),
+        spanLabel(List(writing), 60000).isEmpty
       )
     },
-    test("在等 passkey 授权的调用显示「等你授权」，不转圈、不计「已运行」（#2593）") {
-      val waiting = call("a", state = CallState.Running, result = None)
-      val other   = call("b", state = CallState.Running, result = None)
-      val auth    = Set(CallId.wrap("a"))
-      val alone   = stepsStatus(List(Step(waiting, 1)), live = false, runActive = true, auth)
-      val both    = stepsStatus(List(Step(waiting, 1), Step(other, 1)), live = false, runActive = true, auth)
+    test("等 thread 回答的算等待中，不算未完成；等授权的不转圈、不计「已运行」（#2593）") {
+      val asking  = call("t", "ask_agent", CallPhase.Suspended(PendingView.Agent(ThreadName.wrap("x"), AgentName.wrap("bob")), 1L))
+      val waiting = call("a", phase = CallPhase.Authorizing(0L))
+      val other   = call("b", phase = CallPhase.Running(0L))
       assertTrue(
-        toolStatus(waiting, live = false, runActive = true, auth) == ToolStatus.Authorizing,
-        toolStatus(other, live = false, runActive = true, auth) == ToolStatus.Running,
-        // 运行结束后历史里的不算在等
-        toolStatus(waiting, live = false, runActive = false, auth) == ToolStatus.Unfinished,
-        alone == (None, "等你授权：run_shell"),
-        both._1.contains("run_shell") && both._2 == "运行中：run_shell",
-        !spanLabel(List(waiting.copy(startedAt = Some(0L))), c => toolStatus(c, false, true, auth) == ToolStatus.Running, 60000).exists(_.startsWith("已运行"))
+        stepsStatus(List(Step(call("d"), 1), Step(asking, 1))) == (false, "等待中：ask_agent"),
+        stepsStatus(List(Step(waiting, 1))) == (false, "等你授权：run_shell"),
+        stepsStatus(List(Step(waiting, 1), Step(other, 1))) == (true, "运行中：run_shell"),
+        !spanLabel(List(waiting), 60000).exists(_.startsWith("已运行"))
       )
+    },
+    test("在等用户的调用画成待办，批准了的画成决定，其余是过程步骤") {
+      val ask = UserAsk.Approval("删文件")
+      val bs  = replyBlocks(List(tool(call("a", phase = CallPhase.Suspended(PendingView.User(ask), 5L))), tool(call("b", phase = CallPhase.Approved(true, 5L))), tool(call("c"))), 1)
+      assertTrue(bs.map(_.productPrefix) == List("Asking", "Approved", "Process"), bs.head == Block.Asking(call("a", phase = CallPhase.Suspended(PendingView.User(ask), 5L)), 1, ask, 5L))
     },
     test("实时回复：开始清空、分段增长；时间线已包含时算存进库了") {
       val r = List(

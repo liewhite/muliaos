@@ -131,7 +131,7 @@ object AppSpec extends ZIOSpecDefault:
 
   /** 时间线里全部工具结果：名字、正文、是否出错。 */
   private def results(items: List[TimelineItem]): List[(String, String, Boolean)] =
-    items.flatMap(_.parts.flatMap(_.call)).flatMap(c => c.result.map(r => (c.name, r.text, r.isError)))
+    items.flatMap(_.parts.flatMap(_.call)).flatMap(c => c.phase.outcome.map(r => (c.name, r.text, r.isError)))
 
   private def eventually[A](what: String)(get: IO[AppError, A])(ok: A => Boolean): IO[AppError, A] =
     Live.live(muliao.sessions.TestEnv.eventually(what)(get)(ok).timeoutFail(AppError.Internal(s"超时：$what"))(30.seconds))

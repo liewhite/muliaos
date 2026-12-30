@@ -73,13 +73,13 @@ object Waits:
         )
 
   private def pendingRow(p: PendingCall): HtmlElement = p.pending match
-    case PendingView.Question(_) =>
+    case PendingView.User(UserAsk.Question(_)) =>
       row(
         Icon("MessageCircleQuestion", "size-3.5 shrink-0 text-muted"),
         span(cls := "shrink-0", "等你回答"),
         Ui.btn(Variant.Ghost, Size.Sm)(cls := "ml-auto shrink-0", "跳到提问", onClick --> (_ => scrollTo(CallAsks.anchor(p.call))))
       )
-    case PendingView.Approval(_) =>
+    case PendingView.User(UserAsk.Approval(_)) =>
       row(
         Icon("ShieldQuestion", "size-3.5 shrink-0 text-muted"),
         span(cls := "shrink-0", "等你批准"),

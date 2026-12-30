@@ -46,7 +46,7 @@ object ToolDetail:
   /** 参数与结果：按工具的展示方式画；可切到原文（`raw`：调用方要它在重画间保留时传进来）。 */
   def view(c: CallView, raw: Var[Boolean] = Var(false)): HtmlElement =
     val display = c.display
-    val result  = c.result
+    val result  = c.phase.outcome
     def rendered: Modifier[HtmlElement] = display match
       case Display.Terminal(Some(command)) =>
         terminal(Some(command), result.map(_.text), result.exists(_.isError))

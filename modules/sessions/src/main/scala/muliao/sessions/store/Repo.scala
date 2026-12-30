@@ -269,22 +269,21 @@ private[sessions] object Repo:
   def runsIn(states: List[RunState]): Read[List[RunRow]] =
     Sql.run(runs.filter(r => liftQuery(states).contains(r.state))).orInternal
 
-  /** 这些会话里没结束的运行（运行中或挂起）。 */
-  def activeRuns(ids: List[SessionId]): Read[List[RunRow]] =
-    Sql.run(runs.filter(r => liftQuery(ids).contains(r.sessionId) && liftQuery(RunState.activeOnes).contains(r.state))).orInternal
+  /** 这些会话各自最近的一次运行（没结束的运行只可能是最近一次：上一次结束了才开新的）。 */
+  def lastRuns(ids: List[SessionId]): Read[List[RunRow]] =
+    Sql.run(runs.filter(r => liftQuery(ids).contains(r.sessionId) && !runs.filter(n => n.sessionId == r.sessionId && sql"${n.id} > ${r.id}".asCondition).nonEmpty)).orInternal
 
+  /** 新开一次运行（准备中）。 */
   def insertRun(session: SessionId, at: Long): Tx[RunId] =
-    Sql.run(runs.insertValue(lift(RunRow(RunId.wrap(1L), session, RunState.Running, None, None, None, at, None))).returningGenerated(_.id)).orInternal
+    Sql.run(runs.insertValue(lift(RunRow(RunId.wrap(1L), session, RunState.Preparing, None, None, None, at, None))).returningGenerated(_.id)).orInternal
 
-  def setRunState(id: RunId, state: RunState, error: Option[String], finishedAt: Option[Long]): Tx[Unit] =
+  /** 写运行状态的各列（只由 RunTx.save 调用）。`retry_at` 不再使用，一律清空。 */
+  def setRun(id: RunId, state: RunState, error: Option[String], retryNote: Option[String], finishedAt: Option[Long]): Tx[Unit] =
     Sql.run(
       runs
         .filter(_.id == lift(id))
-        .update(_.state -> lift(state), _.error -> lift(error), _.finishedAt -> lift(finishedAt), _.retryAt -> None, _.retryNote -> None)
+        .update(_.state -> lift(state), _.error -> lift(error), _.finishedAt -> lift(finishedAt), _.retryAt -> None, _.retryNote -> lift(retryNote))
     ).unit.orInternal
-
-  def setRetry(id: RunId, at: Option[Long], note: Option[String]): Tx[Unit] =
-    Sql.run(runs.filter(_.id == lift(id)).update(_.retryAt -> lift(at), _.retryNote -> lift(note))).unit.orInternal
 
   // ---- 时间线 ----
 
@@ -346,6 +345,10 @@ private[sessions] object Repo:
 
   def openCalls(session: SessionId): Read[List[ToolCallRow]] =
     Sql.run(calls.filter(c => c.sessionId == lift(session) && c.state != lift(CallState.Done)).sortBy(c => (c.entryId, c.seq))).orInternal
+
+  /** 这些会话里还没有结果的调用。 */
+  def openCallsOf(ids: List[SessionId]): Read[List[ToolCallRow]] =
+    Sql.run(calls.filter(c => liftQuery(ids).contains(c.sessionId) && c.state != lift(CallState.Done)).sortBy(c => (c.entryId, c.seq))).orInternal
 
   /** 这些会话里挂起的调用。 */
   def suspendedCalls(ids: List[SessionId]): Read[List[ToolCallRow]] =

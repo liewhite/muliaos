@@ -15,35 +15,38 @@ object Timeline:
   def result(r: CallResult): ResultView =
     ResultView(r.text, r.content.collect { case StoredPart.Image(m, s) => ImageRef(m, s) }.toList, r.isError)
 
+  /** 挂起的调用在等谁：等用户的（提问、批准）与等 thread 的在类型上分开。 */
   def pending(p: Pause): PendingView = p match
     case Pause.AskUser(qs) =>
-      PendingView.Question(qs.map(q => QuestionView(q.question, q.header, q.options.map(o => OptionView(o.label, o.description)), q.multiSelect)))
-    case Pause.Approval(summary, _)    => PendingView.Approval(summary)
-    case Pause.AwaitThread(_, th, ag)  => PendingView.Agent(th, ag)
+      PendingView.User(UserAsk.Question(qs.map(q => QuestionView(q.question, q.header, q.options.map(o => OptionView(o.label, o.description)), q.multiSelect))))
+    case Pause.Approval(summary, _)   => PendingView.User(UserAsk.Approval(summary))
+    case Pause.AwaitThread(_, th, ag) => PendingView.Agent(th, ag)
 
-  def call(c: Call, display: Timeline.Shows): CallView =
-    CallView(
-      id = c.callId,
-      name = c.name,
-      args = c.args,
-      display = display(c.name, c.args),
-      state = c.status.state,
-      result = c.status.outcome.map(result),
-      pending = c.status.waitingOn.map(pending),
-      startedAt = c.status.started,
-      finishedAt = c.status.finished
-    )
+  /** 调用走到哪一步。`authorizing`：在等 passkey 授权的调用（执行中、命令还没开始）。 */
+  def phase(s: CallStatus, id: CallId, authorizing: Set[CallId]): CallPhase = s match
+    case CallStatus.Pending                       => CallPhase.Queued
+    case CallStatus.Running(t) if authorizing(id) => CallPhase.Authorizing(t)
+    case CallStatus.Running(t)                    => CallPhase.Running(t)
+    case CallStatus.Suspended(p, t)               => CallPhase.Suspended(pending(p), t)
+    case CallStatus.Approved(_, always, t)        => CallPhase.Approved(always, t)
+    case CallStatus.Done(r, started, finished)    => CallPhase.Done(result(r), started, finished)
 
-  /** 一段回复。工具调用有记录时带上状态与结果；还没落库的（正在生成）是待执行。 */
-  def part(p: ShownPart, calls: Map[CallId, Call], display: Timeline.Shows): PartView = p match
+  def call(c: Call, display: Timeline.Shows, authorizing: Set[CallId]): CallView =
+    CallView(c.callId, c.name, c.args, display(c.name, c.args), phase(c.status, c.callId, authorizing))
+
+  /** 一段回复。工具调用有记录时带上它的阶段；还没存下的（正在生成）是模型还在写参数。 */
+  def part(p: ShownPart, calls: Map[CallId, Call], display: Timeline.Shows, authorizing: Set[CallId]): PartView = p match
     case ReplyPart.Text(t, _) => PartView.Text(t)
     case ReplyPart.ToolCall(id, name, args, _) =>
       val cid = CallId.wrap(id)
-      PartView.Call(calls.get(cid).map(call(_, display)).getOrElse(CallView(cid, name, args, display(name, args), CallState.Pending, None, None, None, None)))
+      PartView.Call(calls.get(cid).fold(CallView(cid, name, args, display(name, args), CallPhase.Writing))(call(_, display, authorizing)))
+
+  /** 正在生成的回复的一段（还没有调用记录）。 */
+  def live(p: ShownPart, display: Timeline.Shows): PartView = part(p, Map.empty, display, Set.empty)
 
   def usage(u: muliao.models.llm.Usage): UsageView = UsageView(u.input, u.output, u.cacheRead, u.cacheWrite)
 
-  def items(entries: List[Entry], calls: Map[Long, List[Call]], uploads: Map[FileId, UploadRow], display: Timeline.Shows): List[TimelineItem] =
+  def items(entries: List[Entry], calls: Map[Long, List[Call]], uploads: Map[FileId, UploadRow], display: Timeline.Shows, authorizing: Set[CallId]): List[TimelineItem] =
     entries.map { e =>
       val view = e.body match
         case EntryBody.Context(t) => EntryView.Context(t)
@@ -51,7 +54,7 @@ object Timeline:
           EntryView.Letter(l.source.view, l.text, l.files.toList.flatMap(uploads.get).map(file), l.checkIn)
         case EntryBody.Reply(parts, model, u, _, interrupted) =>
           val byId = calls.getOrElse(e.id, Nil).map(c => c.callId -> c).toMap
-          EntryView.Reply(ShownPart.of(parts).toList.map(part(_, byId, display)), model, usage(u), interrupted)
+          EntryView.Reply(ShownPart.of(parts).toList.map(part(_, byId, display, authorizing)), model, usage(u), interrupted)
         case EntryBody.Compaction(s, _) => EntryView.Compaction(s)
         case EntryBody.Notice(k, t)     => EntryView.Notice(k, t)
       TimelineItem(e.id, e.run.map(_.value), e.startedAt, e.finishedAt, view)

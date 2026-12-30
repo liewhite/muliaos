@@ -8,7 +8,7 @@ import muliao.platform.db.{Database, Tx}
 import muliao.platform.events.ChangeBus
 import muliao.resources.{AgentHook, ResourcePaths, Resources}
 import muliao.resources.agents.Agents
-import muliao.resources.vault.Vault
+import muliao.resources.vault.{Grants, Vault}
 import muliao.sessions.store.*
 import zio.*
 
@@ -81,7 +81,7 @@ trait SessionConsole:
   def display: UIO[Timeline.Shows]
 
 object Sessions:
-  type Env = Database & ChangeBus & Files & LiveHub & Resources & Agents & Models & McpConnector & Vault & ResourcePaths & SessionSettings &
+  type Env = Database & ChangeBus & Files & LiveHub & Resources & Agents & Models & McpConnector & Vault & Grants & ResourcePaths & SessionSettings &
     GeneralSettings
 
   /** 按子领域装起本领域的各部分（各自是一个服务，依赖只朝下：底子 → 信箱 → 等待 → 委派 → 请求模型 → 驱动 / 控制 / 等待调度），
@@ -175,7 +175,8 @@ object Sessions:
                    }
         uploads <- db.read(Repo.uploadsOf(fileIds.distinct))
         d       <- display
-      yield Timeline.items(entries, calls, uploads.map(u => u.id -> u).toMap, d)
+        auth    <- workStates.authorizing(id)
+      yield Timeline.items(entries, calls, uploads.map(u => u.id -> u).toMap, d, auth.calls)
 
     def find(prefix: String): IO[AppError, SessionInfo] =
       val p = prefix.trim.toLowerCase
@@ -192,36 +193,41 @@ object Sessions:
         rows    <- db.read(Repo.touchedSince(agent, from))
         ids      = rows.map(_.id)
         msgs    <- db.read(Repo.messagesBetween(ids, from, to))
-        runs    <- db.read(Repo.runsBetween(ids, from, to))
+        runs    <- db.read(Repo.runsBetween(ids, from, to)).flatMap(Decode.runs)
         infos   <- ZIO.foreach(rows)(SessionInfo.decode).map(_.map(i => i.id -> i).toMap)
         letters <- ZIO.foreach(msgs.filter(_.kind == EntryKind.Letter))(m => Decode.entry(m).map(m -> _.body))
         states  <- workStates.states(ids)
       yield
-        val bySession = msgs.groupBy(_.sessionId)
-        val runsOf    = runs.groupBy(_.sessionId)
-        val failed    = runs.filter(r => r.state == RunState.Failed && r.finishedAt.exists(f => f >= from && f < to))
         def inRange(t: Long) = t >= from && t < to
+        val bySession = msgs.groupBy(_.sessionId)
+        val runsOf    = runs.groupBy(_.session)
+        val failed = runs.flatMap {
+          case Run(id, s, RunStatus.Failed(e, at), _) if inRange(at) => infos.get(s).map(i => RunFailure(s, i.agent, id, at, e))
+          case _                                                     => None
+        }
         val active = (bySession.keys ++ runsOf.keys).toList.distinct.flatMap { id =>
           infos.get(id).map { i =>
             val ms    = bySession.getOrElse(id, Nil)
             val rs    = runsOf.getOrElse(id, Nil)
-            val times = ms.map(_.startedAt) ++ rs.flatMap(r => (r.startedAt :: r.finishedAt.toList).filter(inRange))
-            ActiveSession(i.id, i.agent, i.origin, i.title, states.getOrElse(id, WorkState.Idle), ms.size, times.min, times.max, rs.size, rs.count(failed.contains))
+            val times = ms.map(_.startedAt) ++ rs.flatMap(r => (r.startedAt :: r.status.endedAt.toList).filter(inRange))
+            ActiveSession(i.id, i.agent, i.origin, i.title, states.getOrElse(id, WorkState.Idle), ms.size, times.min, times.max, rs.size, failed.count(_.session == id))
           }
         }
         val said = letters.collect { case (row, EntryBody.Mail(l)) if l.source == Source.User => row -> l.text }.flatMap { (row, text) =>
           infos.get(row.sessionId).map(i => UserSaid(row.sessionId, i.agent, row.startedAt, text))
         }
-        val failures = failed.flatMap(r => infos.get(r.sessionId).map(i => RunFailure(r.sessionId, i.agent, r.id, r.finishedAt.getOrElse(r.startedAt), r.error.getOrElse("（没有记下原因）"))))
-        SessionActivity(active.sortBy(_.first), said.sortBy(_.at), failures.sortBy(_.at))
+        SessionActivity(active.sortBy(_.first), said.sortBy(_.at), failed.sortBy(_.at))
     private def summaries(rows: List[SessionRow]): IO[AppError, List[SessionSummary]] =
+      workStates.statuses(rows.map(_.id)).flatMap(summarize(rows, _))
+
+    /** 列表的行：工作状态取自已算好的 `acts`（会话页的状态与页头用同一次判断）。 */
+    private def summarize(rows: List[SessionRow], acts: Map[SessionId, SessionStatus]): IO[AppError, List[SessionSummary]] =
       for
-        st     <- workStates.states(rows.map(_.id))
         unread <- ports.unread.flatMap(_.unread(rows.map(_.id)))
         ns     <- agents.names(rows.map(_.agentId))
         infos  <- ZIO.foreach(rows)(SessionInfo.decode)
       yield infos.map(i =>
-        SessionSummary(i.id, i.agent, ns(i.agent), i.title, i.origin, st.getOrElse(i.id, WorkState.Idle), unread(i.id), i.createdAt, i.updatedAt, i.model.map(_.toString))
+        SessionSummary(i.id, i.agent, ns(i.agent), i.title, i.origin, acts(i.id).work, unread(i.id), i.createdAt, i.updatedAt, i.model.map(_.toString))
       )
 
     def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int): IO[AppError, SessionPage] =
@@ -238,8 +244,8 @@ object Sessions:
     def detail(id: SessionId): IO[AppError, SessionDetail] =
       for
         row     <- db.read(Repo.session(id)).someOrFail(AppError.notFound(s"会话 ${id.value} 不存在（可能已删除）"))
-        summary <- summaries(List(row)).map(_.head)
-        run     <- db.read(Repo.lastRun(id))
+        acts    <- workStates.statuses(List(id))
+        summary <- summarize(List(row), acts).map(_.head)
         queued  <- db.read(Repo.queued(id))
         letters <- ZIO.foreach(queued)(q => Decode.letter(q.letter).map(Queued(q, _)))
         uploads <- db.read(Repo.uploadsOf(letters.flatMap(_.letter.files.toList).distinct)).map(_.map(u => u.id -> u).toMap)
@@ -251,7 +257,7 @@ object Sessions:
         used    <- db.read(Repo.usageOfSession(id))
       yield SessionDetail(
         summary = summary,
-        run = run.map(r => RunView(r.id.value, r.state, r.error, r.retryNote, r.startedAt, r.finishedAt)),
+        status = acts(id),
         queued = letters.map(q => QueuedView(q.row.id, q.letter.source.view, q.letter.text, q.letter.files.toList.flatMap(uploads.get).map(Timeline.file), q.letter.checkIn, q.row.createdAt)),
         waits = ws.map { w =>
           val target = w.ref match
@@ -276,10 +282,14 @@ object Sessions:
         calls <- ZIO.foreach(rows)(r => Decode.call(r).map(r.sessionId -> _))
         d     <- display
       yield calls
-        .collect { case (s, c @ Call(_, _, _, _, _, CallStatus.Suspended(p, at))) if p.waitsForUser => (s, c, at) }
-        .flatMap((s, c, at) => infos.get(s).map(i => at -> AwaitingCall(s, i.agent, c.entryId, Timeline.call(c, d))))
-        .sortBy(_._1)
-        .map(_._2)
+        .flatMap {
+          case (s, c @ Call(_, _, _, _, _, CallStatus.Suspended(p, at))) =>
+            Timeline.pending(p) match
+              case PendingView.User(ask)   => infos.get(s).map(i => AwaitingCall(s, i.agent, c.entryId, Timeline.call(c, d, Set.empty), ask, at))
+              case PendingView.Agent(_, _) => None
+          case _ => None
+        }
+        .sortBy(_.since)
 
     def usage(from: Long, to: Long): IO[AppError, List[UsageLine]] =
       for

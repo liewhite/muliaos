@@ -120,29 +120,37 @@ object SessionView:
         s"累计 输入 ${Format.tokens(d.usage.input)} · 输出 ${Format.tokens(d.usage.output)} · 缓存命中 ${Format.cacheHitPercent(d.usage.input, d.usage.cacheRead)}%")
     )
 
-  /** 最近一次运行没正常结束：在跑（暂时失败在退避重试时说明原因），或最终失败（可重试）。 */
-  private def runStatus(run: Option[RunView], onRetry: () => Unit): Option[HtmlElement] = run.flatMap { r =>
-    r.state match
-      case RunState.Failed =>
+  /** 会话在做什么（后端的判断）：准备中、运行中（暂时失败在退避重试时说明原因）转圈；最终失败给重试。
+    * 等用户、等别的不转圈：要用户做的事是上面的待办卡片，在等什么列在等待面板。
+    */
+  private def statusLine(s: SessionStatus, onRetry: () => Unit): Option[HtmlElement] =
+    def busy(text: String, note: Option[String]) =
+      div(
+        cls := "flex flex-col items-end gap-1 self-end text-xs text-muted",
+        div(cls := "flex items-center gap-2", Ui.spinner("spinner--sm"), text),
+        note.map(n => div(cls := "max-w-full break-all text-danger", s"上次错误：$n"))
+      )
+    s match
+      case SessionStatus.Failed(error, at) =>
         Some(
           div(
             cls := "flex flex-col gap-2 rounded-xl bg-danger-soft p-3 text-sm text-danger-soft-foreground",
-            div(s"运行失败了（${Format.time(r.finishedAt.getOrElse(r.startedAt))}）"),
-            pre(cls := Ui.CodeBlock, r.error.getOrElse("")),
+            div(s"运行失败了（${Format.time(at)}）"),
+            pre(cls := Ui.CodeBlock, error),
             div(cls := "text-xs", "如果是上下文过长，先点右上角「压缩」，完成后再重试。重试从失败的那一步继续。"),
             Ui.btn(Variant.Secondary, Size.Sm)(cls := "self-start", Icon("RotateCcw"), "重试", onClick --> (_ => onRetry()))
           )
         )
-      case RunState.Running =>
-        Some(
-          div(
-            cls := "flex flex-col items-end gap-1 self-end text-xs text-muted",
-            div(cls := "flex items-center gap-2", Ui.spinner("spinner--sm"), if r.retryNote.isDefined then "出错了，自动重试中…" else "运行中…"),
-            r.retryNote.map(n => div(cls := "max-w-full break-all text-danger", s"上次错误：$n"))
-          )
-        )
-      case _ => None
-  }
+      case SessionStatus.Preparing     => Some(busy("准备中…", None))
+      case SessionStatus.Running(None) => Some(busy("运行中…", None))
+      case SessionStatus.Running(note) => Some(busy("出错了，自动重试中…", note))
+      case SessionStatus.Idle | SessionStatus.NeedsUser | SessionStatus.Waiting => None
+
+  /** 排队的信为什么还没交给 agent：它在等别的事时要等那件事结束；在跑时下一步就交，不用说明。 */
+  private def queuedNote(s: SessionStatus): Option[HtmlElement] = s match
+    case SessionStatus.Waiting   => Some(div(cls := "self-end text-xs text-muted", "下面的消息在排队：等待中的事（见等待面板）结束后再交给它"))
+    case SessionStatus.NeedsUser => Some(div(cls := "self-end text-xs text-muted", "下面的消息在排队：等你处理完上面的授权后再交给它"))
+    case SessionStatus.Idle | SessionStatus.Failed(_, _) | SessionStatus.Preparing | SessionStatus.Running(_) => None
 
   def view(id: SessionId): HtmlElement =
     val bottom     = new FollowBottom
@@ -155,7 +163,9 @@ object SessionView:
     // 这个会话的实时事件：连上（含重连，第一次连上就是首拉）、连接被关（会话不存在等，拉一次好显示原因）与「库里变了」时重新拉取详情与时间线
     val frames  = Live.frames(SessionsApi.live)(id)
     val views   = frames.collect { case Frame.Data(v) => v }
-    val reloads = EventStream.merge(frames.collect { case Frame.Ready(_) | Frame.Closed => () }, views.filter(_ == LiveView.Changed).mapToUnit, Events.refreshNow.events)
+    // 会话的状态还看 vault 里在等 passkey 授权的请求，它们变了也重拉
+    val vaultChanged = Events.changes.filter(_ == Topic.Vault).mapToUnit
+    val reloads = EventStream.merge(frames.collect { case Frame.Ready(_) | Frame.Closed => () }, views.filter(_ == LiveView.Changed).mapToUnit, vaultChanged, Events.refreshNow.events)
     val detail   = Remote.triggered(reloads)(Http.call(SessionsApi.get)(id))
     val timeline = Remote.triggered(reloads)(Http.call(SessionsApi.timeline)(id))
     val live     = Var(LiveReply.empty)
@@ -189,11 +199,7 @@ object SessionView:
 
     val transcript = new TranscriptView((entry, call, a) => Http.call(SessionsApi.answer)(CallAnswer(id, entry, call, a)))
     val asks = SecretAsks.of(id)
-    val ctx = detail
-      .map(_.data)
-      .combineWith(asks.map(_.flatMap(_.purpose.origin.callId).toSet).distinct)
-      .map((d, waiting) => TranscriptCtx(id, d.flatMap(_.run).exists(_.state == RunState.Running), d.map(_.threads).getOrElse(Nil), waiting))
-      .distinct
+    val ctx = detail.map(d => TranscriptCtx(id, d.data.map(_.threads).getOrElse(Nil))).distinct
 
     val summary = detail.map(_.data.map(_.summary))
     val parent  = summary.map(_.flatMap(_.origin match
@@ -304,20 +310,20 @@ object SessionView:
           Ui.loading(timeline) { t =>
             div(
               cls := "flex flex-col gap-3",
-              transcript.view(t.combineWith(ctx).map((items, c) => transcript.keyed(items, c)), live = false, ctx),
+              transcript.view(t.combineWith(ctx).map((items, c) => transcript.keyed(items, c)), ctx),
               transcript.view(
                 live.signal.combineWith(ctx).map((r, c) =>
                   if r.covered then Nil
                   else transcript.keyed(List(TimelineItem(-1, None, 0, 0, EntryView.Reply(r.parts.toList, "", UsageView(0, 0, 0, 0), interrupted = false))), c, "live:")
                 ),
-                live = true,
                 ctx
               ),
               transcript.unlinkedThreads(t, ctx)
             )
           },
+          child.maybe <-- d.map(x => Option.when(x.queued.nonEmpty)(x.status)).distinct.map(_.flatMap(queuedNote)),
           div(cls := "flex flex-col gap-3", children <-- d.map(_.queued).splitSeq(_.id)(q => transcript.queued(q.now()))),
-          child.maybe <-- d.map(_.run).distinct.map(r => runStatus(r, () => action.fire(Http.call(SessionsApi.retry)(id)))),
+          child.maybe <-- d.map(_.status).distinct.map(s => statusLine(s, () => action.fire(Http.call(SessionsApi.retry)(id)))),
           // 正在跑的命令要用 passkey secret，在这里批准（#915）
           SecretAsks.forSession(asks),
           Waits.panel(d, action)

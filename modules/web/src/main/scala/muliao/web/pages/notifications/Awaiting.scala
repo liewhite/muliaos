@@ -20,7 +20,7 @@ object Awaiting:
       case Secret(a) => s"secret:${a.id.value}"
 
     def since: Long = this match
-      case Call(c)   => c.call.startedAt.getOrElse(0L)
+      case Call(c)   => c.since
       case Secret(a) => a.since
 
   private val calls = Remote(SessionsApi.awaiting)(())
@@ -40,9 +40,7 @@ object Awaiting:
 
   private def card(i: Item): HtmlElement = i match
     case Item.Call(c) =>
-      CallAsks
-        .card(c.call, Todo.Place.Away(c.agent, Some(c.session)), in => Http.call(SessionsApi.answer)(CallAnswer(c.session, c.entry, c.call.id, in)))
-        .getOrElse(div())
+      CallAsks.card(c.call, c.ask, c.since, Todo.Place.Away(c.agent, Some(c.session)), in => Http.call(SessionsApi.answer)(CallAnswer(c.session, c.entry, c.call.id, in)))
     case Item.Secret(a) => SecretAsks.card(a, SecretAsks.away(a))
 
   /** 有待办或有拉取问题时才出现。 */
