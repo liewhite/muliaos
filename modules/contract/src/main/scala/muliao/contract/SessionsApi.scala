@@ -23,8 +23,6 @@ object WorkState extends Labels[WorkState]("工作状态", WorkState.values)
 
 /** 运行的状态（库里存的标签；会话领域读成带数据的 RunStatus）。 */
 enum RunState(val label: String) extends Labeled:
-  /** 刚建好，在准备（读资源、连 MCP），还没写上下文、没取信 */
-  case Preparing extends RunState("preparing")
   case Running   extends RunState("running")
   /** 有工具调用挂起（等用户回答、批准，或等别的 agent 回答） */
   case Suspended extends RunState("suspended")
@@ -35,7 +33,7 @@ enum RunState(val label: String) extends Labeled:
 
   /** 还没结束（运行中或挂起）。 */
   def active: Boolean = this match
-    case Preparing | Running | Suspended => true
+    case Running | Suspended          => true
     case Finished | Failed | Stopped  => false
 
 object RunState extends Labels[RunState]("运行状态", RunState.values):
@@ -335,7 +333,7 @@ enum SessionStatus derives JsonCodec:
   case Idle
   /** 空闲，最近一次运行最终失败（可重试） */
   case Failed(error: String, at: Long)
-  /** 收到信了，在准备运行（读资源、连 MCP） */
+  /** 收到信了，在开运行（读资源、连 MCP） */
   case Preparing
   /** 在请求模型或执行工具；`retrying`：请求模型暂时失败、正在退避重试的原因 */
   case Running(retrying: Option[String])

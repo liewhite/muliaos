@@ -28,6 +28,9 @@ trait Grants:
   /** 等授权的请求与生效中的授权（不含明文）。 */
   def view: UIO[(List[SecretAsk], List[SecretGrant])]
 
+  /** 在等授权的请求各是谁发的（会话领域据此判断会话在等用户）。 */
+  def waiting: UIO[List[AskOrigin]]
+
   /** 答复一个请求；它已经没了（调用已结束或已答复）报 NotFound，答复与请求的种类不符报 Invalid。 */
   def answer(id: AskId, decision: AskDecision): IO[AppError, Unit]
 
@@ -126,6 +129,8 @@ object Grants:
           s.asks.toList.sortBy((id, w) => (w.since, id.value)).map((id, w) => SecretAsk(id, w.slot.agent, w.slot.key, w.need.want, w.purpose, w.since, w.box))
         val grants = s.grants.toList.sortBy((k, _) => (k.agent.value, k.key)).map((k, g) => SecretGrant(k.agent, k.key, g.until))
         (asks, grants)
+
+    def waiting: UIO[List[AskOrigin]] = state.get.map(_.asks.values.map(_.purpose.origin).toList)
 
     def answer(id: AskId, decision: AskDecision): IO[AppError, Unit] =
       for

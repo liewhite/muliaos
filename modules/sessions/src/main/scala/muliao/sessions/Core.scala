@@ -192,16 +192,13 @@ private[sessions] final case class States(db: Database, slots: Slots, grants: Gr
         queued  <- db.read(Repo.queuedCounts(ids))
         waiting <- db.read(Repo.waitCounts(ids))
         driving <- slots.busy
-        asks    <- asking
+        asks    <- grants.waiting
       yield ids.map { id =>
         id -> Plan.status(Facts(last.get(id), open.getOrElse(id, Nil), queued.contains(id), waiting.contains(id), driving(id), authorizingOf(asks, id)))
       }.toMap
 
   /** 这个会话在等 passkey 授权的请求（时间线据此把调用标成等你授权）。 */
-  def authorizing(id: SessionId): UIO[Authorizing] = asking.map(authorizingOf(_, id))
-
-  /** vault 里在等授权的请求是谁发的。 */
-  private def asking: UIO[List[AskOrigin]] = grants.view.map(_._1.map(_.purpose.origin))
+  def authorizing(id: SessionId): UIO[Authorizing] = grants.waiting.map(authorizingOf(_, id))
 
   private def authorizingOf(asks: List[AskOrigin], id: SessionId): Authorizing =
     Authorizing(session = asks.contains(AskOrigin.Session(id)), calls = asks.collect { case AskOrigin.Call(`id`, c) => c }.toSet)

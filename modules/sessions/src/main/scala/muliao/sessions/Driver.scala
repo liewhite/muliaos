@@ -86,8 +86,7 @@ private[sessions] final class Driver(
         _ <- Plan.next(last.flatMap(_.active), open, queued) match
                case Next.Rest       => settleIfDone(id)
                case Next.Pause(r)   => suspend(id, r)
-               case Next.Start      => begin(id) *> loop
-               case Next.Prepare(r) => prepare(id, r, kit) *> loop
+               case Next.Start      => begin(id, kit) *> loop
                case Next.Request(r) =>
                  (resume(id, r) *> kit.flatMap(k => request(k, r.id, slot))).catchAll(e => failRun(id, r.id, e.message)) *> loop
                case Next.Execute(r, cs) =>
@@ -97,22 +96,20 @@ private[sessions] final class Driver(
 
   // ---- 开运行 ----
 
-  /** 开一次新运行：只建运行（准备中）并通知页面，准备是下一步（[[prepare]]），所以发信后马上看得到在处理。 */
-  private def begin(id: SessionId): IO[AppError, Unit] =
-    now.flatMap(t => db.write(Repo.insertRun(id, t) *> touched(id, t)))
-
-  /** 准备运行（读资源、连 MCP），再在一个事务里写本次运行上下文、取进排队的信（准备期间来的也一起）、改成运行中。
-    * 准备失败（如 agent 归档了）照样写上下文（说明没能开始）、取进信，再把这次运行记成最终失败：信不留在队里，也就不会反复开新运行。
+  /** 开一次新运行：准备（读资源、连 MCP，事务外），再在一个事务里建运行、写本次运行上下文、取进排队的信（准备期间来的也一起）。
+    * 准备期间页面显示准备中（有排队的信、没有运行，见 [[Plan.status]]）。准备失败（如 agent 归档了）照样写上下文（说明没能开始）、取进信，
+    * 并在同一事务里记成最终失败：信不留在队里，也就不会反复开新运行。
     */
-  private def prepare(id: SessionId, run: ActiveRun, kit: ZIO[Scope, AppError, Kit]): ZIO[Scope, AppError, Unit] =
+  private def begin(id: SessionId, kit: ZIO[Scope, AppError, Kit]): ZIO[Scope, AppError, Unit] =
     kit.either.flatMap { k =>
       for
         admins <- resources.admins.map(_.map(_.value)).orElseSucceed(Nil)
         t      <- now
         _ <- db.write(
                for
-                 ctxId   <- Repo.insertEntry(EntryRow(0L, id, Some(run.id), EntryKind.Context, "", "", t, t))
-                 letters <- mailbox.takeMail(id, run.id, t)
+                 run     <- Repo.insertRun(id, t)
+                 ctxId   <- Repo.insertEntry(EntryRow(0L, id, Some(run), EntryKind.Context, "", "", t, t))
+                 letters <- mailbox.takeMail(id, run, t)
                  i       <- infoTx(id)
                  names    = letters.collect { case Letter(Source.Delegation(from, agent), _, _, Some(ReplyTo.Delegation(d)), _) => d -> s"${agent.value}，会话 ${from.value}" }.toMap
                  text     = k.fold(
@@ -120,7 +117,7 @@ private[sessions] final class Driver(
                               kit => Prompt.runContext(Instant.ofEpochMilli(t), zone, Prompt.replyNote(i.pendingReply, names), ResourcePrompt.notices(kit.res, admins), kit.mcpProblems)
                             )
                  _ <- Repo.updateEntryBody(ctxId, EntryBody.Context(text).encode, "", t)
-                 _ <- k.fold(e => failTx(i, run.id, e.message, t), _ => RunTx.save(run.id, RunStatus.Running(None)) *> touched(id, t))
+                 _ <- k.fold(e => failTx(i, run, e.message, t), _ => touched(id, t))
                yield ()
              )
       yield ()

@@ -51,7 +51,6 @@ private[sessions] object Decode:
   def run(r: RunRow): IO[AppError, Run] =
     def need[A](v: Option[A]) = ZIO.fromOption(v).orElseFail(AppError.Internal(s"库里的运行 ${r.id.value} 状态不完整（${r.state.label}）"))
     val status: IO[AppError, RunStatus] = r.state match
-      case RunState.Preparing => ZIO.succeed(RunStatus.Preparing)
       case RunState.Running   => ZIO.succeed(RunStatus.Running(r.retryNote))
       case RunState.Suspended => ZIO.succeed(RunStatus.Suspended)
       case RunState.Finished  => need(r.finishedAt).map(RunStatus.Finished(_))

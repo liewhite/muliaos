@@ -118,7 +118,7 @@ object ToolSpecSpec extends ZIOSpecDefault:
         many    <- PicksDef((in, _) => ZIO.succeed(ToolOutcome.text(in.states.map(_.label).mkString(",")))).invoke(parse("""{"states":"[\"finished\",\"failed\"]"}"""), ctx)
       yield assertTrue(
         many == ToolOutcome.text("finished,failed"),
-        field("state") == parse("""{"type":"string","enum":["preparing","running","suspended","finished","failed","stopped"],"default":"running"}"""),
+        field("state") == parse("""{"type":"string","enum":["running","suspended","finished","failed","stopped"],"default":"running"}"""),
         field("job") == parse("""{"type":"integer"}"""),
         ok == ToolOutcome.text("finished:3"),
         badCase.isLeft,

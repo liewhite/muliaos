@@ -25,11 +25,11 @@ private[sessions] object CallTx:
 private[sessions] object RunTx:
   def save(id: RunId, s: RunStatus): Tx[Unit] =
     s match
-      case RunStatus.Preparing | RunStatus.Suspended => Repo.setRun(id, s.state, None, None, None)
-      case RunStatus.Running(note)                   => Repo.setRun(id, s.state, None, note, None)
-      case RunStatus.Finished(t)                     => Repo.setRun(id, s.state, None, None, Some(t))
-      case RunStatus.Failed(e, t)                    => Repo.setRun(id, s.state, Some(e), None, Some(t))
-      case RunStatus.Stopped(t)                      => Repo.setRun(id, s.state, None, None, Some(t))
+      case RunStatus.Suspended     => Repo.setRun(id, s.state, None, None, None)
+      case RunStatus.Running(note) => Repo.setRun(id, s.state, None, note, None)
+      case RunStatus.Finished(t)   => Repo.setRun(id, s.state, None, None, Some(t))
+      case RunStatus.Failed(e, t)  => Repo.setRun(id, s.state, Some(e), None, Some(t))
+      case RunStatus.Stopped(t)    => Repo.setRun(id, s.state, None, None, Some(t))
 
 /** 执行一条回复里的工具调用：`Ordered` 的工具与其他调用保持先后顺序，相邻的 `Concurrent` 调用并发执行；每个调用开始与结束都落库。 */
 private[sessions] final case class CallRunner(kernel: Kernel, files: Files, delegations: Delegations):
