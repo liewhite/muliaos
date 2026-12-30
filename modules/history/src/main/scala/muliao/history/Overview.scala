@@ -105,7 +105,7 @@ object OverviewText:
     val groups = ss.groupBy(key)
     ss.map(key).distinct.map(k => (groups(k).head, groups(k).tail))
 
-  /** 会话是怎么开的。 */
+  /** 会话的来源（怎么开的；issue 会话换下后注明）。 */
   def origin(o: Origin): String = o match
     case Origin.User             => "用户新建"
     case Origin.Trigger(n)       => s"触发器 ${n.value}"

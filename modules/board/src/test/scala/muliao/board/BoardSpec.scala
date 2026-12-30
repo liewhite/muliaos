@@ -396,9 +396,15 @@ object BoardSpec extends ZIOSpecDefault:
           _       <- b.start(iid(2))
           new2    <- eventually("开始时开出新会话")(sessionOf(2, bob))(_.isDefined).map(_.get)
           ls2     <- settled(2, bob, 1)
-          // 用户仍能续写换下的会话
+          // 用户仍能续写换下的会话；它回答完不触发请表态，时间线也不多动态
+          lsBefore <- letters(1, bob)
+          evBefore <- detail(1).map(_.events.size)
           _       <- ss.deliver(Address.To(old1), Letter(Source.User, "旧会话还在吗"))
           _       <- eventually("旧会话回答了")(timeline(old1))(_.count(_.kind == "reply") > oldTl.count(_.kind == "reply"))
+          _       <- idle(old1)
+          _       <- Clock.sleep(300.millis)
+          lsAfter <- letters(1, bob)
+          evAfter <- detail(1).map(_.events.size)
         yield assertTrue(
           new1 != old1,
           o1 == Origin.ReplacedIssue(iid(1)),
@@ -412,7 +418,9 @@ object BoardSpec extends ZIOSpecDefault:
           busy.left.exists(_.message.contains("先叫停再换")),
           none2.isEmpty,
           new2 != old2,
-          ls2.head.contains("用户 点了开始")
+          ls2.head.contains("用户 点了开始"),
+          lsAfter == lsBefore,
+          evAfter == evBefore
         )
       ))
     },

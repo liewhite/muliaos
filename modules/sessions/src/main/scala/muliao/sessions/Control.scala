@@ -172,8 +172,9 @@ private[sessions] final case class Control(
   def compactNow(id: SessionId): IO[AppError, Boolean] =
     for
       _    <- states.requireIdle(id, "等它空闲再做")
-      _    <- slots.reserve(id)
-      done <- ZIO.scoped(requests.prepareKit(id).flatMap(k => compaction.compact(k, None))).ensuring(slots.release(id) *> ringIfMail(id).ignore)
+      done <- ZIO.acquireReleaseWith(slots.reserve(id))(_ => slots.release(id) *> ringIfMail(id).ignore)(_ =>
+                ZIO.scoped(requests.prepareKit(id).flatMap(k => compaction.compact(k, None)))
+              )
     yield done
 
   // ---- 换下 issue 会话 ----
@@ -187,17 +188,20 @@ private[sessions] final case class Control(
     for
       row <- db.read(Repo.issueSession(agent, issue)).someOrFail(AppError.notFound(s"这个 agent 没有处理 #${issue.value} 的会话"))
       _   <- states.requireIdle(row.id, doing)
-      _   <- slots.reserve(row.id)
-      out <- db.write(
-               for
-                 cur <- Repo.issueSession(agent, issue)
-                 _   <- ZIO.fail(AppError.conflict(s"处理 #${issue.value} 的会话刚变了（换下或删除），刷新后再看")).unless(cur.exists(_.id == row.id))
-                 _   <- states.requireIdleIn(row.id, doing)
-                 t   <- kernel.now
-                 _   <- Repo.markReplaced(row.id) *> touched(row.id, t)
-                 a   <- after(row.id)
-               yield a
-             ).ensuring(slots.release(row.id) *> ringIfMail(row.id).ignore)
+      // 它开出的 thread 也要空闲：换下后叫停 issue 只停处理它的会话，挂在旧会话下的 thread 就停不到了
+      _   <- ZIO.fail(AppError.conflict(s"它开出的 thread 还在跑或在等，$doing")).whenZIO(busy(row.id))
+      out <- ZIO.acquireReleaseWith(slots.reserve(row.id))(_ => slots.release(row.id) *> ringIfMail(row.id).ignore) { _ =>
+               db.write(
+                 for
+                   cur <- Repo.issueSession(agent, issue)
+                   _   <- ZIO.fail(AppError.conflict(s"处理 #${issue.value} 的会话刚变了（换下或删除），刷新后再看")).unless(cur.exists(_.id == row.id))
+                   _   <- states.requireIdleIn(row.id, doing)
+                   t   <- kernel.now
+                   _   <- Repo.markReplaced(row.id) *> touched(row.id, t)
+                   a   <- after(row.id)
+                 yield a
+               )
+             }
     yield out
 
   // ---- 删除 ----
