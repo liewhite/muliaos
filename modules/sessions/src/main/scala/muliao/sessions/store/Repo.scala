@@ -273,6 +273,7 @@ private[sessions] object Repo:
   def lastRuns(ids: List[SessionId]): Read[List[RunRow]] =
     Sql.run(runs.filter(r => liftQuery(ids).contains(r.sessionId) && !runs.filter(n => n.sessionId == r.sessionId && sql"${n.id} > ${r.id}".asCondition).nonEmpty)).orInternal
 
+  /** 新运行直接是运行中（准备在建运行之前做完），之后状态只经 RunTx.save 改。 */
   def insertRun(session: SessionId, at: Long): Tx[RunId] =
     Sql.run(runs.insertValue(lift(RunRow(RunId.wrap(1L), session, RunState.Running, None, None, None, at, None))).returningGenerated(_.id)).orInternal
 
