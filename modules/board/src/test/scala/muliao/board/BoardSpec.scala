@@ -475,7 +475,7 @@ object BoardSpec extends ZIOSpecDefault:
           bob   <- agent("bob")
           b     <- board
           fs    <- ZIO.service[Files]
-          shot  <- fs.upload("shot.png", "image/png", Chunk.fromArray("not-a-real-png".getBytes))
+          shot  <- fs.upload("shot.png", "image/png", Files.Content.Bytes(Chunk.fromArray("not-a-real-png".getBytes)))
           _     <- b.create(By.user, List(draft("看图", alice, assignee = Some(bob))))
           _     <- settled(1, bob, 1)
           empty <- b.comment(By.user, iid(1), "  ").either
@@ -520,7 +520,7 @@ object BoardSpec extends ZIOSpecDefault:
           bus  <- ZIO.service[ChangeBus]
           set   = ServerSettings(port = 0, password = "pw", cookieSecret = "s" * 32)
           auth <- Auth.layer.build.map(_.get[Auth]).provideSomeLayer[Scope](ZLayer.succeed(set))
-          port <- HttpServer.serve(set, auth, bus, BoardHttp(b).routes).orDie
+          port <- HttpServer.serve(set, auth, bus, BoardHttp(b).routes, 1L << 20).orDie
           c     = muliao.sessions.SessionsHttpSpec.Client(s"http://127.0.0.1:$port")
           call  = (m: String, p: String, body: Option[String]) => c.call(m, p, body).orDie
           _    <- call("POST", "/api/auth/login", Some("""{"password":"pw"}"""))

@@ -26,7 +26,7 @@ object HttpServerSpec extends ZIOSpecDefault:
     for
       a    <- auth()
       bus  <- ChangeBus.layer.build.map(_.get[ChangeBus])
-      port <- HttpServer.serve(settings, a, bus, Nil)
+      port <- HttpServer.serve(settings, a, bus, Nil, 1L << 20)
     yield (s"http://127.0.0.1:$port", bus)
 
   def call(req: Request): ZIO[OutboundHttp, Nothing, Either[AppError, Response]] =
@@ -153,21 +153,23 @@ object HttpServerSpec extends ZIOSpecDefault:
         )
       }
     },
-    test("附件级的请求体（5MB）收下（zio-http 默认只收约 100KB）") {
+    test("请求体上限由调用方给：正好等于上限（5MB，zio-http 默认只收约 100KB）收下，多一个字节 413") {
       import sttp.tapir.ztapir.{byteArrayBody, stringBody, stringToPath, RichZEndpoint}
       val size  = muliao.contract.Api.base.post.in("size").in(byteArrayBody).out(stringBody)
       val route = Route.unsecured(size.zServerLogic[Any](b => ZIO.succeed(b.length.toString)))
+      val limit = 5 * 1024 * 1024
       def post(base: String, n: Int) =
         call(Request.post(URL.decode(base + "/api/size").toOption.get, Body.fromArray(new Array[Byte](n))))
       ZIO.scoped {
         for
           a    <- auth()
           bus  <- ChangeBus.layer.build.map(_.get[ChangeBus])
-          port <- HttpServer.serve(settings, a, bus, List(route))
+          port <- HttpServer.serve(settings, a, bus, List(route), limit.toLong)
           base  = s"http://127.0.0.1:$port"
-          big  <- post(base, 5 * 1024 * 1024)
-          got  <- ZIO.foreach(big.toOption)(_.body.asString).orDie
-        yield assertTrue(got.contains((5 * 1024 * 1024).toString))
+          fit  <- post(base, limit)
+          got  <- ZIO.foreach(fit.toOption)(_.body.asString).orDie
+          over <- post(base, limit + 1)
+        yield assertTrue(got.contains(limit.toString), over.left.toOption.contains(AppError.External("HTTP 413")))
       }
     },
     test("接口描述包含平台接口") {

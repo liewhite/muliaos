@@ -89,7 +89,7 @@ Text the model writes between tool calls is shown as usual.
 | `compaction_threshold_tokens` | `700000` | Compact the context when the previous request's input exceeded this many tokens |
 | `keep_recent_steps` | `6` | Model replies kept verbatim after compaction |
 | `tool_output_limit` | `100000` | Maximum characters of one tool result; longer output is truncated with a note |
-| `upload_max_bytes` | `52428800` (50 MB) | Maximum size of one uploaded file |
+| `upload_max_bytes` | `52428800` (50 MB) | Maximum size of one attachment: browser uploads and files agents send with share_file or issue comments all use it (also the HTTP request body limit) |
 
 ## `[resources]`
 

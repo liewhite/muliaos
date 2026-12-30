@@ -81,7 +81,7 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
       SessionsApi.read.secured(console.markRead),
       SessionsApi.delete.secured(console.delete),
       SessionsApi.answer.secured(answer),
-      SessionsApi.upload.secured(u => files.upload(u.name, u.mediaType, Chunk.fromArray(u.bytes)).map(Timeline.file)),
+      SessionsApi.upload.secured(u => files.upload(u.name, u.mediaType, Files.Content.Bytes(Chunk.fromArray(u.bytes))).map(Timeline.file)),
       SessionsApi.download.secured((id, range) => download(id, range)),
       SessionsApi.blob.secured((sha, range) => blob(sha, range)),
       SessionsApi.usage.secured(r => console.usage(r.from, r.to))

@@ -63,7 +63,7 @@ object Assembly:
 
   type Services = Database & ChangeBus & Auth & ToolCatalog & AssetStore & AccessEditor & AssetGuard & ModelCheck & Agents & Resources & Grants & Vault &
     ResourcePaths & AgentExec & Models & Optional & Files & Sessions & SessionConsole & Workspace.Services & Notifications & Board & History & Triggers &
-    ServerSettings & GeneralSettings
+    ServerSettings & GeneralSettings & SessionSettings
 
   /** 装配全部领域。`models`：模型接入（测试里换成假模型）。 */
   def layer(cfg: AppConfig, models: ZLayer[ModelSettings & OutboundHttp, AppError, Models] = Models.layer): ZLayer[Any, AppError, Services] =
@@ -148,7 +148,7 @@ object Assembly:
     for
       env  <- ZIO.environment[Services]
       port <- HttpServer
-                .serve(env.get[ServerSettings], env.get[Auth], env.get[ChangeBus], routes(env))
+                .serve(env.get[ServerSettings], env.get[Auth], env.get[ChangeBus], routes(env), env.get[SessionSettings].uploadMaxBytes)
                 .mapError(e => AppError.internal(s"HTTP 服务起不来：${e.getMessage}", e))
     yield port
 

@@ -138,7 +138,7 @@ private[sessions] final case class CallRunner(kernel: Kernel, files: Files, dele
         case ToolContent.Text(t) if t.length > limit =>
           ZIO.succeed(StoredPart.Text(t.take(limit) + s"\n[输出超过 $limit 个字符，后面 ${t.length - limit} 个截掉了；需要的话分段取。]"))
         case ToolContent.Text(t)     => ZIO.succeed(StoredPart.Text(t))
-        case ToolContent.Image(m, b) => files.put(b).map(StoredPart.Image(m, _))
+        case ToolContent.Image(m, b) => files.put(Files.Content.Bytes(b)).map(StoredPart.Image(m, _))
       }
       .map(CallResult(_, isError = false))
 

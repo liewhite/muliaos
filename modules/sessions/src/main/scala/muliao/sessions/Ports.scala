@@ -15,7 +15,7 @@ import java.nio.file.Path
   * @param compactionThresholdTokens 上一次请求的输入超过这么多 token 就压缩上下文
   * @param keepRecentSteps           压缩时保留最近几步（模型回复）原文
   * @param toolOutputLimit           一次工具结果的文字最多多少字符，超出截断并说明
-  * @param uploadMaxBytes            上传一个文件最多多少字节
+  * @param uploadMaxBytes            一个附件最多多少字节（界面上传、agent 发文件都按它；HTTP 请求体上限也取它）
   */
 @jsonMemberNames(SnakeCase)
 final case class SessionSettings(

@@ -29,8 +29,8 @@ trait FileAccess:
   /** 读一个文件。 */
   def load(agent: AgentId, run: Option[RunId], path: Path): IO[AppError, FileContent]
 
-  /** 只取字节（分享文件）。 */
-  def bytes(agent: AgentId, path: Path): IO[AppError, Array[Byte]]
+  /** 查过读权限、是个文件，给出它的真实路径，不读内容（发附件由附件库边读边存，多大以内由附件库定，不套读文件的上限）。 */
+  def file(agent: AgentId, path: Path): IO[AppError, Path]
 
   /** 写一组文件：先全部检查（权限、资源文件的校验），都通过才写；返回各文件实际写入的内容（资源文件可能被规整）。 */
   def store(agent: AgentId, run: RunId, files: List[FileWrite], mode: WriteMode): IO[AppError, List[String]]
@@ -75,28 +75,32 @@ object FileAccess:
              )
       yield real
 
-    private def readBytes(real: RealPath, shown: Path): IO[AppError, Array[Byte]] =
+    def file(agent: AgentId, shown: Path): IO[AppError, Path] =
+      readable(agent, shown).flatMap { real =>
+        blocking(s"读 $shown 失败") {
+          val p = real.path
+          if !Files.exists(p) then Left(s"$shown 不存在")
+          else if Files.isDirectory(p) then Left(s"$shown 是目录，不是文件（列目录用 run_shell 的 ls）")
+          else Right(p)
+        }.flatMap(ZIO.fromEither(_).mapError(AppError.invalid))
+      }
+
+    private def readBytes(p: Path, shown: Path): IO[AppError, Array[Byte]] =
       blocking(s"读 $shown 失败") {
-        val p = real.path
-        if !Files.exists(p) then Left(s"$shown 不存在")
-        else if Files.isDirectory(p) then Left(s"$shown 是目录，不是文件（列目录用 run_shell 的 ls）")
-        else if Files.size(p) > MaxBytes then Left(s"$shown 有 ${Files.size(p) / 1024 / 1024} MB，太大了：用 run_shell 的 head、tail、rg 看需要的部分")
+        if Files.size(p) > MaxBytes then Left(s"$shown 有 ${Files.size(p) / 1024 / 1024} MB，太大了：用 run_shell 的 head、tail、rg 看需要的部分")
         else Right(Files.readAllBytes(p))
       }.flatMap(ZIO.fromEither(_).mapError(AppError.invalid))
 
     /** 读过的文本文件都记下指纹（只有资源文件的整体覆盖会用到；记全部省得在这里再判一次是不是资源文件）。 */
     def load(agent: AgentId, run: Option[RunId], path: Path): IO[AppError, FileContent] =
       for
-        real   <- readable(agent, path)
+        real   <- file(agent, path)
         bytes  <- readBytes(real, path)
         content = FileContent.of(bytes)
         _ <- (run, content) match
-               case (Some(r), FileContent.Text(t)) => remember(r, real.path, FileFingerprint.of(t))
+               case (Some(r), FileContent.Text(t)) => remember(r, real, FileFingerprint.of(t))
                case _                              => ZIO.unit
       yield content
-
-    def bytes(agent: AgentId, path: Path): IO[AppError, Array[Byte]] =
-      readable(agent, path).flatMap(readBytes(_, path))
 
     private def remember(run: RunId, path: Path, fp: FileFingerprint): UIO[Unit] =
       ledger.update { m =>

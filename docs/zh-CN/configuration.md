@@ -87,7 +87,7 @@ muliao 没有思考设置：请求里不带思考参数，各模型按自己的�
 | `compaction_threshold_tokens` | `700000` | 上一次请求的输入超过这么多 token 就压缩上下文 |
 | `keep_recent_steps` | `6` | 压缩后保留原文的最近几步（模型回复） |
 | `tool_output_limit` | `100000` | 一次工具结果最多多少字符，超出截断并说明 |
-| `upload_max_bytes` | `52428800`（50 MB） | 上传一个文件最多多少字节 |
+| `upload_max_bytes` | `52428800`（50 MB） | 一个附件最多多少字节：界面上传、agent 用 share_file 或 issue 评论发的文件都按它（HTTP 请求体上限也取它） |
 
 ## `[resources]`
 
