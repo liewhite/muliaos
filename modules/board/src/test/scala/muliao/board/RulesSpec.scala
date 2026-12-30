@@ -55,7 +55,10 @@ object RulesSpec extends ZIOSpecDefault:
         Rules.recipients(h(backlog), backlog, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty,
         // 带留言的叫停投给指派的 agent，不带留言的不投
         Rules.recipients(h(backlog), backlog, By(Actor.Agent(carol, None)), List(Activity.Stopped, Activity.Commented("收尾")), Nil) == List(bob),
-        Rules.recipients(h(backlog), backlog, By(Actor.Agent(carol, None)), List(Activity.Stopped), Nil).isEmpty
+        Rules.recipients(h(backlog), backlog, By(Actor.Agent(carol, None)), List(Activity.Stopped), Nil).isEmpty,
+        // 用户带留言叫停：留言也是用户的评论，照常回到 returnTo，与投给指派的 agent 合并
+        Rules.recipients(h(toUser), toUser, By.user, List(Activity.Stopped, Activity.Commented("收尾")), handed) == List(bob),
+        Rules.recipients(h(backlog), backlog, By.user, List(Activity.Stopped, Activity.Commented("收尾")), Nil) == List(bob, carol)
       )
     },
     test("停滞：该有人处理、会话空闲或还没有") {

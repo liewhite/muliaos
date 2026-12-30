@@ -15,10 +15,10 @@ object Rules:
 
   /** 现在由谁处理：已结束的不管指派；指派给 agent 且 in_progress 时，上游都结束了就是它在处理，否则在等上游。 */
   def handling(i: Issue, statusOf: IssueId => Option[IssueStatus]): Handling =
-    i.assignee match
-      case _ if i.status.finished => Handling.Closed(i.status)
-      case None                   => Handling.Unassigned
-      case Some(Assignee.User)    => Handling.WithUser
+    if i.status.finished then Handling.Closed(i.status)
+    else i.assignee match
+      case None                => Handling.Unassigned
+      case Some(Assignee.User) => Handling.WithUser
       case Some(Assignee.Agent(a)) =>
         if i.status != IssueStatus.InProgress then Handling.Parked(a, i.status)
         else
@@ -40,9 +40,10 @@ object Rules:
     }
     h.worker match
       case Some(a) => if by.isOwnWork(a, i.id) then Nil else List(a)
-      case None if commented && activities.contains(Activity.Stopped) => i.assignedAgent.toList
-      case None if commented && by.actor == Actor.User                => returnTo(i, history).toList
-      case None                                                       => Nil
+      case None =>
+        val toAssignee = Option.when(commented && activities.contains(Activity.Stopped))(i.assignedAgent).flatten
+        val toReturn   = Option.when(commented && by.actor == Actor.User)(returnTo(i, history)).flatten
+        (toAssignee.toList ++ toReturn).distinct
 
   /** 按补丁改，得到改后的 issue 与每个字段一条动态（没变的字段不记）。 */
   def diff(i: Issue, p: Patch): (Issue, List[Activity]) =
