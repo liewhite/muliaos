@@ -45,6 +45,8 @@ object By:
 enum Activity derives JsonCodec:
   case Created(files: List[FileId] = Nil)
   case Commented(text: String, files: List[FileId] = Nil)
+  /** agent 把 issue 交给用户，连同要他做什么（就是推给用户的通知正文）。执行者就是交接的 agent，用户的话回到它（[[Rules.returnTo]]）。 */
+  case HandedOver(note: String)
   case StatusChanged(from: IssueStatus, to: IssueStatus)
   case AssigneeChanged(from: Option[Assignee], to: Option[Assignee])
   case PriorityChanged(from: Priority, to: Priority)

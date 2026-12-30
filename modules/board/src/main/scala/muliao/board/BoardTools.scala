@@ -159,7 +159,7 @@ object BoardTools:
 
   val IssueStopDef = ToolDef[RunContext, StopIn](
     "issue_stop",
-    "叫停处理某 issue 的全部会话（不管现在指派给谁；像用户点停止：当前运行结束、排队的消息丢弃、它们开的 thread 一并停下），再把 issue 改成 status。message 记成你的评论并投给指派的 agent 处理它的会话（指派给用户时不投，而是作为通知正文推给用户，这时改到 backlog/blocked 必填），它会再跑一次照此收尾或改方向。用来叫停已不需要的工作；只改状态不会停下正在跑的会话。不能在这个 issue 自己的会话里用（那里用 issue_update）。",
+    "叫停处理某 issue 的全部会话（不管现在指派给谁；像用户点停止：当前运行结束、排队的消息丢弃、它们开的 thread 一并停下），再把 issue 改成 status。message 记成你的评论并投给指派的 agent 处理它的会话（指派给用户时不投，而是作为通知正文推给用户，这时只要状态变了、又不是 cancelled 就必填），它会再跑一次照此收尾或改方向。用来叫停已不需要的工作；只改状态不会停下正在跑的会话。不能在这个 issue 自己的会话里用（那里用 issue_update）。",
     Access.Write,
     Scheduling.Ordered
   )

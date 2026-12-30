@@ -9,9 +9,6 @@ import java.time.format.DateTimeFormatter
 /** 看板的规则，都是纯函数：谁在处理、投给谁、停滞、改动成哪些动态、交给用户、用户的话回到谁、依赖成环。 */
 object Rules:
 
-  /** 交给用户的通知：标题说要他做什么，正文是这次交接自己带来的说明。 */
-  final case class Handover(issue: IssueId, title: String, body: String)
-
   /** 还没结束的上游。`statusOf` 缺的（理论上不会：删 issue 时一并去掉依赖）当作已结束。 */
   def waitingOn(i: Issue, statusOf: IssueId => Option[IssueStatus]): List[IssueId] =
     i.dependsOn.filter(d => statusOf(d).exists(!_.finished))
@@ -61,28 +58,31 @@ object Rules:
     ).flatten
     (after, activities)
 
-  /** 这次改动（`before` 为 None 是新建）是不是把 issue 交给了用户：不是用户自己改的、改后指派给用户且没结束，并且指派或状态变了。
-    * 交给用户就要带说明 `note`（要他做什么），它原样是通知正文：是交接却没带为 Left，不是交接为 Right(None)。
+  /** 这次改动（`before` 为 None 是新建）带的说明 `said` 记成哪条动态：把 issue 交给了用户（不是用户自己改的、改后指派给用户且没结束，
+    * 并且指派或状态变了）就是一条交接 [[Activity.HandedOver]]，没带说明为 Left；不是交接就是普通评论，没带为空。
     */
-  def handover(before: Option[Issue], after: Issue, by: By, note: Option[String]): Either[String, Option[Handover]] =
+  def remark(before: Option[Issue], after: Issue, by: By, said: Option[String]): Either[String, Option[Activity]] =
+    val note   = said.filter(_.trim.nonEmpty)
     val handed = by.actor != Actor.User && after.assignee.contains(Assignee.User) && !after.status.finished &&
       before.forall(b => !b.assignee.contains(Assignee.User) || b.status != after.status)
-    Option.when(handed)(after).fold(Right(None)) { i =>
-      note.map(_.trim).filter(_.nonEmpty)
-        .toRight(s"把 #${i.id.value} 交给用户要写明要他做什么（改动时给 message，建 issue 时写在 description），它就是推给用户的通知正文；这次什么都没改")
-        .map(n => Some(Handover(i.id, s"#${i.id.value} ${ask(i.status)}：${i.title}", n)))
-    }
+    if handed then
+      note.map(Activity.HandedOver(_)).toRight(
+        s"把 #${after.id.value} 交给用户要写明要他做什么（改动或叫停时给 message，建 issue 时写在 description），它就是推给用户的通知正文；这次什么都没改"
+      ).map(Some(_))
+    else Right(note.map(Activity.Commented(_)))
 
-  /** 交给用户时要他做什么：交审是审核，其余（blocked、backlog 等）是等他处理。 */
-  private def ask(s: IssueStatus): String = s match
-    case IssueStatus.InReview => "待你审核"
-    case _                    => "等你处理"
+  /** 交给用户的通知标题：交审是「待你审核」，其余（blocked、backlog 等）是「等你处理」。 */
+  def handoverTitle(i: Issue): String =
+    val ask = i.status match
+      case IssueStatus.InReview => "待你审核"
+      case _                    => "等你处理"
+    s"#${i.id.value} $ask：${i.title}"
 
-  /** 用户的话（评论、打回）回到哪个 agent：issue 在用户手上时给最近一个把它交给用户的 agent；不在用户手上，或找不到这样的 agent，给 owner。 */
+  /** 用户的话（评论、打回）回到哪个 agent：issue 在用户手上时给最近一次交接的 agent；不在用户手上，或没有交接记录，给 owner。 */
   def returnTo(i: Issue, history: List[IssueEvent]): Option[AgentId] =
     val handedBy = i.assignee match
       case Some(Assignee.User) =>
-        history.reverseIterator.collectFirst { case IssueEvent(_, _, _, Actor.Agent(a, _), Activity.AssigneeChanged(_, Some(Assignee.User))) => a }
+        history.reverseIterator.collectFirst { case IssueEvent(_, _, _, Actor.Agent(a, _), Activity.HandedOver(_)) => a }
       case _ => None
     handedBy.orElse(i.owner)
 
@@ -128,6 +128,7 @@ final class Render(names: AgentId => String, zone: ZoneId):
   def activity(a: Activity): (String, Option[String]) = a match
     case Activity.Created(_)               => ("建了这个 issue", None)
     case Activity.Commented(t, _)          => ("评论", Some(t).filter(_.trim.nonEmpty))
+    case Activity.HandedOver(n)            => ("交给用户", Some(n))
     case Activity.StatusChanged(f, t)      => (s"把状态从 ${f.label} 改成 ${t.label}", None)
     case Activity.AssigneeChanged(f, t)    => (s"把指派从 ${assignee(f)} 改成 ${assignee(t)}", None)
     case Activity.PriorityChanged(f, t)    => (s"把优先级从 ${f.label} 改成 ${t.label}", None)

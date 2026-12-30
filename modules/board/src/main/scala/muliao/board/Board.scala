@@ -162,36 +162,43 @@ object Board:
         Repo.downstream(after.id).flatMap(ZIO.foreachDiscard(_)(d => upstreamChanged(by, d, Activity.UpstreamChanged(after.id, before, after.status))))
       }.unit
 
-    /** 这次改动（`before` 为 None 是新建）把 issue 交给用户时发通知，点开去 issue 页（可直接通过、打回）；正文是这次交接带来的 `note`，
-      * 交接却没带就拒绝整次改动（见 [[Rules.handover]]）。
-      */
-    private def handover(by: By, before: Option[Issue], after: Issue, note: Option[String]): Tx[Unit] =
-      ZIO.fromEither(Rules.handover(before, after, by, note)).mapError(AppError.invalid).flatMap(
-        ZIO.foreachDiscard(_)(h => notifications.notifyIn(Notice(h.title, h.body, Target.Page(pageOf(h.issue)))))
-      )
+    /** 这次改动带的说明记成哪条动态（见 [[Rules.remark]]；交接没带说明就拒绝）。 */
+    private def remark(by: By, before: Option[Issue], after: Issue, said: Option[String]): IO[AppError, Option[Activity]] =
+      ZIO.fromEither(Rules.remark(before, after, by, said)).mapError(AppError.invalid)
 
-    /** 改一个 issue 的通用流程：交给用户的通知（交接没带说明就拒绝，什么都不写）、写回、记动态、下游、投递。返回投给了谁。
-      * 交接的说明就是这一批里的评论（issue_update 与叫停的 message）。
+    /** 这一批里有交接就通知用户：正文是交接带的说明，点开去 issue 页（可直接通过、打回）。 */
+    private def announce(after: Issue, activities: List[Activity]): Tx[Unit] =
+      ZIO.foreachDiscard(activities.collectFirst { case Activity.HandedOver(note) => note }) { note =>
+        notifications.notifyIn(Notice(Rules.handoverTitle(after), note, Target.Page(pageOf(after.id))))
+      }
+
+    /** 改一个 issue 的通用流程：发起方的说明 `said` 记成交接或评论（交接没带说明就拒绝，什么都不写）、写回、记动态、下游、
+      * 交接的通知、投递。返回投给了谁。
       */
     private def apply(
         by: By,
         before: Issue,
         after0: Issue,
-        activities: List[Activity],
+        changes: List[Activity],
+        said: Option[String] = None,
         also: Option[AgentId] = None,
         attached: List[UploadRow] = Nil
     ): Tx[List[AgentId]] =
-      ZIO.when(activities.nonEmpty) {
-        for
-          t    <- now
-          after = after0.copy(updatedAt = t)
-          _    <- handover(by, Some(before), after, activities.collectFirst { case Activity.Commented(text, _) => text })
-          _    <- Repo.save(after)
-          evs  <- record(after.id, by.actor, activities)
-          _    <- cascade(by, before.status, after)
-          to   <- dispatch(by, after, evs, also, attached)
-        yield to
-      }.map(_.getOrElse(Nil))
+      for
+        t    <- now
+        after = after0.copy(updatedAt = t)
+        note <- remark(by, Some(before), after, said)
+        all   = changes ++ note
+        to <- ZIO.when(all.nonEmpty) {
+                for
+                  _   <- Repo.save(after)
+                  evs <- record(after.id, by.actor, all)
+                  _   <- cascade(by, before.status, after)
+                  _   <- announce(after, all)
+                  to  <- dispatch(by, after, evs, also, attached)
+                yield to
+              }
+      yield to.getOrElse(Nil)
 
     // ---- 读 ----
 
@@ -328,8 +335,14 @@ object Board:
                              }
                    _ <- ZIO.foreachDiscard(issues)(Repo.save)
                    _ <- ZIO.foreachDiscard(issues.zip(attached)) { (i, rows) =>
-                          handover(by, None, i, Some(i.description)) *>
-                            record(i.id, by.actor, List(Activity.Created(rows.map(_.id)))).flatMap(evs => dispatch(by, i, evs, attached = rows))
+                          for
+                            // 建时直接交给用户：描述就是交接的说明；不是交接时描述不另记成评论
+                            note <- remark(by, None, i, Some(i.description))
+                            all   = Activity.Created(rows.map(_.id)) :: note.collect { case h: Activity.HandedOver => h }.toList
+                            evs  <- record(i.id, by.actor, all)
+                            _    <- announce(i, all)
+                            _    <- dispatch(by, i, evs, attached = rows)
+                          yield ()
                         }
                  yield ids
                )
@@ -344,8 +357,7 @@ object Board:
           _               <- ZIO.foreachDiscard(p.owner.filterNot(before.owner.contains))(checkOwner)
           _               <- checkAssignee(after.assignee).when(after.assignee != before.assignee)
           _               <- checkUpstream(id, after.dependsOn).when(after.dependsOn != before.dependsOn)
-          said             = message.filter(_.trim.nonEmpty).map(Activity.Commented(_))
-          _               <- apply(by, before, after.copy(title = after.title.trim), changes ++ said)
+          _               <- apply(by, before, after.copy(title = after.title.trim), changes, said = message)
         yield ()
       )
 
@@ -392,7 +404,9 @@ object Board:
     def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Unit] =
       for
         _      <- ZIO.fail(AppError.invalid("不能在这个 issue 自己的会话里叫停它：要改状态用 issue_update")).when(by.inIssue.contains(id))
-        _      <- db.read(Repo.require(id))
+        i      <- db.read(Repo.require(id))
+        // 交接没带说明在停会话之前就拒绝（事务里会再按当时的 issue 判一次）
+        _      <- remark(by, Some(i), i.copy(status = halt.status), halt.message)
         links  <- sessions.issueSessions(List(id))
         // 停这个 issue 的全部会话（连同开出的 thread），不只现在指派的 agent 的：改过指派、指派给用户后，原先的会话开出的 thread 可能还在跑（#2486）。
         // 停会话与改 issue、投叫停留言同一事务提交；留言写在停止之后，不会被停止丢弃
@@ -404,8 +418,8 @@ object Board:
       for
         i      <- Repo.require(id)
         after   = i.copy(status = halt.status)
-        changes = List(Some(Activity.Stopped), Option.when(i.status != after.status)(Activity.StatusChanged(i.status, after.status)), halt.message.map(Activity.Commented(_))).flatten
-        _      <- apply(by, i, after, changes, also = halt.message.flatMap(_ => after.assignedAgent))
+        changes = List(Some(Activity.Stopped), Option.when(i.status != after.status)(Activity.StatusChanged(i.status, after.status))).flatten
+        _      <- apply(by, i, after, changes, said = halt.message, also = halt.message.flatMap(_ => after.assignedAgent))
       yield ()
 
     def start(id: IssueId): IO[AppError, Unit] =

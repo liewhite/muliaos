@@ -232,16 +232,27 @@ object BoardSpec extends ZIOSpecDefault:
           again <- b.approve(iid(1)).either
           back  <- b.sendBack(iid(1), "x").either
           // agent 建 issue 直接交给用户：描述就是正文，空的整批不建
-          toUser = draft("请你定", bob, status = IssueStatus.Blocked).copy(assignee = Some(Assignee.User))
+          carol  <- agent("carol")
+          toUser = draft("请你定", carol, status = IssueStatus.Blocked).copy(assignee = Some(Assignee.User))
           noDesc <- b.create(asAgent(bob), List(toUser)).either
           made   <- b.create(asAgent(bob), List(toUser.copy(description = "选 A 还是 B")))
           box3   <- n.inbox(10)
+          // 用户的回复给交接的 bob，不给 owner carol；叫停在用户手上的 issue 又改状态也是交接，没带 message 拒绝
+          _      <- b.comment(By.user, made.head, "选 A")
+          toBob  <- settled(made.head.value, bob, 1)
+          toCar  <- letters(made.head.value, carol)
+          halt   <- b.stop(asAgent(carol), made.head, Halt.make(IssueStatus.Backlog, None).toOption.get).either
+          sumM   <- summary(made.head.value)
         yield
           val note = box.items.find(_.url.contains("/issues/1")).get
           assertTrue(
             box.items.count(_.url.contains("/issues/1")) == 1,
             ev1.count(_.text.contains("改成 in_review")) == 1,
             noDesc.left.exists(_.message.contains("description")),
+            toBob.head.contains("选 A"),
+            toCar.isEmpty,
+            halt.left.exists(_.message.contains("message")),
+            sumM.status == IssueStatus.Blocked,
             box3.items.head.title == s"#${made.head.value} 等你处理：请你定",
             box3.items.head.body == "选 A 还是 B",
             note.title == "#1 待你审核：报告【交审】",
