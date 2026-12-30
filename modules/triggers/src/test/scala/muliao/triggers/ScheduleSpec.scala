@@ -56,7 +56,8 @@ object ScheduleSpec extends ZIOSpecDefault:
         n.head.body.contains("不会再补"),
         n.head.session.contains(s),
         ss.map(_.id) == List(s),
-        v.lastSession.contains(s)
+        v.lastSession.contains(s),
+        v.skipped == 0
       )
     ))
 

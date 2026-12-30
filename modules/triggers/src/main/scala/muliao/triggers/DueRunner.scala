@@ -19,7 +19,7 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
     for
       t0   <- now
       due  <- active.map(_.filter(_.mode.nextAt.exists(_ <= t0)))
-      _    <- ZIO.foreachDiscard(due)(t => consume(t, t0).flatMap(ZIO.foreachDiscard(_)(fireDue(_).forkIn(scope))))
+      _    <- ZIO.foreachDiscard(due)(t => consume(t, t0).flatMap(ZIO.foreachDiscard(_)((t, c) => fireDue(t, c).forkIn(scope))))
       rest <- active
     yield rest.flatMap(_.mode.nextAt).minOption
 
@@ -29,29 +29,33 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
       case Some(at) =>
         now.flatMap(t => signal.dueWake.race(Clock.sleep((at - t).max(0).millis)))
 
-  /** 在事务里消耗这次到期；行已被改动（停用、删除、到期时间变了）就不消耗，返回 None。 */
-  private def consume(t: Trigger, at: Long): IO[AppError, Option[Trigger]] =
+  /** 在事务里消耗这次到期，连同这次触发的原因（一次性的是最后一次）；行已被改动（停用、删除、到期时间变了）就不消耗，返回 None。 */
+  private def consume(t: Trigger, at: Long): IO[AppError, Option[(Trigger, Occasion)]] =
     db.write(
       Repo.get(t.id).flatMap(ZIO.foreach(_)(decode)).flatMap {
         case Some(cur) if cur.mode.nextAt == t.mode.nextAt =>
-          ZIO.foreach(cur.mode.consumed(at, zone).map(m => cur.copy(mode = m)))(next => Repo.save(encode(next)) *> changed.as(next))
+          ZIO.foreach(cur.mode.consumed(at, zone).map(m => cur.copy(mode = m))) { next =>
+            val cause = next.mode match
+              case Mode.Once(_, _)                         => Occasion.Final
+              case Mode.Schedule(_, _) | Mode.Stream(_, _, _, _) => Occasion.Due
+            Repo.save(encode(next)) *> changed.as(next -> cause)
+          }
         case _ => ZIO.none
       }
     )
 
-  /** 没做成：消耗这次到期后已结束的（一次性，错过就没有下一次）告诉用户；定时的被挡住已计入连续跳过，其余记日志。 */
-  private def missed(t: Trigger, miss: Miss): UIO[Unit] =
-    if t.mode.finished then notDone(t, miss)
+  /** 没做成：错过就没有下一次的告诉用户；定时的被挡住已计入连续跳过，其余记日志。 */
+  private def missed(t: Trigger, cause: Occasion, miss: Miss): UIO[Unit] =
+    if cause.last then notDone(t, miss)
     else
       miss match
-        case Miss.Busy(_)      => ZIO.unit
+        case Miss.Busy(_)     => ZIO.unit
         case Miss.Failed(why) => ZIO.logWarning(s"触发器 ${t.name.value} 这次没触发：$why")
 
-  /** `t` 是消耗过这次到期的（一次性的已结束）。 */
-  private def fireDue(t: Trigger): UIO[Unit] =
-    fire(t, Occasion.Due)
+  private def fireDue(t: Trigger, cause: Occasion): UIO[Unit] =
+    fire(t, cause)
       .flatMap {
-        case Fired.Missed(m)                  => missed(t, m)
+        case Fired.Missed(m)                   => missed(t, cause, m)
         case Fired.Started(_) | Fired.Quiet(_) => ZIO.unit
       }
-      .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> missed(t, Miss.Failed(s"触发出错（${e.message}）")))
+      .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> missed(t, cause, Miss.Failed(s"触发出错（${e.message}）")))
