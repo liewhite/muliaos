@@ -19,18 +19,24 @@ object AccessValidation:
         (kinds(AssetKind.Tool) && tools.exists(glob.matches)) ||
         snapshot.named.exists(a => kinds(a.kind) && glob.matches(a.name))
 
+  /** 规则匹配不到任何现有对象时，按它写的种类和名字说明现在没有什么，以及两种可能（名字写错、资源还没建）各怎么办。 */
+  def unmatched(rule: Rule, snapshot: Snapshot, tools: List[String]): Option[String] =
+    rule.selector match
+      case Selector.Named(kinds, glob) if !matchesSomething(rule, snapshot, tools) =>
+        val what = AssetKind.values.filter(kinds).map(_.label).mkString(" / ")
+        Some(s"规则 `${rule.text}` 现在指不到任何东西：没有名字匹配 ${glob.text} 的 $what。规则只能指向已有的工具或资源：名字写错就改正，还没建的先建好再加规则")
+      case _ => None
+
   /** `before` 为空表示原来没有这份文件或原来就是坏的。 */
   def check(before: Option[AccessConfig], after: AccessConfig, live: Set[AgentId], snapshot: Snapshot, tools: List[String]): Either[String, Unit] =
     val oldProblems = before.map(_.problems(live)).getOrElse(Nil).toSet
     val newProblems = after.problems(live).filterNot(oldProblems)
     val oldRules    = before.map(_.allRules).getOrElse(Set.empty)
     val rules = (after.roles.values.flatMap(r => r.allow ++ r.deny) ++ after.agents.values.flatMap(g => g.allow ++ g.deny)).toList
-    val unmatched = rules.filterNot(r => oldRules(r.text)).filterNot(matchesSomething(_, snapshot, tools)).map(_.text).distinct
-    (newProblems, unmatched) match
-      case (Nil, Nil) => Right(())
-      case _ =>
-        val ps = newProblems ++ unmatched.map(t => s"规则 `$t` 匹配不上任何现有的工具或资源（名字写错了？）")
-        Left(ps.mkString("；"))
+    val stray = rules.filterNot(r => oldRules(r.text)).distinctBy(_.text).flatMap(unmatched(_, snapshot, tools))
+    (newProblems ++ stray) match
+      case Nil => Right(())
+      case ps  => Left(ps.mkString("；"))
 
 /** 平台自己改 access.toml（界面编辑角色、建 agent 时配角色等）的唯一入口：串行读改写，校验后按固定格式写回。
   * 文件现在是坏的（手改写坏了）就拒绝，免得在旧规则上改动覆盖掉手写的内容；先把文件修好。

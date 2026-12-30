@@ -149,6 +149,29 @@ object ToolSpecSpec extends ZIOSpecDefault:
         obj.isLeft
       )
     },
+    test("报错按参数类型写出该是什么、收到的是哪种值，路径到数组下标里的字段；多出的参数单说") {
+      final case class Edit(oldText: String, newText: String)
+      final case class Args(path: String, edits: List[Edit] = Nil, count: Int = 1, state: RunState = RunState.Running)
+      given Schema[Edit] = DeriveSchema.gen[Edit]
+      given Schema[Args] = DeriveSchema.gen[Args]
+      val run = ToolDef[ToolContext, Args]("t", "", Access.Read)((in, _) => ZIO.succeed(ToolOutcome.text(in.toString)))
+      def err(s: String) = run.invoke(parse(s), ctx).flip.map { case ToolFailure.Rejected(m) => m; case other => other.toString }
+      for
+        count <- err("""{"path":"p","count":"SECRET"}""")
+        deep  <- err("""{"path":"p","edits":[{"oldText":"a","newText":"b"},{"oldText":"a","newText":7}]}""")
+        miss  <- err("""{"path":"p","edits":[{"oldText":"a"}]}""")
+        enumV <- err("""{"path":"p","state":"Finished"}""")
+        list  <- err("""{"path":"p","edits":"SECRET"}""")
+        extra <- run.invoke(parse("""{"path":"p","nope":1}"""), ctx).either
+      yield assertTrue(
+        count == "参数 `count`：类型或取值不对，该是整数，收到的是字符串。请对照参数说明改了再调用。",
+        deep == "参数 `edits[1].newText`：类型或取值不对，该是字符串，收到的是数字。请对照参数说明改了再调用。",
+        miss == "参数 `edits[0].newText`：缺少这个必填参数。请对照参数说明改了再调用。",
+        enumV == "参数 `state`：类型或取值不对，该是取值之一：running、suspended、finished、failed、stopped，收到的是字符串。请对照参数说明改了再调用。",
+        list == "参数 `edits`：类型或取值不对，该是数组（每项是对象（字段见参数说明）），收到的是字符串。请对照参数说明改了再调用。",
+        extra.left.toOption.forall(_.toString.contains("`nope`：没有这个参数"))
+      )
+    },
     test("同一个参数写两遍：报「写了不止一次」，不说类型不对（#1986）") {
       for e <- tool.invoke(parse("""{"key":"k","value":"v","key":"k"}"""), ctx).either
       yield assertTrue(e.left.toOption.exists(_.toString.contains("写了不止一次")))

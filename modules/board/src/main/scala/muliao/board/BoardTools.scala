@@ -190,6 +190,10 @@ object BoardTools:
     def run[A](effect: IO[AppError, A])(out: A => String): IO[ToolFailure, ToolOutcome[Nothing]] =
       effect.mapBoth(ToolFailure.fromAppError, a => ToolOutcome.text(out(a)))
 
+    /** 写操作：结果里的后果连同用到的 agent 名字交给 `out` 写成文字（[[Render.aftermath]]）。 */
+    def written[A](effect: IO[AppError, A])(agentsOf: A => Set[AgentId])(out: (Render, A) => String): IO[ToolFailure, ToolOutcome[Nothing]] =
+      run(effect.flatMap(a => agents.names(agentsOf(a)).map(ns => Render(ns, zone) -> a)))(out.tupled)
+
     val issueList = IssueListDef { (in, _) =>
       run(
         for
@@ -262,9 +266,9 @@ object BoardTools:
             d <- draft(ItemIn(None, t, o, in.description, in.status, in.priority, in.assignee, in.dependsOn))
             fs <- attached(ctx, in.files)
           yield List(d.copy(files = fs))
-      run(drafts.flatMap(ds => board.create(by(ctx), ds).map(ds.zip(_))))(created =>
-        "已建：" + created.map((d, id) => s"#${id.value}（${d.status.label}）${d.title}").mkString("；")
-      )
+      written(drafts.flatMap(ds => board.create(by(ctx), ds).map(ds.zip(_))))(_.flatMap(_._2.agents).toSet) { (r, created) =>
+        created.map((d, a) => s"已建 #${a.reach.issue.value}（${d.status.label}）${d.title}：${r.aftermath(a)}").mkString("\n")
+      }
     }
 
     val issueUpdate = IssueUpdateDef { (in, ctx) =>
@@ -277,28 +281,30 @@ object BoardTools:
           up <- ZIO.foreach(in.dependsOn)(ZIO.foreach(_)(issueId))
         yield id -> Patch(in.title, in.description, in.status, in.priority, o,
           if in.unassign then Some(None) else a.map(Some(_)), up)
-      run(patch.flatMap((id, p) => board.update(by(ctx), id, p, in.message).as(id)))(id => s"已更新 #${id.value}")
+      written(patch.flatMap((id, p) => board.update(by(ctx), id, p, in.message)))(_.agents)((r, a) =>
+        s"已更新 #${a.reach.issue.value}：${r.aftermath(a)}"
+      )
     }
 
-    // 在别处评论却没投给任何会话时说明，免得评论者以为对方会看到（#1549）；在这个 issue 自己的会话里评论是记录自己的进展，不提示。
     val issueComment = IssueCommentDef { (in, ctx) =>
-      val b = by(ctx)
-      run(issueId(in.issueId).zip(attached(ctx, in.files)).flatMap((id, fs) => board.comment(b, id, in.body, fs).map(id -> _))) {
-        case (id, Nil) if !b.inIssue.contains(id) =>
-          s"已评论 #${id.value}；但没投给任何 agent，评论只留在时间线上：只有 in_progress、指派给 agent、上游都已结束的 issue 才有 agent 在处理。" +
-            "要某个 agent 处理，就 issue_update 让它满足这三条（在等上游的要等上游结束），或另建 issue。"
-        case (id, _) => s"已评论 #${id.value}"
-      }
+      written(issueId(in.issueId).zip(attached(ctx, in.files)).flatMap((id, fs) => board.comment(by(ctx), id, in.body, fs)))(_.agents)((r, a) =>
+        s"已评论 #${a.reach.issue.value}：${r.aftermath(a)}"
+      )
     }
 
     val issueStop = IssueStopDef { (in, ctx) =>
-      run(
+      written(
         for
           id <- issueId(in.issueId)
           h  <- ZIO.fromEither(Halt.make(in.status.value, in.message)).mapError(AppError.invalid)
-          _  <- board.stop(by(ctx), id, h)
-        yield id
-      )(id => s"已叫停 #${id.value}")
+          out <- board.stop(by(ctx), id, h)
+        yield out
+      )(_.aftermath.agents) { (r, h) =>
+        val stopped =
+          if h.stopped.isEmpty then "没有在跑的会话，什么都没停"
+          else s"停下了 ${h.stopped.size} 个会话（含开出的 thread）：${h.stopped.map(_.value).mkString("、")}"
+        s"已叫停 #${h.aftermath.reach.issue.value}：$stopped。现在：${r.aftermath(h.aftermath)}"
+      }
     }
 
     List(issueList, issueShow, issueCreate, issueUpdate, issueComment, issueStop)

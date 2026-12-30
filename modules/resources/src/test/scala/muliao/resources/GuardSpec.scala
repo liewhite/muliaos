@@ -93,7 +93,7 @@ object GuardSpec extends ZIOSpecDefault:
         fp == FileFingerprint.of("原来")
       )
     },
-    test("skill：frontmatter 必须合格；附件要先有 SKILL.md；新建时名字全平台唯一") {
+    test("skill：frontmatter 必须合格；附件可以先于 SKILL.md 写；新建时名字全平台唯一") {
       for
         dirs <- ZIO.service[TestEnv.Dirs]
         _    <- alice
@@ -106,7 +106,7 @@ object GuardSpec extends ZIOSpecDefault:
         e    <- guard(Actor.User, dirs.assets.resolve("alice/skills/new-one/scripts/run.sh"), "#!/bin/sh").either
         f    <- guard(Actor.User, dirs.assets.resolve("alice/skills/taken/SKILL.md"), "---\ndescription: x\n---\n").either
       yield assertTrue(
-        reason(a).contains("SKILL.md"),
+        a.isRight,
         reason(b).contains("description"),
         reason(c).contains("scripts/run.sh"),
         d.isRight,

@@ -32,18 +32,18 @@ private[sessions] final case class Control(
     * 一个事务记下全部，服务在中间重启也不会留下「上面停了、thread 还在跑」。
     * 会话自己空闲、但开出的 thread（或更下层）还在跑时也停（它放弃委派，下面停下的结果就不再交回把它唤醒，#2486）；整棵都空闲的不停。
     * `also`：调用方要和停止一起提交的改动（看板叫停 issue：改状态、投叫停留言），写在停止之后，所以投给这些会话的信不会被丢弃；没什么可停时单独提交。
-    * 返回有没有停下什么。
+    * 返回停下了哪些会话（先上后下；空：没什么可停）与 `also` 的结果。
     */
-  def stop(ids: List[SessionId], also: Tx[Unit] = ZIO.unit): IO[AppError, Boolean] =
+  def stop[A](ids: List[SessionId], also: Tx[A]): IO[AppError, (List[SessionId], A)] =
     ZIO.filter(ids.distinct)(busy).flatMap {
-      case Nil => db.write(also).as(false)
+      case Nil => db.write(also).map(Nil -> _)
       case roots =>
         for
           held <- Ref.make(List.empty[SessionId])
-          tree <- (ZIO.foreach(roots)(haltTree(_, held)).map(_.flatten).flatMap(t => stopped(t, also).as(t)))
-                    .ensuring(held.get.flatMap(ZIO.foreachDiscard(_)(slots.release)))
+          (tree, a) <- ZIO.foreach(roots)(haltTree(_, held)).map(_.flatten).flatMap(t => stopped(t, also).map(t -> _))
+                         .ensuring(held.get.flatMap(ZIO.foreachDiscard(_)(slots.release)))
           _    <- ZIO.foreachDiscard(tree)((s, _) => ringIfMail(s))
-        yield true
+        yield (tree.map(_._1), a)
     }
 
   /** 会话自己没空闲，或它开出的 thread（逐层）有没空闲的。 */
@@ -65,7 +65,7 @@ private[sessions] final case class Control(
   /** 一个要停的会话：挡住时的槽，停止前读好的基本信息和交回的文字。 */
   private final case class Halting(info: SessionInfo, slot: Slot, partial: Option[Partial], text: String)
 
-  private def stopped(tree: List[(SessionId, Slot)], also: Tx[Unit]): IO[AppError, Unit] =
+  private def stopped[A](tree: List[(SessionId, Slot)], also: Tx[A]): IO[AppError, A] =
     for
       hs <- ZIO.foreach(tree) { (id, slot) =>
               for
@@ -76,7 +76,7 @@ private[sessions] final case class Control(
             }
       t <- now
       // 上层先停：它放弃的委派先记成结束，下层 thread 的「被停止」就不再交回给它
-      dropped <- db.write(ZIO.foreach(hs)(stoppedTx(_, t)) <* also)
+      (dropped, a) <- db.write(ZIO.foreach(hs)(stoppedTx(_, t)) <*> also)
       _ <- ZIO.foreachDiscard(hs)(h => h.slot.partial.set(None) *> live.done(h.info.id))
       // 放弃等待中的工作：后台任务结束；委派的 thread 已一并停下
       _ <- ZIO.foreachDiscard(dropped.flatten.map(_.ref)) {
@@ -84,7 +84,7 @@ private[sessions] final case class Control(
              case WaitRef.Wake(_) | WaitRef.Delegation(_) => ZIO.unit
            }
       _ <- ZIO.logInfo(s"已停止 ${hs.map(_.info.id.value).mkString("、")}（放弃 ${dropped.flatten.size} 项等待）")
-    yield ()
+    yield a
 
   /** 在停止的事务里记下一个会话的停止现场，返回放弃的等待。 */
   private def stoppedTx(h: Halting, t: Long): Tx[List[Wait]] =
@@ -206,7 +206,7 @@ private[sessions] final case class Control(
 
   /** 删 agent 时删掉它的全部会话（可重复执行）。 */
   def agentCleanup(agent: AgentId): IO[AppError, Unit] =
-    db.read(Repo.sessionsOfAgent(agent)).flatMap(ZIO.foreachDiscard(_)(s => stop(List(s.id)).unit *> remove(s.id)))
+    db.read(Repo.sessionsOfAgent(agent)).flatMap(ZIO.foreachDiscard(_)(s => stop(List(s.id), ZIO.unit).unit *> remove(s.id)))
 
 private[sessions] object Control:
   val layer: URLayer[Kernel & Slots & States & Doorbell & Mailbox & Waits & Delegations & Requests & Compaction, Control] = ZLayer.derive[Control]

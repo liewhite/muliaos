@@ -86,7 +86,7 @@ object BoardSpec extends ZIOSpecDefault:
           carol <- agent("carol")
           dave  <- agent("dave")
           b     <- board
-          ids   <- b.create(By.user, List(draft("A【评论】", carol, assignee = Some(bob))))
+          ids   <- b.create(By.user, List(draft("A【评论】", carol, assignee = Some(bob)))).map(_.map(_.reach.issue))
           // bob 收到建立的信，在 issue 会话里评论（不投回），运行结束后停滞，被请表态一次（又评论一次，仍不投回）
           ls1   <- settled(1, bob, 2)
           ev1   <- detail(1).map(_.events)
@@ -142,7 +142,7 @@ object BoardSpec extends ZIOSpecDefault:
                      draft("上游 A", bob, assignee = Some(bob), key = Some("a")),
                      draft("父 P", bob, status = IssueStatus.Backlog, deps = List(Upstream.Key("a"), Upstream.Key("b")))
                    )
-                 )
+                 ).map(_.map(_.reach.issue))
           (down, up, parent) = (ids(0), ids(1), ids(2))
           _      <- settled(up.value, bob, 2)
           before <- b.list(Filter())
@@ -150,7 +150,7 @@ object BoardSpec extends ZIOSpecDefault:
           cyc    <- b.update(By.user, up, Patch(dependsOn = Some(List(parent)))).either.map(_.swap.toOption.map(_.message).getOrElse(""))
           self   <- b.update(By.user, up, Patch(dependsOn = Some(List(up)))).either.map(_.swap.toOption.map(_.message).getOrElse(""))
           // bob 在 A 自己的会话里设 done：不投回给 bob，下游 B 记一条并投给 carol
-          _      <- b.update(asAgent(bob, Some(up.value)), up, Patch(status = Some(IssueStatus.Done)))
+          done   <- b.update(asAgent(bob, Some(up.value)), up, Patch(status = Some(IssueStatus.Done)))
           ls     <- settled(down.value, carol, 1)
           bobLs  <- letters(up.value, bob)
           after  <- summary(down.value)
@@ -174,7 +174,12 @@ object BoardSpec extends ZIOSpecDefault:
             after.waitingOn.isEmpty,
             pDet.dependsOn.map(_.id) == List(down, up),
             pDet.summary.waitingOn == List(down),
-            aDet.blocks.map(_.id).toSet == Set(down, parent)
+            aDet.blocks.map(_.id).toSet == Set(down, parent),
+            // 设 done 的后果：自己已结束；下游 B 不再等、投给了 carol；父 P 还是 backlog 没人处理
+            done.reach == Reach(up, Handling.Parked(bob, IssueStatus.Done), Nil, Nil),
+            !done.notifiedUser,
+            done.downstream.find(_.issue == down).contains(Reach(down, Handling.Worked(carol), List(carol), Nil)),
+            done.downstream.find(_.issue == parent).map(_.handling).contains(Handling.Unassigned)
           )
       ))
     },
@@ -188,7 +193,7 @@ object BoardSpec extends ZIOSpecDefault:
           sum1  <- summary(1)
           _     <- b.comment(By.user, iid(1), "动一动")
           ls2   <- settled(1, bob, 4)
-          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview), assignee = Some(Some(Assignee.User))), Some("做完了"))
+          rev   <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview), assignee = Some(Some(Assignee.User))), Some("做完了"))
           sum2  <- summary(1)
           ls3   <- letters(1, bob)
         yield assertTrue(
@@ -198,6 +203,7 @@ object BoardSpec extends ZIOSpecDefault:
           ls2(2).contains("动一动"),
           ls2(3).contains("请表态"),
           !sum2.stalled,
+          rev == Aftermath(Reach(iid(1), Handling.WithUser, Nil, Nil), notifiedUser = true, Nil),
           ls3.size == 4
         )
       ))
@@ -235,7 +241,7 @@ object BoardSpec extends ZIOSpecDefault:
           carol  <- agent("carol")
           toUser = draft("请你定", carol, status = IssueStatus.Blocked).copy(assignee = Some(Assignee.User))
           noDesc <- b.create(asAgent(bob), List(toUser)).either
-          made   <- b.create(asAgent(bob), List(toUser.copy(description = "选 A 还是 B")))
+          made   <- b.create(asAgent(bob), List(toUser.copy(description = "选 A 还是 B"))).map(_.map(_.reach.issue))
           box3   <- n.inbox(10)
           // 用户的回复给交接的 bob，不给 owner carol；叫停在用户手上的 issue 又改状态也是交接，没带 message 拒绝
           _      <- b.comment(By.user, made.head, "选 A")
@@ -292,7 +298,7 @@ object BoardSpec extends ZIOSpecDefault:
           s2     <- eventually("bob 卡住")(sessionOf(2, bob))(_.isDefined).map(_.get)
           _      <- eventually("调了 block")(timeline(s2))(_.exists(_.kind == "reply"))
           own    <- b.stop(asAgent(bob, Some(2)), iid(2), Halt.make(IssueStatus.Blocked, None).toOption.get).either
-          _      <- b.stop(asAgent(carol), iid(2), Halt.make(IssueStatus.Blocked, Some("先别做了，收尾")).toOption.get)
+          halted <- b.stop(asAgent(carol), iid(2), Halt.make(IssueStatus.Blocked, Some("先别做了，收尾")).toOption.get)
           ls2    <- settled(2, bob, 2)
           sum2   <- summary(2)
           tl2    <- timeline(s2)
@@ -314,6 +320,8 @@ object BoardSpec extends ZIOSpecDefault:
           ev1.find(_.text.contains("最终失败")).flatMap(_.session).isDefined,
           ls1.size == 1,
           own.left.exists(_.message.contains("自己的会话")),
+          halted.stopped == List(s2),
+          halted.aftermath.reach == Reach(iid(2), Handling.Parked(bob, IssueStatus.Blocked), List(bob), Nil),
           tl2.exists(i => i.kind == "notice" && i.noticeKind.contains("Stopped")),
           ls2(1).contains("carol 叫停了处理它的会话"),
           ls2(1).contains("先别做了，收尾"),
@@ -346,10 +354,10 @@ object BoardSpec extends ZIOSpecDefault:
                    ).map(_.items.find(_.origin == Origin.Thread(Some(s), ThreadName.wrap("side"))).get.id)
           _     <- settled(1, bob, 2) // 建立的信 + 请表态
           _     <- b.update(By.user, iid(1), Patch(status = Some(IssueStatus.Blocked), assignee = Some(Some(Assignee.User))))
-          _     <- b.stop(By.user, iid(1), Halt.make(IssueStatus.Cancelled, None).toOption.get)
+          h     <- b.stop(By.user, iid(1), Halt.make(IssueStatus.Cancelled, None).toOption.get)
           st    <- idle(th)
           sum   <- summary(1)
-        yield assertTrue(st == WorkState.Idle, sum.status == IssueStatus.Cancelled)
+        yield assertTrue(st == WorkState.Idle, sum.status == IssueStatus.Cancelled, h.stopped.contains(th))
       ))
     },
     test("工具：一批建（键互相引用）、列表 JSON、详情文字；参数不合法时告诉模型哪里错") {
@@ -384,7 +392,7 @@ object BoardSpec extends ZIOSpecDefault:
           val show = out.find(_.startsWith("# Issue #1")).getOrElse("")
           val tail = out.find(s => s.startsWith("# Issue #1") && s.contains("只列最近")).getOrElse("")
           assertTrue(
-            out.exists(_ == "已建：#1（in_progress）B；#2（in_progress）A"),
+            out.exists(_ == "已建 #1（in_progress）B：指派给 bob，等上游 #2（in_progress）都结束（done 或 cancelled）才投给它；这次的动态没投给任何 agent，只留在时间线上\n已建 #2（in_progress）A：bob 在处理；这次的动态已投进 bob 处理它的会话"),
             all.find(_.id == iid(1)).exists(_.dependsOn == List(iid(2))),
             list.exists(_.toString.contains("\"waiting_on\":[2]")),
             list.exists(_.toString.contains("\"assignee\":\"bob\"")),
@@ -403,7 +411,7 @@ object BoardSpec extends ZIOSpecDefault:
           )
       ))
     },
-    test("工具：评论在没人处理的 issue 上时结果说明没投给任何 agent；投给了处理人、或在 issue 自己的会话里评论时不提示") {
+    test("工具：评论的结果写出 issue 由谁处理、这次投给了谁（没人处理时说明没投给任何 agent）") {
       val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()
       ZIO.scoped(fresh { req =>
         val last = lastUserText(req)
@@ -433,9 +441,9 @@ object BoardSpec extends ZIOSpecDefault:
         yield
           val out = seen.toArray.toList.map(_.toString)
           assertTrue(
-            out.exists(o => o.startsWith("alice:已评论 #1；但没投给任何 agent") && o.contains("issue_update")),
-            out.contains("alice:已评论 #2"),
-            out.contains("bob:已评论 #2"),
+            out.contains("alice:已评论 #1：已 done；这次的动态没投给任何 agent，只留在时间线上"),
+            out.contains("alice:已评论 #2：bob 在处理；这次的动态已投进 bob 处理它的会话"),
+            out.contains("bob:已评论 #2：bob 在处理"),
             ls2.nonEmpty
           )
       ))

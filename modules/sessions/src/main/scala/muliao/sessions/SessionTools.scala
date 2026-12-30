@@ -178,8 +178,8 @@ private[sessions] object SessionTools:
       (for
         agent <- ZIO.foreach(in.agent)(a => agents.resolve(a.value))
         row   <- delegations.findThread(ctx.session, name, agent)
-        any   <- control.stop(List(row.id))
-      yield ToolOutcome.text(if any then s"已停下 thread「${name.value}」（连同它开出的、还在跑的 thread）。" else s"thread「${name.value}」本来就空闲。")).mapError(fail)
+        (stopped, _) <- control.stop(List(row.id), ZIO.unit)
+      yield ToolOutcome.text(if stopped.nonEmpty then s"已停下 thread「${name.value}」（连同它开出的、还在跑的 thread）。" else s"thread「${name.value}」本来就空闲。")).mapError(fail)
     }
 
     val wakeMe = WakeMeDef { (in, ctx) =>

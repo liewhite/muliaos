@@ -23,14 +23,14 @@ trait Board:
   def list(f: Filter): IO[AppError, List[IssueSummary]]
   def show(id: IssueId): IO[AppError, IssueDetail]
 
-  /** 建一批（可以互相依赖，任一项不合法整批不建）。返回按输入顺序的编号。 */
-  def create(by: By, drafts: List[Draft]): IO[AppError, List[IssueId]]
+  /** 建一批（可以互相依赖，任一项不合法整批不建）。返回按输入顺序每项的后果（编号在 `reach.issue`）。 */
+  def create(by: By, drafts: List[Draft]): IO[AppError, List[Aftermath]]
 
-  /** 按补丁改；`message` 记成发起方的评论，与改动同一事务记下。这次改动把 issue 交给用户时必须给，它就是通知正文（见 [[Rules.handover]]）。 */
-  def update(by: By, id: IssueId, p: Patch, message: Option[String] = None): IO[AppError, Unit]
+  /** 按补丁改；`message` 记成发起方的评论，与改动同一事务记下。这次改动把 issue 交给用户时必须给，它就是通知正文（见 [[Rules.remark]]）。 */
+  def update(by: By, id: IssueId, p: Patch, message: Option[String] = None): IO[AppError, Aftermath]
 
-  /** 评论（正文与附件至少有一样；附件是附件库里已有的编号，随评论投给 agent）。返回投给了哪些 agent（空：没投给任何会话，见 [[Rules.recipients]]）。 */
-  def comment(by: By, id: IssueId, text: String, fileIds: List[FileId] = Nil): IO[AppError, List[AgentId]]
+  /** 评论（正文与附件至少有一样；附件是附件库里已有的编号，随评论投给 agent）。后果里写着投给了谁（见 [[Rules.recipients]]）。 */
+  def comment(by: By, id: IssueId, text: String, fileIds: List[FileId] = Nil): IO[AppError, Aftermath]
 
   /** 审核通过：改成 done。 */
   def approve(id: IssueId): IO[AppError, Unit]
@@ -38,8 +38,8 @@ trait Board:
   /** 打回：回到 in_progress，指派给 [[Rules.returnTo]] 的 agent，理由投给它。 */
   def sendBack(id: IssueId, reason: String): IO[AppError, Unit]
 
-  /** 叫停：停掉处理它的全部会话（不管现在指派给谁，连同开出的 thread），再改状态；有留言时记成评论并投给指派的 agent。不能在这个 issue 自己的会话里叫停。 */
-  def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Unit]
+  /** 叫停：停掉处理它的全部会话（不管现在指派给谁，连同开出的 thread），再改状态；有留言时记成评论并投给指派的 agent。不能在这个 issue 自己的会话里叫停。返回停下了哪些会话与改状态的后果。 */
+  def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Halted]
 
   /** 用户点「开始」：改成 in_progress 并投给指派的 agent（已在做就重新投一次）。 */
   def start(id: IssueId): IO[AppError, Unit]
@@ -126,54 +126,64 @@ object Board:
     private def record(issue: IssueId, actor: Actor, activities: List[Activity]): Tx[List[IssueEvent]] =
       now.flatMap(t => ZIO.foreach(activities)(Repo.addEvent(issue, t, actor, _))) <* bus.publishAfterCommit(Topic.Issues)
 
-    /** 上游变了（结束与否变了、被删了）：下游记一条动态并按同一规则投递。 */
-    private def upstreamChanged(by: By, downstream: IssueId, activity: Activity): Tx[Unit] =
+    /** 上游变了（结束与否变了、被删了）：下游记一条动态并按同一规则投递，返回下游的去向。 */
+    private def upstreamChanged(by: By, downstream: IssueId, activity: Activity): Tx[Reach] =
       for
         down <- Repo.require(downstream)
         t    <- now
         _    <- Repo.save(down.copy(updatedAt = t))
         evs  <- record(downstream, by.actor, List(activity))
-        _    <- dispatch(by, down, evs)
-      yield ()
+        to   <- dispatch(by, down, evs)
+      yield to
+
+    /** 不投递时一个 issue 的去向（按事务里当时的状态）。 */
+    private def reachOf(i: Issue): Tx[Reach] =
+      Repo.statuses(i.dependsOn).map(st => Reach(i.id, Rules.handling(i, st.get), Nil, Nil))
 
     /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言；`attached`：这批动态带的附件，已在事务外查到），
-      * 返回投给了谁（投不进的也算，时间线上有记）。附件跟着整批投：带附件的（建 issue、评论）每批只有这一条动态。
+      * 返回去向：由谁处理、投给了谁、投不进谁（投不进的时间线上也有记）。附件跟着整批投：带附件的（建 issue、评论）每批只有这一条动态。
       */
-    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[List[AgentId]] =
+    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[Reach] =
       for
         st     <- Repo.statuses(issue.dependsOn)
         all    <- Repo.eventsOf(issue.id)
-        waiting = Rules.waitingOn(issue, st.get)
-        targets = (Rules.recipients(issue, waiting, by, events.map(_.activity), all) ++ also).distinct
+        h       = Rules.handling(issue, st.get)
+        targets = (Rules.recipients(h, issue, by, events.map(_.activity), all) ++ also).distinct
         r      <- render(List(issue), events)
-        _ <- ZIO.foreachDiscard(targets) { a =>
-               sessions
-                 .deliverIn(Address.IssueOf(a, issue.id, s"#${issue.id.value} ${issue.title}"), Source.Issue(issue.id), r.letter(issue, st.get, events), attached)
-                 .zipRight(Repo.clearNudge(issue.id, a))
-                 .catchSome { case AppError.Domain(_, why) =>
-                   record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).unit
-                 }
-             }
-      yield targets
+        failed <- ZIO.foreach(targets) { a =>
+                    sessions
+                      .deliverIn(Address.IssueOf(a, issue.id, s"#${issue.id.value} ${issue.title}"), Source.Issue(issue.id), r.letter(issue, st.get, events), attached)
+                      .zipRight(Repo.clearNudge(issue.id, a))
+                      .as(Option.empty[(AgentId, String)])
+                      .catchSome { case AppError.Domain(_, why) =>
+                        record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).as(Some(a -> why))
+                      }
+                  }.map(_.flatten)
+      yield Reach(issue.id, h, targets.filterNot(a => failed.exists(_._1 == a)), failed)
 
-    /** 状态的「结束与否」变了：在每个下游记一条动态并投递（最后一个上游结束时下游收到第一封信）。 */
-    private def cascade(by: By, before: IssueStatus, after: Issue): Tx[Unit] =
-      ZIO.when(before.finished != after.status.finished) {
-        Repo.downstream(after.id).flatMap(ZIO.foreachDiscard(_)(d => upstreamChanged(by, d, Activity.UpstreamChanged(after.id, before, after.status))))
-      }.unit
+    /** 状态变了时各下游的去向。「结束与否」变了的，在每个下游记一条动态并投递（最后一个上游结束时下游收到第一封信）；
+      * 没变的（如 in_progress → in_review）下游不受影响，只算去向。状态没变不涉及下游。
+      */
+    private def downstreamAfter(by: By, before: IssueStatus, after: Issue): Tx[List[Reach]] =
+      if before == after.status then ZIO.succeed(Nil)
+      else
+        Repo.downstream(after.id).flatMap(ZIO.foreach(_) { d =>
+          if before.finished != after.status.finished then upstreamChanged(by, d, Activity.UpstreamChanged(after.id, before, after.status))
+          else Repo.require(d).flatMap(reachOf)
+        })
 
     /** 这次改动带的说明记成哪条动态（见 [[Rules.remark]]；交接没带说明就拒绝）。 */
     private def remark(by: By, before: Option[Issue], after: Issue, said: Option[String]): IO[AppError, Option[Activity]] =
       ZIO.fromEither(Rules.remark(before, after, by, said)).mapError(AppError.invalid)
 
-    /** 这一批里有交接就通知用户：正文是交接带的说明，点开去 issue 页（可直接通过、打回）。 */
-    private def announce(after: Issue, activities: List[Activity]): Tx[Unit] =
-      ZIO.foreachDiscard(activities.collectFirst { case Activity.HandedOver(note) => note }) { note =>
+    /** 这一批里有交接就通知用户：正文是交接带的说明，点开去 issue 页（可直接通过、打回）。返回通知了没有。 */
+    private def announce(after: Issue, activities: List[Activity]): Tx[Boolean] =
+      ZIO.foreach(activities.collectFirst { case Activity.HandedOver(note) => note }) { note =>
         notifications.notifyIn(Notice(Rules.handoverTitle(after), note, Target.Page(pageOf(after.id))))
-      }
+      }.map(_.isDefined)
 
     /** 改一个 issue 的通用流程：发起方的说明 `said` 记成交接或评论（交接没带说明就拒绝，什么都不写）、写回、记动态、下游、
-      * 交接的通知、投递。返回投给了谁。
+      * 交接的通知、投递。返回这次改动的后果（什么都没变时只有当前的去向）。
       */
     private def apply(
         by: By,
@@ -183,22 +193,22 @@ object Board:
         said: Option[String] = None,
         also: Option[AgentId] = None,
         attached: List[UploadRow] = Nil
-    ): Tx[List[AgentId]] =
+    ): Tx[Aftermath] =
       for
         t    <- now
         after = after0.copy(updatedAt = t)
         note <- remark(by, Some(before), after, said)
         all   = changes ++ note
-        to <- ZIO.when(all.nonEmpty) {
-                for
-                  _   <- Repo.save(after)
-                  evs <- record(after.id, by.actor, all)
-                  _   <- cascade(by, before.status, after)
-                  _   <- announce(after, all)
-                  to  <- dispatch(by, after, evs, also, attached)
-                yield to
-              }
-      yield to.getOrElse(Nil)
+        out <- if all.isEmpty then reachOf(before).map(Aftermath(_, notifiedUser = false, Nil))
+               else
+                 for
+                   _     <- Repo.save(after)
+                   evs   <- record(after.id, by.actor, all)
+                   downs <- downstreamAfter(by, before.status, after)
+                   told  <- announce(after, all)
+                   reach <- dispatch(by, after, evs, also, attached)
+                 yield Aftermath(reach, told, downs)
+      yield out
 
     // ---- 读 ----
 
@@ -208,8 +218,7 @@ object Board:
         byPair  = links.map(l => (l.issue, l.agent) -> l.session).toMap
         states <- sessions.states(links.map(_.session))
       yield issues.map { i =>
-        val waiting = Rules.waitingOn(i, statusOf)
-        val state   = i.assignedAgent.flatMap(a => byPair.get((i.id, a))).flatMap(states.get)
+        val state = i.assignedAgent.flatMap(a => byPair.get((i.id, a))).flatMap(states.get)
         IssueSummary(
           id = i.id,
           title = i.title,
@@ -223,9 +232,9 @@ object Board:
             case Assignee.Agent(a) => ns(a)
           },
           assigneeState = state,
-          stalled = Rules.stalled(i, waiting, state),
+          stalled = Rules.stalled(Rules.handling(i, statusOf), state),
           dependsOn = i.dependsOn,
-          waitingOn = waiting,
+          waitingOn = Rules.waitingOn(i, statusOf),
           updatedAt = i.updatedAt
         )
       }
@@ -305,7 +314,7 @@ object Board:
 
     // ---- 写 ----
 
-    def create(by: By, drafts: List[Draft]): IO[AppError, List[IssueId]] =
+    def create(by: By, drafts: List[Draft]): IO[AppError, List[Aftermath]] =
       val keys = drafts.flatMap(_.key)
       for
         _ <- ZIO.fail(AppError.invalid("至少要有一项")).when(drafts.isEmpty)
@@ -318,7 +327,7 @@ object Board:
         keyGraph = drafts.flatMap(d => d.key.map(k => k -> d.dependsOn.collect { case Upstream.Key(u) => u })).toMap
         _ <- ZIO.foreachDiscard(Rules.cycle(keyGraph))(c => ZIO.fail(AppError.invalid(s"这一批的依赖成环：${c.mkString(" → ")}")))
         attached <- ZIO.foreach(drafts)(d => files.find(d.files.distinct))
-        ids <- db.write(
+        out <- db.write(
                  for
                    t   <- now
                    ids <- ZIO.foreach(drafts)(d =>
@@ -334,21 +343,21 @@ object Board:
                                checkUpstream(id, ups.filterNot(ids.contains)).as(issue)
                              }
                    _ <- ZIO.foreachDiscard(issues)(Repo.save)
-                   _ <- ZIO.foreachDiscard(issues.zip(attached)) { (i, rows) =>
-                          for
-                            // 建时直接交给用户：描述就是交接的说明；不是交接时描述不另记成评论
-                            note <- remark(by, None, i, Some(i.description))
-                            all   = Activity.Created(rows.map(_.id)) :: note.collect { case h: Activity.HandedOver => h }.toList
-                            evs  <- record(i.id, by.actor, all)
-                            _    <- announce(i, all)
-                            _    <- dispatch(by, i, evs, attached = rows)
-                          yield ()
-                        }
-                 yield ids
+                   out <- ZIO.foreach(issues.zip(attached)) { (i, rows) =>
+                            for
+                              // 建时直接交给用户：描述就是交接的说明；不是交接时描述不另记成评论
+                              note  <- remark(by, None, i, Some(i.description))
+                              all    = Activity.Created(rows.map(_.id)) :: note.collect { case h: Activity.HandedOver => h }.toList
+                              evs   <- record(i.id, by.actor, all)
+                              told  <- announce(i, all)
+                              reach <- dispatch(by, i, evs, attached = rows)
+                            yield Aftermath(reach, told, Nil)
+                          }
+                 yield out
                )
-      yield ids
+      yield out
 
-    def update(by: By, id: IssueId, p: Patch, message: Option[String]): IO[AppError, Unit] =
+    def update(by: By, id: IssueId, p: Patch, message: Option[String]): IO[AppError, Aftermath] =
       db.write(
         for
           before          <- Repo.require(id)
@@ -357,11 +366,11 @@ object Board:
           _               <- ZIO.foreachDiscard(p.owner.filterNot(before.owner.contains))(checkOwner)
           _               <- checkAssignee(after.assignee).when(after.assignee != before.assignee)
           _               <- checkUpstream(id, after.dependsOn).when(after.dependsOn != before.dependsOn)
-          _               <- apply(by, before, after.copy(title = after.title.trim), changes, said = message)
-        yield ()
+          out             <- apply(by, before, after.copy(title = after.title.trim), changes, said = message)
+        yield out
       )
 
-    def comment(by: By, id: IssueId, text: String, fileIds: List[FileId]): IO[AppError, List[AgentId]] =
+    def comment(by: By, id: IssueId, text: String, fileIds: List[FileId]): IO[AppError, Aftermath] =
       for
         _    <- ZIO.fail(AppError.invalid("评论不能为空：正文和附件至少要有一样")).when(text.trim.isEmpty && fileIds.isEmpty)
         rows <- files.find(fileIds.distinct)
@@ -401,7 +410,7 @@ object Board:
              )
       yield ()
 
-    def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Unit] =
+    def stop(by: By, id: IssueId, halt: Halt): IO[AppError, Halted] =
       for
         _      <- ZIO.fail(AppError.invalid("不能在这个 issue 自己的会话里叫停它：要改状态用 issue_update")).when(by.inIssue.contains(id))
         i      <- db.read(Repo.require(id))
@@ -410,17 +419,17 @@ object Board:
         links  <- sessions.issueSessions(List(id))
         // 停这个 issue 的全部会话（连同开出的 thread），不只现在指派的 agent 的：改过指派、指派给用户后，原先的会话开出的 thread 可能还在跑（#2486）。
         // 停会话与改 issue、投叫停留言同一事务提交；留言写在停止之后，不会被停止丢弃
-        _ <- sessions.stop(links.map(_.session), halted(by, id, halt))
-      yield ()
+        (stopped, out) <- sessions.stopWith(links.map(_.session), halted(by, id, halt))
+      yield Halted(stopped, out)
 
     /** 叫停后 issue 的改动：记叫停、改状态、留言投给指派的 agent。 */
-    private def halted(by: By, id: IssueId, halt: Halt): Tx[Unit] =
+    private def halted(by: By, id: IssueId, halt: Halt): Tx[Aftermath] =
       for
         i      <- Repo.require(id)
         after   = i.copy(status = halt.status)
         changes = List(Some(Activity.Stopped), Option.when(i.status != after.status)(Activity.StatusChanged(i.status, after.status))).flatten
-        _      <- apply(by, i, after, changes, said = halt.message, also = halt.message.flatMap(_ => after.assignedAgent))
-      yield ()
+        out    <- apply(by, i, after, changes, said = halt.message, also = halt.message.flatMap(_ => after.assignedAgent))
+      yield out
 
     def start(id: IssueId): IO[AppError, Unit] =
       db.write(
@@ -469,7 +478,7 @@ object Board:
           st    <- Repo.statuses(i.dependsOn)
           asked <- Repo.nudged(id, agent)
           r     <- render(List(i), Nil)
-          _ <- ZIO.when(Rules.worker(i, Rules.waitingOn(i, st.get)).contains(agent) && !asked) {
+          _ <- ZIO.when(Rules.handling(i, st.get).worker.contains(agent) && !asked) {
                  (sessions.deliverIn(Address.IssueOf(agent, id, s"#${id.value} ${i.title}"), Source.Issue(id), r.nudge(i)) *> Repo.markNudged(id, agent))
                    .catchSome { case e: AppError.Domain => ZIO.logWarning(s"#${id.value} 没能请它表态：${e.message}") }
                }

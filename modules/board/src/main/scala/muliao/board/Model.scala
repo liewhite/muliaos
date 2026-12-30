@@ -125,6 +125,39 @@ final case class Patch(
     dependsOn: Option[List[IssueId]] = None
 )
 
+/** 一个 issue 现在由谁处理，从状态、指派、上游推出来（见 [[Rules.handling]]）。只有 [[Worked]] 有 agent 在处理、收得到动态。 */
+enum Handling:
+  /** in_progress、指派给 agent、上游都已结束 */
+  case Worked(agent: AgentId)
+  /** in_progress、指派给 agent，在等这些还没结束的上游（编号与现在的状态） */
+  case Waiting(agent: AgentId, upstream: List[(IssueId, IssueStatus)])
+  /** 指派给 agent，但不是 in_progress */
+  case Parked(agent: AgentId, status: IssueStatus)
+  case WithUser
+  case Unassigned
+
+  def worker: Option[AgentId] = this match
+    case Worked(a) => Some(a)
+    case _         => None
+
+  /** 指派的 agent（在处理、等上游、不在 in_progress 都算）。 */
+  def assigned: Option[AgentId] = this match
+    case Worked(a)     => Some(a)
+    case Waiting(a, _) => Some(a)
+    case Parked(a, _)  => Some(a)
+    case _             => None
+
+/** 一次改动后一个 issue 的去向：由谁处理、这次投给了谁、投不进谁（及原因）。 */
+final case class Reach(issue: IssueId, handling: Handling, delivered: List[AgentId], failed: List[(AgentId, String)]):
+  def agents: Set[AgentId] = (handling.assigned.toList ++ delivered ++ failed.map(_._1)).toSet
+
+/** 一次改动的后果（平台顺带做的事）：本 issue 的去向、是否通知了用户（这次有交接）、状态变了时各下游的去向。 */
+final case class Aftermath(reach: Reach, notifiedUser: Boolean, downstream: List[Reach]):
+  def agents: Set[AgentId] = (reach :: downstream).flatMap(_.agents).toSet
+
+/** 叫停的后果：停下了哪些会话（含开出的 thread；空：没有在跑的），以及改状态的后果。 */
+final case class Halted(stopped: List[SessionId], aftermath: Aftermath)
+
 /** 列表筛选。 */
 final case class Filter(statuses: Set[IssueStatus] = Set.empty, assignee: Option[Assignee] = None, owner: Option[AgentId] = None):
   def accepts(i: Issue): Boolean =

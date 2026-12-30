@@ -14,39 +14,55 @@ object RulesSpec extends ZIOSpecDefault:
 
   private def ev(actor: Actor, a: Activity) = IssueEvent(0L, one, 0L, actor, a)
 
+  /** 上游 #2 还在做时的状态表。 */
+  private val twoOpen: IssueId => Option[IssueStatus] = Map(two -> IssueStatus.InReview).get
+  private def h(i: Issue, statusOf: IssueId => Option[IssueStatus] = _ => None) = Rules.handling(i, statusOf)
+
   def spec = suite("看板规则")(
+    test("谁处理：指派、状态、上游推出来") {
+      val waiting = base.copy(dependsOn = List(two))
+      assertTrue(
+        h(base) == Handling.Worked(bob),
+        h(waiting, twoOpen) == Handling.Waiting(bob, List(two -> IssueStatus.InReview)),
+        h(waiting, Map(two -> IssueStatus.Done).get) == Handling.Worked(bob),
+        h(base.copy(status = IssueStatus.Blocked)) == Handling.Parked(bob, IssueStatus.Blocked),
+        h(base.copy(assignee = Some(Assignee.User))) == Handling.WithUser,
+        h(base.copy(assignee = None)) == Handling.Unassigned
+      )
+    },
     test("投给谁：在做且不等上游投给指派的 agent；它在自己的 issue 会话里做的不投回；在别的会话里做的照投") {
       val inOwn   = By(Actor.Agent(bob, None), Some(one))
       val inOther = By(Actor.Agent(bob, None), Some(two))
       assertTrue(
-        Rules.recipients(base, Nil, By.user, List(Activity.Commented("x")), Nil) == List(bob),
-        Rules.recipients(base, Nil, inOwn, List(Activity.Commented("x")), Nil).isEmpty,
-        Rules.recipients(base, Nil, inOther, List(Activity.Commented("x")), Nil) == List(bob),
-        Rules.recipients(base, Nil, By(Actor.Agent(carol, None)), List(Activity.StatusChanged(IssueStatus.Backlog, IssueStatus.InProgress)), Nil) == List(bob)
+        Rules.recipients(h(base), base, By.user, List(Activity.Commented("x")), Nil) == List(bob),
+        Rules.recipients(h(base), base, inOwn, List(Activity.Commented("x")), Nil).isEmpty,
+        Rules.recipients(h(base), base, inOther, List(Activity.Commented("x")), Nil) == List(bob),
+        Rules.recipients(h(base), base, By(Actor.Agent(carol, None)), List(Activity.StatusChanged(IssueStatus.Backlog, IssueStatus.InProgress)), Nil) == List(bob)
       )
     },
     test("没人处理（不在做、等上游、指派给用户）：只有用户的评论投出去，在用户手上的给交给用户的 agent，其余给 owner") {
       val backlog = base.copy(status = IssueStatus.Backlog)
       val toUser  = base.copy(assignee = Some(Assignee.User))
+      val waiting = base.copy(dependsOn = List(two))
       val handed  = List(ev(Actor.Agent(bob, None), Activity.HandedOver("请定")))
       assertTrue(
-        Rules.recipients(backlog, Nil, By.user, List(Activity.Commented("x")), handed) == List(carol),
-        Rules.recipients(base, List(two), By.user, List(Activity.Commented("x")), Nil) == List(carol),
-        Rules.recipients(toUser, Nil, By.user, List(Activity.Commented("x")), handed) == List(bob),
-        Rules.recipients(toUser, Nil, By.user, List(Activity.Commented("x")), Nil) == List(carol),
-        Rules.recipients(backlog, Nil, By.user, List(Activity.PriorityChanged(Priority.Unset, Priority.High)), Nil).isEmpty,
-        Rules.recipients(backlog, Nil, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty
+        Rules.recipients(h(backlog), backlog, By.user, List(Activity.Commented("x")), handed) == List(carol),
+        Rules.recipients(h(waiting, twoOpen), waiting, By.user, List(Activity.Commented("x")), Nil) == List(carol),
+        Rules.recipients(h(toUser), toUser, By.user, List(Activity.Commented("x")), handed) == List(bob),
+        Rules.recipients(h(toUser), toUser, By.user, List(Activity.Commented("x")), Nil) == List(carol),
+        Rules.recipients(h(backlog), backlog, By.user, List(Activity.PriorityChanged(Priority.Unset, Priority.High)), Nil).isEmpty,
+        Rules.recipients(h(backlog), backlog, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty
       )
     },
     test("停滞：该有人处理、会话空闲或还没有") {
       assertTrue(
-        Rules.stalled(base, Nil, None),
-        Rules.stalled(base, Nil, Some(WorkState.Idle)),
-        !Rules.stalled(base, Nil, Some(WorkState.Waiting)),
-        !Rules.stalled(base, Nil, Some(WorkState.Running)),
-        !Rules.stalled(base, List(two), None),
-        !Rules.stalled(base.copy(status = IssueStatus.Blocked), Nil, None),
-        !Rules.stalled(base.copy(assignee = Some(Assignee.User)), Nil, None)
+        Rules.stalled(h(base), None),
+        Rules.stalled(h(base), Some(WorkState.Idle)),
+        !Rules.stalled(h(base), Some(WorkState.Waiting)),
+        !Rules.stalled(h(base), Some(WorkState.Running)),
+        !Rules.stalled(h(base.copy(dependsOn = List(two)), twoOpen), None),
+        !Rules.stalled(h(base.copy(status = IssueStatus.Blocked)), None),
+        !Rules.stalled(h(base.copy(assignee = Some(Assignee.User))), None)
       )
     },
     test("改动：每个变了的字段一条动态，没变的不记；依赖按集合比较") {

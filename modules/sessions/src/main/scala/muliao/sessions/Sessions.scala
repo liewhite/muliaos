@@ -44,9 +44,14 @@ trait Sessions:
   def state(id: SessionId): IO[AppError, WorkState]
 
   /** 停止这些会话（连同它们开出的、没空闲的 thread，一个事务记下；自己空闲但下面有 thread 在跑的也停，整棵空闲的不停）。
-    * `also`：调用方要和停止同一事务提交的改动，写在停止之后（投给这些会话的信不会被停止丢弃）；没什么可停时单独提交。
+    * 返回停下了哪些会话（空：没什么可停）。
     */
-  def stop(ids: List[SessionId], also: Tx[Unit] = ZIO.unit): IO[AppError, Unit]
+  def stop(ids: List[SessionId]): IO[AppError, List[SessionId]]
+
+  /** 同 [[stop]]，`also` 是调用方要和停止同一事务提交的改动，写在停止之后（投给这些会话的信不会被停止丢弃）；没什么可停时单独提交。
+    * 返回停下了哪些会话与 `also` 的结果。
+    */
+  def stopWith[A](ids: List[SessionId], also: Tx[A]): IO[AppError, (List[SessionId], A)]
 
   /** 会话开始等一个后台任务（因此「等待中」）；`heartbeat` 给出时定期投检查（状态取自 [[JobControl]]）。 */
   def openJobWait(session: SessionId, job: JobId, label: String, heartbeat: Option[Duration]): IO[AppError, Unit]
@@ -149,7 +154,8 @@ object Sessions:
     def info(id: SessionId)          = kernel.info(id)
     def states(ids: List[SessionId]) = workStates.states(ids)
     def state(id: SessionId)         = workStates.state(id)
-    def stop(ids: List[SessionId], also: Tx[Unit]) = control.stop(ids, also).unit
+    def stop(ids: List[SessionId]) = control.stop(ids, ZIO.unit).map(_._1)
+    def stopWith[A](ids: List[SessionId], also: Tx[A]) = control.stop(ids, also)
     def openJobWait(session: SessionId, job: JobId, label: String, heartbeat: Option[Duration]) =
       waits.open(session, WaitRef.Job(job), label, heartbeat).unit
     def closeJobWait(job: JobId, letter: Option[Letter])        = waits.close(WaitKey.job(job), letter)

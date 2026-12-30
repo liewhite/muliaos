@@ -93,10 +93,11 @@ object AssetGuard:
           yield Vetted.Asset(real, v, file.privateFile)
       }
 
+    /** 所有资源文件共有的规则，报错本身说清怎么做，不指向哪一种文件的说明。 */
     private def concurrency(path: Path, old: Option[String], expect: Expectation): IO[AppError, Unit] =
       (old, expect) match
         case (Some(_), Expectation.NotRead) =>
-          ZIO.fail(refuse("Skills")(s"$path 已存在，整体覆盖前要先在本次运行里 read_file 它（或改用 edit_file）"))
+          ZIO.fail(AppError.invalid(s"$path 已存在，整体覆盖前要先在本次运行里 read_file 它（或改用 edit_file）。没有写入"))
         case (Some(o), Expectation.ReadAs(fp)) if FileFingerprint.of(o) != fp =>
           ZIO.fail(AppError.conflict(s"$path 在你读过之后被改过了，重新 read_file 再写（或改用 edit_file）。没有写入"))
         case _ => ZIO.unit
@@ -122,11 +123,8 @@ object AssetGuard:
     private def validate(actor: Actor, path: Path, file: AssetPath & ResourceFile, content: String, old: Option[String]): IO[AppError, String] =
       val refused = refuse(section(file))
       file match
-        case AssetPath.SkillAttachment(o, n, _) =>
-          val main = store.root.resolve(AssetPath.render(AssetPath.SkillMain(o, n)))
-          ZIO
-            .whenZIO(ZIO.attemptBlocking(!Files.isRegularFile(main)).orDie)(ZIO.fail(refused(s"先写 $main，再写附件")))
-            .as(content)
+        // 目录里还没有 SKILL.md 时也放行：那种目录扫描时报成资源问题（Scanner）
+        case AssetPath.SkillAttachment(_, _, _) => ZIO.succeed(content)
         // check 已在读旧文件前拒绝，这里只为穷尽
         case AssetPath.Avatar(_, _) => ZIO.fail(refused("头像不经文件工具写"))
         case AssetPath.Secret(_, key) if old.isEmpty =>

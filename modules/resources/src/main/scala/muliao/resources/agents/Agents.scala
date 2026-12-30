@@ -160,16 +160,14 @@ object Agents:
     private def checkModel(model: String): IO[AppError, Unit] =
       models.check(model).mapError(AppError.invalid)
 
-    /** 解析规则原文，并要求新加的（不在 `known` 里的）每条至少匹配一个现有的工具或资源（多半是名字写错了）。 */
+    /** 解析规则原文，并要求新加的（不在 `known` 里的）每条至少匹配一个现有的工具或资源（见 [[AccessValidation.unmatched]]）。 */
     private def parseRules(texts: List[String], known: Set[String] = Set.empty): IO[AppError, List[Rule]] =
       for
         rules <- ZIO.foreach(texts)(t => ZIO.fromEither(Rule.parse(t)).mapError(AppError.invalid))
         snap  <- store.snapshot
         names  = tools.tools.map(_.name)
         fresh  = rules.filterNot(r => known(r.text))
-        _ <- ZIO.foreachDiscard(fresh.filterNot(AccessValidation.matchesSomething(_, snap, names)))(r =>
-               ZIO.fail(AppError.invalid(s"规则 `${r.text}` 匹配不上任何现有的工具或资源（名字写错了？）"))
-             )
+        _ <- ZIO.foreachDiscard(fresh.flatMap(AccessValidation.unmatched(_, snap, names)).headOption)(why => ZIO.fail(AppError.invalid(why)))
       yield rules
 
     private def nameFree(name: AgentName, except: Option[AgentId]): IO[AppError, Unit] =

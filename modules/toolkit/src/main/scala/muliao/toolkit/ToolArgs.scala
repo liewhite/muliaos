@@ -11,10 +11,14 @@ import zio.schema.codec.JsonCodec
 /** 工具参数：从参数类型的 zio-schema 生成解码器、JSON Schema 与敏感字段表。 */
 object ToolArgs:
 
-  /** 解码参数。失败时只说哪个字段、哪类问题，不回显参数值（以免把密钥带进会话记录）。 */
+  /** 解码参数。失败时按参数类型找出第一处问题（[[locate]]），只说哪个字段、什么问题、该是什么样的值，
+    * 不回显参数值（以免把密钥带进会话记录）。
+    */
   def decoder[A](schema: Schema[A]): Json => Either[String, A] =
     val d = JsonCodec.jsonDecoder(schema)
-    json => d.fromJsonAST(unquote(schema, json)).left.map(describe)
+    json =>
+      val args = unquote(schema, json)
+      d.fromJsonAST(args).left.map(_ => describe(locate(schema, args, Nil)))
 
   /** 模型有时把整次调用的非字符串参数都写成 JSON 文本（`"secrets": "[\"K\"]"`、`"timeout": "120"`，#2544：
     * 经某些中转约 3% 的调用如此）。数字的 zio-json 自己认；这里把期望数组、对象、布尔的字段上能解析成那种值的文本换成解析结果，
@@ -50,14 +54,76 @@ object ToolArgs:
     case o: Schema.Optional[?] => unwrapOptional(o.schema)
     case other                 => other
 
-  private[toolkit] def describe(err: String): String =
-    val path   = err.takeWhile(_ != '(').stripPrefix(".")
-    val reason = err.drop(err.indexOf('(') max 0)
-    val problem =
-      if reason.contains("missing") then "缺少这个必填参数"
-      else if reason.contains("extra field") then "没有这个参数"
-      else if reason.contains("duplicate") then "这个参数写了不止一次" // zio-schema 的重复字段错误（#1986）
-      else "类型或取值不对"
+  /** 参数里的一处问题。 */
+  private[toolkit] enum Problem:
+    case Missing, Unknown, Duplicate
+    /** 类型或取值不对：该是什么（从 JSON Schema 写出）、收到的是哪种 JSON 值 */
+    case Mismatch(expected: String, got: String)
+
+  /** 一处问题与它的位置（字段名与 `[下标]`，从外到里）。 */
+  private[toolkit] final case class Issue(path: List[String], problem: Problem)
+
+  /** 按参数类型走一遍解码失败的 JSON，找出第一处问题：先看里面（重复的键、缺的必填字段、各字段、多出的键），
+    * 里面都没问题而这一层自己解码不了（类型不对、枚举外的值、转换校验不过）就是这一层。找不到时归到参数整体。
+    */
+  private[toolkit] def locate(schema: Schema[?], json: Json, path: List[String]): Issue =
+    find(schema, json, path).getOrElse(Issue(path, Problem.Mismatch(shape(jsonSchema(schema)), kindOf(json))))
+
+  private def find(schema: Schema[?], json: Json, path: List[String]): Option[Issue] =
+    val inner: Option[Issue] = (unwrap(schema), json) match
+      case (_: Schema.Optional[?], Json.Null) => None
+      case (o: Schema.Optional[?], j)         => find(o.schema, j, path)
+      case (r: Schema.Record[?], Json.Obj(fs)) =>
+        val byName = r.fields.map(f => f.name.toString -> f).toMap
+        val keys   = fs.map(_._1)
+        keys.diff(keys.distinct).headOption.map(k => Issue(path :+ k, Problem.Duplicate))
+          .orElse(r.fields.find(f => !(f.optional || isOptional(f.schema)) && !keys.contains(f.name.toString)).map(f => Issue(path :+ f.name.toString, Problem.Missing)))
+          .orElse(fs.iterator.flatMap((k, v) => byName.get(k).flatMap(f => find(f.schema, v, path :+ k))).nextOption())
+          .orElse(keys.find(k => !byName.contains(k)).map(k => Issue(path :+ k, Problem.Unknown)))
+      case (s: Schema.Sequence[?, ?, ?], Json.Arr(xs)) => element(s.elementSchema, xs, path)
+      case (s: Schema.Set[?], Json.Arr(xs))            => element(s.elementSchema, xs, path)
+      case (m: Schema.Map[?, ?], Json.Obj(fs))         => fs.iterator.flatMap((k, v) => find(m.valueSchema, v, path :+ k)).nextOption()
+      case _                                           => None
+    inner.orElse(
+      Option.when(JsonCodec.jsonDecoder(schema.asInstanceOf[Schema[Any]]).fromJsonAST(json).isLeft)(
+        Issue(path, Problem.Mismatch(shape(jsonSchema(schema)), kindOf(json)))
+      )
+    )
+
+  private def element(s: Schema[?], xs: Chunk[Json], path: List[String]): Option[Issue] =
+    xs.iterator.zipWithIndex.flatMap((x, i) => find(s, x, path :+ s"[$i]")).nextOption()
+
+  /** JSON Schema 写成一句「该是什么」。 */
+  private def shape(j: Json): String =
+    def field(k: String): Option[Json] = j match
+      case Json.Obj(fs) => fs.collectFirst { case (`k`, v) => v }
+      case _            => None
+    (field("type"), field("enum"), field("oneOf")) match
+      case (_, Some(Json.Arr(vs)), _) => s"取值之一：${vs.map(v => v.asString.getOrElse(v.toString)).mkString("、")}"
+      case (_, _, Some(_))            => "对象（几种写法之一，见参数说明）"
+      case (Some(Json.Str("array")), _, _) => s"数组（每项是${field("items").fold("任意值")(shape)}）"
+      case (Some(Json.Str("object")), _, _) => if field("properties").isDefined then "对象（字段见参数说明）" else "对象"
+      case (Some(Json.Str(t)), _, _)  => typeName.getOrElse(t, t)
+      case _                          => "见参数说明"
+
+  private val typeName = Map("string" -> "字符串", "integer" -> "整数", "number" -> "数字", "boolean" -> "布尔值（true / false）")
+
+  /** 收到的是哪种 JSON 值（不写值本身）。 */
+  private def kindOf(j: Json): String = j match
+    case _: Json.Str  => "字符串"
+    case _: Json.Num  => "数字"
+    case _: Json.Bool => "布尔值"
+    case _: Json.Arr  => "数组"
+    case _: Json.Obj  => "对象"
+    case Json.Null    => "null"
+
+  private[toolkit] def describe(i: Issue): String =
+    val problem = i.problem match
+      case Problem.Missing             => "缺少这个必填参数"
+      case Problem.Unknown             => "没有这个参数"
+      case Problem.Duplicate           => "这个参数写了不止一次"
+      case Problem.Mismatch(want, got) => s"类型或取值不对，该是$want，收到的是$got"
+    val path  = i.path.foldLeft("")((acc, p) => if p.startsWith("[") || acc.isEmpty then acc + p else s"$acc.$p")
     val where = if path.isEmpty then "参数整体" else s"参数 `$path`"
     s"$where：$problem。请对照参数说明改了再调用。"
 

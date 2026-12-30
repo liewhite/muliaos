@@ -170,7 +170,7 @@ object HistorySpec extends ZIOSpecDefault:
                      case _                          => false)
           (s3, _) <- ask(carol, "carol 的事")
           ids   <- b.create(By.user, List(Draft(None, "bob 的活", bob, status = IssueStatus.Backlog, assignee = Some(Assignee.Agent(bob))),
-                     Draft(None, "carol 的活", carol, status = IssueStatus.Backlog)))
+                     Draft(None, "carol 的活", carol, status = IssueStatus.Backlog))).map(_.map(_.reach.issue))
           _     <- b.comment(By(Actor.Agent(bob, Some(s1))), ids.head, "bob 的进展")
           _     <- b.comment(By.user, ids.head, "用户的意见")
           _     <- b.comment(By.user, ids(1), "给 carol 的意见")
