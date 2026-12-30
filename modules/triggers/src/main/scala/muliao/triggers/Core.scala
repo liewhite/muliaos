@@ -17,8 +17,8 @@ import java.time.{Instant, ZoneId}
 
 /** 为什么触发，以及这种触发没做成时怎么办。
   * @param countsSkip    被挡住时计一次跳过
-  * @param notifiesBlock 被在等待的会话挡住时通知用户（每个挡路会话一次）
-  * @param recordsFault  前置检查失败记成脚本故障（立即运行只报给调用方，免得 agent 验证脚本时开出告警会话）
+  * @param notifiesBlock 被在等待的会话挡住时通知用户（每个挡路会话一次；已结束的触发器不发，它的没做成由调用方告诉用户）
+  * @param recordsFault  前置检查失败记成脚本故障（立即运行只报给调用方，免得 agent 验证脚本时开出告警会话；已结束的触发器不记，它不会再跑）
   */
 enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFault: Boolean):
   /** 定时、一次性到期 */
@@ -41,23 +41,32 @@ enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFa
   /** agent 已归档或删除时的结局：事件丢弃不算没做成。 */
   def unavailable(why: String): Fired = this match
     case Events(_) => Fired.Quiet(s"$why，事件丢弃")
-    case _         => Fired.NotDone(why)
+    case _         => Fired.Missed(Miss.Failed(why))
 
-/** 一次触发的结局。 */
+/** 一次触发的结局。该做没做成的都在 [[Missed]] 里：调用方按 [[Miss]] 穷举处理，不会漏掉某种没做成。 */
 enum Fired:
   case Started(session: SessionId)
-  /** 上一次开的会话还没做完 */
-  case Blocked(session: SessionId)
   /** 正常地不触发（前置检查说没事、只记了基线、事件丢弃） */
   case Quiet(why: String)
-  /** 该做没做成（agent 已归档、前置检查失败、投不进）：一次性的要告诉用户 */
-  case NotDone(why: String)
+  /** 该做没做成：已结束的触发器（一次性的到点）要告诉用户 */
+  case Missed(miss: Miss)
 
   def result: FireResult = this match
     case Started(s) => FireResult(Some(s), s"已触发，开了会话 ${s.value}")
-    case Blocked(s) => FireResult(None, s"上一次开的会话 ${s.value} 还没做完，这次没触发")
     case Quiet(w)   => FireResult(None, w)
-    case NotDone(w) => FireResult(None, s"没触发：$w")
+    case Missed(m)  => FireResult(None, s"没触发：${m.why}")
+
+/** 没做成的原因。 */
+enum Miss:
+  /** 上一次还没完：还在跑前置检查（`by` 为空），或它开的会话 `by` 没做完（运行中或等待中） */
+  case Busy(by: Option[SessionId])
+  /** agent 已归档或删除、前置检查失败、投不进 */
+  case Failed(reason: String)
+
+  def why: String = this match
+    case Busy(None)    => "上一次触发还在跑前置检查"
+    case Busy(Some(s)) => s"上一次触发开的会话 ${s.value} 还没做完"
+    case Failed(r)     => r
 
 /** 常驻命令在内存里的运行状况（不进库）。 */
 final case class Health(runningSince: Option[Long], failures: Int)
@@ -138,10 +147,10 @@ private[triggers] final case class Core(
 
   private def guarded(t: Trigger, cause: Occasion): IO[AppError, Fired] =
     inFlight.modify(s => if s(t.id) then (false, s) else (true, s + t.id)).flatMap {
-      case false => blocked(t, cause, None).as(Fired.Quiet("上一次触发还在跑前置检查，这次没触发"))
+      case false => blocked(t, cause, None).as(Fired.Missed(Miss.Busy(None)))
       case true =>
         (blocker(t).flatMap {
-          case Some((s, state)) => blocked(t, cause, Some(s -> state)).as(Fired.Blocked(s))
+          case Some((s, state)) => blocked(t, cause, Some(s -> state)).as(Fired.Missed(Miss.Busy(Some(s))))
           case None             => unblocked(t) *> checked(t, cause)
         }).ensuring(inFlight.update(_ - t.id))
     }
@@ -165,10 +174,10 @@ private[triggers] final case class Core(
       case Some(s) => sessions.states(List(s)).map(_.get(s).filter(_ != WorkState.Idle).map(s -> _))
 
   /** 没触发成（上一次还在跑前置检查，或 `by` 这个上一次开的会话没做完）：按触发原因计跳过；挡路的会话在等待
-    * （可能永远等不到）就通知用户，每段连续被挡对每个挡路会话一次。
+    * （可能永远等不到）就通知用户，每段连续被挡对每个挡路会话一次；已结束的触发器不会再开会话，不发这条（调用方告诉用户这次作废）。
     */
   def blocked(t: Trigger, cause: Occasion, by: Option[(SessionId, WorkState)]): IO[AppError, Unit] =
-    val waiting = by.collect { case (s, WorkState.Waiting) if cause.notifiesBlock => s }
+    val waiting = by.collect { case (s, WorkState.Waiting) if cause.notifiesBlock && !t.mode.finished => s }
     ZIO.when(cause.countsSkip || waiting.exists(s => !t.blockNotified.contains(s)))(
       db.write(
         for
@@ -196,7 +205,7 @@ private[triggers] final case class Core(
       case Some(p) =>
         Checks.run(exec, t.agent, t.name, p, cause.eventLines, cause.askOrigin, settings.precheckTimeout).flatMap {
           case Left(err) =>
-            recordFault(t, FaultSource.Precheck, err).when(cause.recordsFault).as(Fired.NotDone(s"前置检查失败：$err"))
+            recordFault(t, FaultSource.Precheck, err).when(cause.recordsFault && !t.mode.finished).as(Fired.Missed(Miss.Failed(s"前置检查失败：$err")))
           case Right(out) =>
             clearFault(t, FaultSource.Precheck) *>
               (Checks.decide(p.fireWhen, t.baseline, out) match
@@ -225,14 +234,18 @@ private[triggers] final case class Core(
                  baseline = baseline.orElse(cur.baseline))))
           _ <- changed
         yield Fired.Started(s.session)
-      ).catchSome { case e: AppError.Domain => ZIO.succeed(Fired.NotDone(e.message)) }
+      ).catchSome { case e: AppError.Domain => ZIO.succeed(Fired.Missed(Miss.Failed(e.message))) }
     }
 
   // ---- 一次性没做成 ----
 
-  def notDone(t: Trigger, why: String): UIO[Unit] =
+  /** 告诉用户一次性触发器到点没做成（它已结束，不会再补）；被会话挡住的点开去那个会话。 */
+  def notDone(t: Trigger, miss: Miss): UIO[Unit] =
+    val target = miss match
+      case Miss.Busy(Some(s))            => Target.Session(s)
+      case Miss.Busy(None) | Miss.Failed(_) => Target.Page(Triggers.PageUrl)
     notifications
-      .notify(Notice(s"一次性触发器 ${t.name.value} 没做", s"到点时$why，这次任务没有执行。", Target.Page(Triggers.PageUrl)))
+      .notify(Notice(s"一次性触发器 ${t.name.value} 没做", s"到点时${miss.why}，这次任务没有执行，触发器已结束、不会再补。", target))
       .catchAll(e => ZIO.logError(s"通知用户「触发器 ${t.name.value} 没做」失败：${e.message}"))
       .unit
 

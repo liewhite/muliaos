@@ -32,6 +32,34 @@ object ScheduleSpec extends ZIOSpecDefault:
 
   private val say: muliao.models.llm.ModelRequest => Script = _ => Script.Say(List(text("收到")))
 
+  /** 一次性的先试跑一次，试跑开的会话停在 `state` 时到点：这次作废、触发器结束，只推送一条「没做」，点开去挡路的会话。 */
+  private def onceBlockedBy(script: muliao.models.llm.ModelRequest => Script, state: WorkState) =
+    ZIO.scoped(fresh(script)(
+      for
+        a  <- agent("bot")
+        tg <- triggers
+        t  <- tg.create(NewTrigger("remind", a, TriggerConfig.Once("2026-01-01T08:02:00"), "提醒"))
+        r  <- tg.run(t.id, muliao.contract.AskOrigin.Background)
+        s  <- ZIO.fromOption(r.session).orElseFail(AppError.Internal("试跑没开会话"))
+        _  <- eventually(s"试跑的会话$state")(stateOf(s))(_ == state)
+        _  <- TestClock.adjust(2.minutes)
+        n  <- eventually("推送没做")(inbox)(_.nonEmpty)
+        v  <- eventually("结束")(tg.view(t.id))(_.finishedAt.nonEmpty)
+        _  <- pause(200.millis)
+        n2 <- inbox
+        ss <- triggerSessions(a)
+        _  <- ZIO.serviceWithZIO[Sessions](_.stop(List(s)))
+      yield assertTrue(
+        n2.size == 1,
+        n.head.title.contains("remind 没做"),
+        n.head.body.contains("还没做完"),
+        n.head.body.contains("不会再补"),
+        n.head.session.contains(s),
+        ss.map(_.id) == List(s),
+        v.lastSession.contains(s)
+      )
+    ))
+
   def spec = suite("定时与一次性（测试时钟）")(
     test("定时：到点触发、每次开新会话交出处理说明，下次到期往后推") {
       ZIO.scoped(fresh(say)(
@@ -190,6 +218,27 @@ object ScheduleSpec extends ZIOSpecDefault:
           upd.isLeft,
           same.id != t.id
         )
+      ))
+    },
+    test("一次性：试跑开的会话到点还在跑，这次作废并推送没做") {
+      onceBlockedBy(_ => Script.Hang(), WorkState.Running)
+    },
+    test("一次性：试跑开的会话到点在等待，只推送没做，不再发「被挡住」") {
+      onceBlockedBy(_ => Script.Say(List(call("c1", "approve_me", "{}"))), WorkState.Waiting)
+    },
+    test("一次性：到点前置检查失败，只推送用户没做，不记故障、不开告警会话") {
+      ZIO.scoped(fresh(say)(
+        for
+          a  <- agent("bot")
+          tg <- triggers
+          t  <- tg.create(NewTrigger("remind", a, TriggerConfig.Once("2026-01-01T08:02:00"), "提醒", precheck = Some(PrecheckSpec("exit 1"))))
+          _  <- TestClock.adjust(2.minutes)
+          n  <- eventually("推送没做")(inbox)(_.nonEmpty)
+          _  <- pause(300.millis)
+          n2 <- inbox
+          ss <- triggerSessions(a)
+          v  <- tg.view(t.id)
+        yield assertTrue(n2.size == 1, n.head.body.contains("前置检查失败"), ss.isEmpty, v.faults.isEmpty, v.finishedAt.nonEmpty)
       ))
     },
     test("agent 已归档：一次性到点推送用户说没做，定时的跳过") {

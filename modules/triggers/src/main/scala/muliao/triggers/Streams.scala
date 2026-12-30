@@ -98,9 +98,9 @@ private[triggers] final case class Streams(core: Core, scope: Scope, hosted: Ref
             case None =>
               queue.takeAll.flatMap { more =>
                 fire(t, Occasion.Events(lines ++ more)).flatMap {
-                  case Fired.Blocked(_) => Clock.sleep(tuning.busyPoll) *> deliver(lines ++ more)
-                  case Fired.NotDone(why) => ZIO.logWarning(s"常驻流 ${t.name.value} 的事件没交出去：$why")
-                  case _                  => ZIO.unit
+                  case Fired.Missed(Miss.Busy(_))     => Clock.sleep(tuning.busyPoll) *> deliver(lines ++ more)
+                  case Fired.Missed(Miss.Failed(why)) => ZIO.logWarning(s"常驻流 ${t.name.value} 的事件没交出去：$why")
+                  case Fired.Started(_) | Fired.Quiet(_) => ZIO.unit
                 }
               }
           }

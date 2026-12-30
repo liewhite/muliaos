@@ -39,14 +39,19 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
       }
     )
 
-  /** 没做成：错过就没有下一次的（一次性）告诉用户，其余记日志。 */
-  private def missed(t: Trigger, why: String): UIO[Unit] =
-    if t.mode.reportsMiss then notDone(t, why) else ZIO.logWarning(s"触发器 ${t.name.value} 这次没触发：$why")
+  /** 没做成：消耗这次到期后已结束的（一次性，错过就没有下一次）告诉用户；定时的被挡住已计入连续跳过，其余记日志。 */
+  private def missed(t: Trigger, miss: Miss): UIO[Unit] =
+    if t.mode.finished then notDone(t, miss)
+    else
+      miss match
+        case Miss.Busy(_)      => ZIO.unit
+        case Miss.Failed(why) => ZIO.logWarning(s"触发器 ${t.name.value} 这次没触发：$why")
 
+  /** `t` 是消耗过这次到期的（一次性的已结束）。 */
   private def fireDue(t: Trigger): UIO[Unit] =
     fire(t, Occasion.Due)
       .flatMap {
-        case Fired.NotDone(why) => missed(t, why)
-        case _                  => ZIO.unit
+        case Fired.Missed(m)                  => missed(t, m)
+        case Fired.Started(_) | Fired.Quiet(_) => ZIO.unit
       }
-      .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> missed(t, s"触发出错（${e.message}）"))
+      .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> missed(t, Miss.Failed(s"触发出错（${e.message}）")))
