@@ -27,7 +27,8 @@ object RulesSpec extends ZIOSpecDefault:
         h(waiting, Map(two -> IssueStatus.Done).get) == Handling.Worked(bob),
         h(base.copy(status = IssueStatus.Blocked)) == Handling.Parked(bob, IssueStatus.Blocked),
         h(base.copy(assignee = Some(Assignee.User))) == Handling.WithUser,
-        h(base.copy(assignee = None)) == Handling.Unassigned
+        h(base.copy(assignee = None)) == Handling.Unassigned,
+        h(base.copy(status = IssueStatus.Done, assignee = Some(Assignee.User))) == Handling.Closed(IssueStatus.Done)
       )
     },
     test("投给谁：在做且不等上游投给指派的 agent；它在自己的 issue 会话里做的不投回；在别的会话里做的照投") {
@@ -51,7 +52,10 @@ object RulesSpec extends ZIOSpecDefault:
         Rules.recipients(h(toUser), toUser, By.user, List(Activity.Commented("x")), handed) == List(bob),
         Rules.recipients(h(toUser), toUser, By.user, List(Activity.Commented("x")), Nil) == List(carol),
         Rules.recipients(h(backlog), backlog, By.user, List(Activity.PriorityChanged(Priority.Unset, Priority.High)), Nil).isEmpty,
-        Rules.recipients(h(backlog), backlog, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty
+        Rules.recipients(h(backlog), backlog, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty,
+        // 带留言的叫停投给指派的 agent，不带留言的不投
+        Rules.recipients(h(backlog), backlog, By(Actor.Agent(carol, None)), List(Activity.Stopped, Activity.Commented("收尾")), Nil) == List(bob),
+        Rules.recipients(h(backlog), backlog, By(Actor.Agent(carol, None)), List(Activity.Stopped), Nil).isEmpty
       )
     },
     test("停滞：该有人处理、会话空闲或还没有") {
@@ -134,6 +138,22 @@ object RulesSpec extends ZIOSpecDefault:
         Halt.make(IssueStatus.InProgress, Some("改做 X")).map(_.message).contains(Some("改做 X")),
         Halt.make(IssueStatus.Done, Some("x")).isLeft,
         Halt.make(IssueStatus.InReview, None).isLeft
+      )
+    },
+    test("后果的文字：由去向写出；没改动、已结束、叫停留言、投不进、通知用户、下游各一种说法") {
+      val r = Render(a => a.value, java.time.ZoneId.of("UTC"))
+      def am(reach: Reach, told: Boolean = false, downs: List[Reach] = Nil) = r.aftermath(Aftermath(reach, told, downs))
+      assertTrue(
+        am(Reach(one, Handling.Worked(bob), None)) == "没有改动（给的值和现在一样），什么都没记。现在：bob 在处理",
+        am(Reach(one, Handling.Closed(IssueStatus.Done), Some(Nil))) == "已 done；这次的动态没投给任何 agent，只留在时间线上",
+        am(Reach(one, Handling.Parked(bob, IssueStatus.Blocked), Some(List(bob -> Delivery.Delivered)))) ==
+          "指派给 bob，状态 blocked：改成 in_progress 才会把平时的动态投给它；这次的动态已投进 bob 处理它的会话",
+        am(Reach(one, Handling.Worked(bob), Some(List(bob -> Delivery.Failed("已归档"))))) == "bob 在处理；没能投给 bob：已归档",
+        am(Reach(one, Handling.WithUser, Some(Nil)), told = true,
+          List(Reach(two, Handling.Waiting(carol, List(one -> IssueStatus.InReview)), None))) ==
+          "在用户手上；这次的动态没投给任何 agent，只留在时间线上；已推送通知给用户\n下游 #2：指派给 carol，等上游 #1（in_review）都结束（done 或 cancelled）才会把动态投给它",
+        r.halted(Halted(Nil, Aftermath(Reach(one, Handling.Closed(IssueStatus.Cancelled), Some(Nil)), false, Nil))) ==
+          "没有在跑的会话，什么都没停。现在：已 cancelled；这次的动态没投给任何 agent，只留在时间线上"
       )
     }
   )

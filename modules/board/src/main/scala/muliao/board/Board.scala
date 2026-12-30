@@ -138,28 +138,28 @@ object Board:
 
     /** 不投递时一个 issue 的去向（按事务里当时的状态）。 */
     private def reachOf(i: Issue): Tx[Reach] =
-      Repo.statuses(i.dependsOn).map(st => Reach(i.id, Rules.handling(i, st.get), Nil, Nil))
+      Repo.statuses(i.dependsOn).map(st => Reach(i.id, Rules.handling(i, st.get), None))
 
-    /** 把这批动态投给该收的 agent（`also`：另外一定要投的，如叫停留言；`attached`：这批动态带的附件，已在事务外查到），
-      * 返回去向：由谁处理、投给了谁、投不进谁（投不进的时间线上也有记）。附件跟着整批投：带附件的（建 issue、评论）每批只有这一条动态。
+    /** 把这批动态投给该收的 agent（[[Rules.recipients]]；`attached`：这批动态带的附件，已在事务外查到），
+      * 返回去向：由谁处理、投给了谁、各自投没投进（投不进的时间线上也有记）。附件跟着整批投：带附件的（建 issue、评论）每批只有这一条动态。
       */
-    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[Reach] =
+    private def dispatch(by: By, issue: Issue, events: List[IssueEvent], attached: List[UploadRow] = Nil): Tx[Reach] =
       for
         st     <- Repo.statuses(issue.dependsOn)
         all    <- Repo.eventsOf(issue.id)
         h       = Rules.handling(issue, st.get)
-        targets = (Rules.recipients(h, issue, by, events.map(_.activity), all) ++ also).distinct
+        targets = Rules.recipients(h, issue, by, events.map(_.activity), all)
         r      <- render(List(issue), events)
-        failed <- ZIO.foreach(targets) { a =>
+        sent   <- ZIO.foreach(targets) { a =>
                     sessions
                       .deliverIn(Address.IssueOf(a, issue.id, s"#${issue.id.value} ${issue.title}"), Source.Issue(issue.id), r.letter(issue, st.get, events), attached)
                       .zipRight(Repo.clearNudge(issue.id, a))
-                      .as(Option.empty[(AgentId, String)])
+                      .as(a -> (Delivery.Delivered: Delivery))
                       .catchSome { case AppError.Domain(_, why) =>
-                        record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).as(Some(a -> why))
+                        record(issue.id, Actor.System(None), List(Activity.DeliveryFailed(a, why))).as(a -> Delivery.Failed(why))
                       }
-                  }.map(_.flatten)
-      yield Reach(issue.id, h, targets.filterNot(a => failed.exists(_._1 == a)), failed)
+                  }
+      yield Reach(issue.id, h, Some(sent))
 
     /** 状态变了时各下游的去向。「结束与否」变了的，在每个下游记一条动态并投递（最后一个上游结束时下游收到第一封信）；
       * 没变的（如 in_progress → in_review）下游不受影响，只算去向。状态没变不涉及下游。
@@ -191,7 +191,6 @@ object Board:
         after0: Issue,
         changes: List[Activity],
         said: Option[String] = None,
-        also: Option[AgentId] = None,
         attached: List[UploadRow] = Nil
     ): Tx[Aftermath] =
       for
@@ -206,7 +205,7 @@ object Board:
                    evs   <- record(after.id, by.actor, all)
                    downs <- downstreamAfter(by, before.status, after)
                    told  <- announce(after, all)
-                   reach <- dispatch(by, after, evs, also, attached)
+                   reach <- dispatch(by, after, evs, attached)
                  yield Aftermath(reach, told, downs)
       yield out
 
@@ -422,13 +421,13 @@ object Board:
         (stopped, out) <- sessions.stopWith(links.map(_.session), halted(by, id, halt))
       yield Halted(stopped, out)
 
-    /** 叫停后 issue 的改动：记叫停、改状态、留言投给指派的 agent。 */
+    /** 叫停后 issue 的改动：记叫停、改状态、留言（投给指派的 agent，见 [[Rules.recipients]]）。 */
     private def halted(by: By, id: IssueId, halt: Halt): Tx[Aftermath] =
       for
         i      <- Repo.require(id)
         after   = i.copy(status = halt.status)
         changes = List(Some(Activity.Stopped), Option.when(i.status != after.status)(Activity.StatusChanged(i.status, after.status))).flatten
-        out    <- apply(by, i, after, changes, said = halt.message, also = halt.message.flatMap(_ => after.assignedAgent))
+        out    <- apply(by, i, after, changes, said = halt.message)
       yield out
 
     def start(id: IssueId): IO[AppError, Unit] =

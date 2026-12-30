@@ -127,13 +127,17 @@ final case class Patch(
 
 /** 一个 issue 现在由谁处理，从状态、指派、上游推出来（见 [[Rules.handling]]）。只有 [[Worked]] 有 agent 在处理、收得到动态。 */
 enum Handling:
+  /** 已结束（done、cancelled），不管指派给谁 */
+  case Closed(status: IssueStatus)
   /** in_progress、指派给 agent、上游都已结束 */
   case Worked(agent: AgentId)
   /** in_progress、指派给 agent，在等这些还没结束的上游（编号与现在的状态） */
   case Waiting(agent: AgentId, upstream: List[(IssueId, IssueStatus)])
-  /** 指派给 agent，但不是 in_progress */
+  /** 没结束、指派给 agent，但不是 in_progress */
   case Parked(agent: AgentId, status: IssueStatus)
+  /** 没结束、指派给用户 */
   case WithUser
+  /** 没结束、没指派 */
   case Unassigned
 
   def worker: Option[AgentId] = this match
@@ -147,11 +151,19 @@ enum Handling:
     case Parked(a, _)  => Some(a)
     case _             => None
 
-/** 一次改动后一个 issue 的去向：由谁处理、这次投给了谁、投不进谁（及原因）。 */
-final case class Reach(issue: IssueId, handling: Handling, delivered: List[AgentId], failed: List[(AgentId, String)]):
-  def agents: Set[AgentId] = (handling.assigned.toList ++ delivered ++ failed.map(_._1)).toSet
+/** 投给一个 agent 的结果。 */
+enum Delivery:
+  case Delivered
+  /** 投不进它的 issue 会话（如 agent 已归档），原因 */
+  case Failed(why: String)
 
-/** 一次改动的后果（平台顺带做的事）：本 issue 的去向、是否通知了用户（这次有交接）、状态变了时各下游的去向。 */
+/** 一次改动后一个 issue 的去向：由谁处理；`sent`：这次在它上面记了动态时投给了谁、各自的结果（None：这次在它上面没记动态）。 */
+final case class Reach(issue: IssueId, handling: Handling, sent: Option[List[(AgentId, Delivery)]]):
+  def agents: Set[AgentId] = (handling.assigned.toList ++ sent.toList.flatten.map(_._1)).toSet
+
+/** 一次改动的后果（平台顺带做的事）：本 issue 的去向（`reach.sent` 为 None 即什么都没改）、是否通知了用户（这次有交接）、
+  * 状态变了时各下游的去向。
+  */
 final case class Aftermath(reach: Reach, notifiedUser: Boolean, downstream: List[Reach]):
   def agents: Set[AgentId] = (reach :: downstream).flatMap(_.agents).toSet
 

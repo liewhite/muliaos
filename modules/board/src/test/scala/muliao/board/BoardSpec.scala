@@ -176,9 +176,9 @@ object BoardSpec extends ZIOSpecDefault:
             pDet.summary.waitingOn == List(down),
             aDet.blocks.map(_.id).toSet == Set(down, parent),
             // 设 done 的后果：自己已结束；下游 B 不再等、投给了 carol；父 P 还是 backlog 没人处理
-            done.reach == Reach(up, Handling.Parked(bob, IssueStatus.Done), Nil, Nil),
+            done.reach == Reach(up, Handling.Closed(IssueStatus.Done), Some(Nil)),
             !done.notifiedUser,
-            done.downstream.find(_.issue == down).contains(Reach(down, Handling.Worked(carol), List(carol), Nil)),
+            done.downstream.find(_.issue == down).contains(Reach(down, Handling.Worked(carol), Some(List(carol -> Delivery.Delivered)))),
             done.downstream.find(_.issue == parent).map(_.handling).contains(Handling.Unassigned)
           )
       ))
@@ -203,7 +203,7 @@ object BoardSpec extends ZIOSpecDefault:
           ls2(2).contains("动一动"),
           ls2(3).contains("请表态"),
           !sum2.stalled,
-          rev == Aftermath(Reach(iid(1), Handling.WithUser, Nil, Nil), notifiedUser = true, Nil),
+          rev == Aftermath(Reach(iid(1), Handling.WithUser, Some(Nil)), notifiedUser = true, Nil),
           ls3.size == 4
         )
       ))
@@ -321,7 +321,7 @@ object BoardSpec extends ZIOSpecDefault:
           ls1.size == 1,
           own.left.exists(_.message.contains("自己的会话")),
           halted.stopped == List(s2),
-          halted.aftermath.reach == Reach(iid(2), Handling.Parked(bob, IssueStatus.Blocked), List(bob), Nil),
+          halted.aftermath.reach == Reach(iid(2), Handling.Parked(bob, IssueStatus.Blocked), Some(List(bob -> Delivery.Delivered))),
           tl2.exists(i => i.kind == "notice" && i.noticeKind.contains("Stopped")),
           ls2(1).contains("carol 叫停了处理它的会话"),
           ls2(1).contains("先别做了，收尾"),
@@ -392,7 +392,7 @@ object BoardSpec extends ZIOSpecDefault:
           val show = out.find(_.startsWith("# Issue #1")).getOrElse("")
           val tail = out.find(s => s.startsWith("# Issue #1") && s.contains("只列最近")).getOrElse("")
           assertTrue(
-            out.exists(_ == "已建 #1（in_progress）B：指派给 bob，等上游 #2（in_progress）都结束（done 或 cancelled）才投给它；这次的动态没投给任何 agent，只留在时间线上\n已建 #2（in_progress）A：bob 在处理；这次的动态已投进 bob 处理它的会话"),
+            out.exists(_ == "已建 #1（in_progress）B：指派给 bob，等上游 #2（in_progress）都结束（done 或 cancelled）才会把动态投给它；这次的动态没投给任何 agent，只留在时间线上\n已建 #2（in_progress）A：bob 在处理；这次的动态已投进 bob 处理它的会话"),
             all.find(_.id == iid(1)).exists(_.dependsOn == List(iid(2))),
             list.exists(_.toString.contains("\"waiting_on\":[2]")),
             list.exists(_.toString.contains("\"assignee\":\"bob\"")),

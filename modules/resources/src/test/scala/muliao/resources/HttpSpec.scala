@@ -95,7 +95,7 @@ object HttpSpec extends ZIOSpecDefault:
           assertTrue(
             put.status == 200,
             bad.status == 400,
-            bad.body.contains("relay-hots"),
+            bad.body.contains("规则 `use:skill:relay-hots` 现在指不到任何东西：没有名字匹配 relay-hots 的 skill。"),
             roles.find(_.name.value == "trader").exists(_.members.map(_.value) == List("bob")),
             roles.exists(r => r.name.value == "base" && r.builtin),
             checks(0).matches == List("skill:relay-host"),

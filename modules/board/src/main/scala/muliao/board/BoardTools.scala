@@ -299,12 +299,7 @@ object BoardTools:
           h  <- ZIO.fromEither(Halt.make(in.status.value, in.message)).mapError(AppError.invalid)
           out <- board.stop(by(ctx), id, h)
         yield out
-      )(_.aftermath.agents) { (r, h) =>
-        val stopped =
-          if h.stopped.isEmpty then "没有在跑的会话，什么都没停"
-          else s"停下了 ${h.stopped.size} 个会话（含开出的 thread）：${h.stopped.map(_.value).mkString("、")}"
-        s"已叫停 #${h.aftermath.reach.issue.value}：$stopped。现在：${r.aftermath(h.aftermath)}"
-      }
+      )(_.aftermath.agents)((r, h) => s"已叫停 #${h.aftermath.reach.issue.value}：${r.halted(h)}")
     }
 
     List(issueList, issueShow, issueCreate, issueUpdate, issueComment, issueStop)

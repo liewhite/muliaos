@@ -57,8 +57,10 @@ object ToolArgs:
   /** 参数里的一处问题。 */
   private[toolkit] enum Problem:
     case Missing, Unknown, Duplicate
-    /** 类型或取值不对：该是什么（从 JSON Schema 写出）、收到的是哪种 JSON 值 */
+    /** 类型不对：该是什么（从 JSON Schema 写出）、收到的是哪种 JSON 值 */
     case Mismatch(expected: String, got: String)
+    /** 类型对、取值不合格（枚举外的值、转换校验不过）：该是什么 */
+    case Invalid(expected: String)
 
   /** 一处问题与它的位置（字段名与 `[下标]`，从外到里）。 */
   private[toolkit] final case class Issue(path: List[String], problem: Problem)
@@ -67,7 +69,23 @@ object ToolArgs:
     * 里面都没问题而这一层自己解码不了（类型不对、枚举外的值、转换校验不过）就是这一层。找不到时归到参数整体。
     */
   private[toolkit] def locate(schema: Schema[?], json: Json, path: List[String]): Issue =
-    find(schema, json, path).getOrElse(Issue(path, Problem.Mismatch(shape(jsonSchema(schema)), kindOf(json))))
+    find(schema, json, path).getOrElse(here(schema, json, path))
+
+  /** 问题就在这一层：JSON 的种类和 schema 的类型对得上就是取值不合格，否则是类型不对。 */
+  private def here(schema: Schema[?], json: Json, path: List[String]): Issue =
+    val js = jsonSchema(schema)
+    val sameType = (field(js, "type"), json) match
+      case (Some(Json.Str("string")), _: Json.Str)                       => true
+      case (Some(Json.Str("integer" | "number")), _: Json.Num)          => true
+      case (Some(Json.Str("boolean")), _: Json.Bool)                     => true
+      case (Some(Json.Str("array")), _: Json.Arr)                        => true
+      case (Some(Json.Str("object")), _: Json.Obj)                       => true
+      case _                                                             => false
+    Issue(path, if sameType then Problem.Invalid(shape(js)) else Problem.Mismatch(shape(js), kindOf(json)))
+
+  private def field(j: Json, k: String): Option[Json] = j match
+    case Json.Obj(fs) => fs.collectFirst { case (`k`, v) => v }
+    case _            => None
 
   private def find(schema: Schema[?], json: Json, path: List[String]): Option[Issue] =
     val inner: Option[Issue] = (unwrap(schema), json) match
@@ -85,9 +103,7 @@ object ToolArgs:
       case (m: Schema.Map[?, ?], Json.Obj(fs))         => fs.iterator.flatMap((k, v) => find(m.valueSchema, v, path :+ k)).nextOption()
       case _                                           => None
     inner.orElse(
-      Option.when(JsonCodec.jsonDecoder(schema.asInstanceOf[Schema[Any]]).fromJsonAST(json).isLeft)(
-        Issue(path, Problem.Mismatch(shape(jsonSchema(schema)), kindOf(json)))
-      )
+      Option.when(JsonCodec.jsonDecoder(schema.asInstanceOf[Schema[Any]]).fromJsonAST(json).isLeft)(here(schema, json, path))
     )
 
   private def element(s: Schema[?], xs: Chunk[Json], path: List[String]): Option[Issue] =
@@ -95,9 +111,7 @@ object ToolArgs:
 
   /** JSON Schema 写成一句「该是什么」。 */
   private def shape(j: Json): String =
-    def field(k: String): Option[Json] = j match
-      case Json.Obj(fs) => fs.collectFirst { case (`k`, v) => v }
-      case _            => None
+    def field(k: String): Option[Json] = ToolArgs.field(j, k)
     (field("type"), field("enum"), field("oneOf")) match
       case (_, Some(Json.Arr(vs)), _) => s"取值之一：${vs.map(v => v.asString.getOrElse(v.toString)).mkString("、")}"
       case (_, _, Some(_))            => "对象（几种写法之一，见参数说明）"
@@ -122,7 +136,8 @@ object ToolArgs:
       case Problem.Missing             => "缺少这个必填参数"
       case Problem.Unknown             => "没有这个参数"
       case Problem.Duplicate           => "这个参数写了不止一次"
-      case Problem.Mismatch(want, got) => s"类型或取值不对，该是$want，收到的是$got"
+      case Problem.Mismatch(want, got) => s"类型不对，该是$want，收到的是$got"
+      case Problem.Invalid(want)       => s"取值不合格，该是$want"
     val path  = i.path.foldLeft("")((acc, p) => if p.startsWith("[") || acc.isEmpty then acc + p else s"$acc.$p")
     val where = if path.isEmpty then "参数整体" else s"参数 `$path`"
     s"$where：$problem。请对照参数说明改了再调用。"

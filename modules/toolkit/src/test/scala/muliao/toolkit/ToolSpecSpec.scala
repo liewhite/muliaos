@@ -164,11 +164,11 @@ object ToolSpecSpec extends ZIOSpecDefault:
         list  <- err("""{"path":"p","edits":"SECRET"}""")
         extra <- run.invoke(parse("""{"path":"p","nope":1}"""), ctx).either
       yield assertTrue(
-        count == "参数 `count`：类型或取值不对，该是整数，收到的是字符串。请对照参数说明改了再调用。",
-        deep == "参数 `edits[1].newText`：类型或取值不对，该是字符串，收到的是数字。请对照参数说明改了再调用。",
+        count == "参数 `count`：类型不对，该是整数，收到的是字符串。请对照参数说明改了再调用。",
+        deep == "参数 `edits[1].newText`：类型不对，该是字符串，收到的是数字。请对照参数说明改了再调用。",
         miss == "参数 `edits[0].newText`：缺少这个必填参数。请对照参数说明改了再调用。",
-        enumV == "参数 `state`：类型或取值不对，该是取值之一：running、suspended、finished、failed、stopped，收到的是字符串。请对照参数说明改了再调用。",
-        list == "参数 `edits`：类型或取值不对，该是数组（每项是对象（字段见参数说明）），收到的是字符串。请对照参数说明改了再调用。",
+        enumV == "参数 `state`：取值不合格，该是取值之一：running、suspended、finished、failed、stopped。请对照参数说明改了再调用。",
+        list == "参数 `edits`：类型不对，该是数组（每项是对象（字段见参数说明）），收到的是字符串。请对照参数说明改了再调用。",
         extra.left.toOption.forall(_.toString.contains("`nope`：没有这个参数"))
       )
     },

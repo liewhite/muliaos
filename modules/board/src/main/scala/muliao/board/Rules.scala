@@ -13,11 +13,12 @@ object Rules:
   def waitingOn(i: Issue, statusOf: IssueId => Option[IssueStatus]): List[IssueId] =
     i.dependsOn.filter(d => statusOf(d).exists(!_.finished))
 
-  /** 现在由谁处理：指派给 agent 且 in_progress 时，上游都结束了就是它在处理，否则在等上游。 */
+  /** 现在由谁处理：已结束的不管指派；指派给 agent 且 in_progress 时，上游都结束了就是它在处理，否则在等上游。 */
   def handling(i: Issue, statusOf: IssueId => Option[IssueStatus]): Handling =
     i.assignee match
-      case None                => Handling.Unassigned
-      case Some(Assignee.User) => Handling.WithUser
+      case _ if i.status.finished => Handling.Closed(i.status)
+      case None                   => Handling.Unassigned
+      case Some(Assignee.User)    => Handling.WithUser
       case Some(Assignee.Agent(a)) =>
         if i.status != IssueStatus.InProgress then Handling.Parked(a, i.status)
         else
@@ -29,18 +30,19 @@ object Rules:
   def stalled(h: Handling, session: Option[WorkState]): Boolean =
     h.worker.isDefined && session.forall(_ == WorkState.Idle)
 
-  /** 一批动态投给谁：有 agent 在处理就投给它（它在自己的 issue 会话里做的不投回）；没人处理时，用户的评论按 [[returnTo]] 投。
-    * `history`：这个 issue 的全部动态（含这一批）。
+  /** 一批动态投给谁：有 agent 在处理就投给它（它在自己的 issue 会话里做的不投回）。没人处理时：带留言的叫停投给指派的 agent
+    * （让它照留言收尾），用户的评论按 [[returnTo]] 投。`history`：这个 issue 的全部动态（含这一批）。
     */
   def recipients(h: Handling, i: Issue, by: By, activities: List[Activity], history: List[IssueEvent]): List[AgentId] =
+    val commented = activities.exists {
+      case Activity.Commented(_, _) => true
+      case _                        => false
+    }
     h.worker match
       case Some(a) => if by.isOwnWork(a, i.id) then Nil else List(a)
-      case None =>
-        val userComment = by.actor == Actor.User && activities.exists {
-          case Activity.Commented(_, _) => true
-          case _                        => false
-        }
-        if userComment then returnTo(i, history).toList else Nil
+      case None if commented && activities.contains(Activity.Stopped) => i.assignedAgent.toList
+      case None if commented && by.actor == Actor.User                => returnTo(i, history).toList
+      case None                                                       => Nil
 
   /** 按补丁改，得到改后的 issue 与每个字段一条动态（没变的字段不记）。 */
   def diff(i: Issue, p: Patch): (Issue, List[Activity]) =
@@ -160,27 +162,39 @@ final class Render(names: AgentId => String, zone: ZoneId):
     val head         = s"- [${time(e.at)}] ${actor(e.actor)} $text" + (if n > 0 then s"（附 $n 个文件，见本条消息的附件）" else "")
     body.fold(head)(b => head + "：\n" + b.linesIterator.map("  " + _).mkString("\n"))
 
-  /** 一个 issue 的去向：由谁处理（不处理的说要满足什么才会投），这次投给了谁、投不进谁。 */
+  /** 一个 issue 的去向：由谁处理（不处理的说平时的动态要满足什么才投），这次记了动态时投给了谁、投不进谁。 */
   def reach(r: Reach): String =
     val state = r.handling match
-      case Handling.Worked(a) => s"${names(a)} 在处理"
+      case Handling.Closed(s)  => s"已 ${s.label}"
+      case Handling.Worked(a)  => s"${names(a)} 在处理"
       case Handling.Waiting(a, ups) =>
-        s"指派给 ${names(a)}，等上游 ${ups.map((u, s) => s"#${u.value}（${s.label}）").mkString("、")}都结束（done 或 cancelled）才投给它"
-      case Handling.Parked(_, s) if s.finished => s"已 ${s.label}"
-      case Handling.Parked(a, s)               => s"指派给 ${names(a)}，状态 ${s.label}：改成 in_progress 才会投给它"
-      case Handling.WithUser                   => "在用户手上"
-      case Handling.Unassigned                 => "没有指派，没人处理"
-    val delivered = (r.delivered, r.handling.worker) match
-      case (Nil, None) => List("这次的动态没投给任何 agent，只留在时间线上")
-      case (Nil, _)    => Nil
-      case (as, _)     => List(s"这次的动态已投进 ${as.map(names).mkString("、")} 处理它的会话")
-    val failed = r.failed.map((a, why) => s"没能投给 ${names(a)}：$why")
-    (state :: delivered ++ failed).mkString("；")
+        s"指派给 ${names(a)}，等上游 ${ups.map((u, s) => s"#${u.value}（${s.label}）").mkString("、")}都结束（done 或 cancelled）才会把动态投给它"
+      case Handling.Parked(a, s) => s"指派给 ${names(a)}，状态 ${s.label}：改成 in_progress 才会把平时的动态投给它"
+      case Handling.WithUser     => "在用户手上"
+      case Handling.Unassigned   => "没有指派，没人处理"
+    val sent = r.sent.toList.flatMap { to =>
+      val ok     = to.collect { case (a, Delivery.Delivered) => names(a) }
+      val failed = to.collect { case (a, Delivery.Failed(why)) => s"没能投给 ${names(a)}：$why" }
+      val head = (ok, r.handling.worker) match
+        case (Nil, None) if failed.isEmpty => List("这次的动态没投给任何 agent，只留在时间线上")
+        case (Nil, _)                      => Nil
+        case (as, _)                       => List(s"这次的动态已投进 ${as.mkString("、")} 处理它的会话")
+      head ++ failed
+    }
+    (state :: sent).mkString("；")
 
-  /** 一次改动的后果：本 issue 的去向、是否通知了用户，状态变了时每个下游一行。 */
+  /** 一次改动的后果：什么都没改时先说明；本 issue 的去向、是否通知了用户，状态变了时每个下游一行。 */
   def aftermath(a: Aftermath): String =
-    val self = reach(a.reach) + (if a.notifiedUser then "；已推送通知给用户" else "")
+    val unchanged = if a.reach.sent.isEmpty then "没有改动（给的值和现在一样），什么都没记。现在：" else ""
+    val self      = unchanged + reach(a.reach) + (if a.notifiedUser then "；已推送通知给用户" else "")
     (self :: a.downstream.map(d => s"下游 #${d.issue.value}：${reach(d)}")).mkString("\n")
+
+  /** 叫停的后果：停下了哪些会话，再是改状态的后果。 */
+  def halted(h: Halted): String =
+    val stopped =
+      if h.stopped.isEmpty then "没有在跑的会话，什么都没停"
+      else s"停下了 ${h.stopped.size} 个会话（含开出的 thread）：${h.stopped.map(_.value).mkString("、")}"
+    s"$stopped。现在：${aftermath(h.aftermath)}"
 
   /** 一行摘要：标题、状态、指派、依赖。 */
   def summary(i: Issue, statusOf: IssueId => Option[IssueStatus]): String =

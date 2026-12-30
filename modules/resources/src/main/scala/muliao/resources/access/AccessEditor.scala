@@ -11,21 +11,17 @@ import zio.*
 /** 规则改动的校验：只拦这次新出现的问题，已有的问题不挡路（否则一处旧问题会让整个文件改不动）。 */
 object AccessValidation:
 
-  /** 规则能匹配到的现有对象：工具或已加载的资源。 */
-  def matchesSomething(rule: Rule, snapshot: Snapshot, tools: List[String]): Boolean =
-    rule.selector match
-      case Selector.Path(_) => true
-      case Selector.Named(kinds, glob) =>
-        (kinds(AssetKind.Tool) && tools.exists(glob.matches)) ||
-        snapshot.named.exists(a => kinds(a.kind) && glob.matches(a.name))
-
-  /** 规则匹配不到任何现有对象时，按它写的种类和名字说明现在没有什么，以及两种可能（名字写错、资源还没建）各怎么办。 */
+  /** 规则匹配不到任何现有对象（工具或已加载的资源）时，按它写的种类和名字说明现在没有什么，以及两种可能（名字写错、资源还没建）各怎么办。 */
   def unmatched(rule: Rule, snapshot: Snapshot, tools: List[String]): Option[String] =
     rule.selector match
-      case Selector.Named(kinds, glob) if !matchesSomething(rule, snapshot, tools) =>
-        val what = AssetKind.values.filter(kinds).map(_.label).mkString(" / ")
-        Some(s"规则 `${rule.text}` 现在指不到任何东西：没有名字匹配 ${glob.text} 的 $what。规则只能指向已有的工具或资源：名字写错就改正，还没建的先建好再加规则")
-      case _ => None
+      case Selector.Path(_) => None
+      case Selector.Named(kinds, glob) =>
+        val found = (kinds(AssetKind.Tool) && tools.exists(glob.matches)) || snapshot.named.exists(a => kinds(a.kind) && glob.matches(a.name))
+        val what  = AssetKind.values.filter(kinds).map(_.label).mkString(" / ")
+        Option.unless(found)(s"规则 `${rule.text}` 现在指不到任何东西：没有名字匹配 ${glob.text} 的 $what。规则只能指向已有的工具或资源：名字写错就改正，还没建的先建好再加规则")
+
+  /** 规则能匹配到现有对象（见 [[unmatched]]）。 */
+  def matchesSomething(rule: Rule, snapshot: Snapshot, tools: List[String]): Boolean = unmatched(rule, snapshot, tools).isEmpty
 
   /** `before` 为空表示原来没有这份文件或原来就是坏的。 */
   def check(before: Option[AccessConfig], after: AccessConfig, live: Set[AgentId], snapshot: Snapshot, tools: List[String]): Either[String, Unit] =
