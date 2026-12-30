@@ -402,7 +402,6 @@ object BoardSpec extends ZIOSpecDefault:
           _       <- ss.deliver(Address.To(old1), Letter(Source.User, "旧会话还在吗"))
           _       <- eventually("旧会话回答了")(timeline(old1))(_.count(_.kind == "reply") > oldTl.count(_.kind == "reply"))
           _       <- idle(old1)
-          _       <- Clock.sleep(300.millis)
           lsAfter <- letters(1, bob)
           evAfter <- detail(1).map(_.events.size)
         yield assertTrue(
