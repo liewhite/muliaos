@@ -7,9 +7,13 @@ import zio.*
 /** @param name 名字，也是它的工具名前缀（`<name>_<工具名>`） */
 final case class McpServerSpec(name: String, transport: McpTransport)
 
-/** 代入 `${vault:KEY}` 时取 secret 明文。由资源领域按使用者的权限实现：不存在、无权使用、解不开都以领域错误失败。 */
+/** 使用者能用的 secret，由调用方按使用者的权限实现。 */
 trait SecretLookup:
+  /** 代入 `${vault:KEY}` 时取明文：不存在、无权使用、解不开都以领域错误失败。 */
   def reveal(key: String): IO[AppError, String]
+
+  /** 现存的值的版本（不取明文、不等授权）：值一改就变，不存在或无权使用是 None。复用连接前据此判断用到的 secret 变没变。 */
+  def revision(key: String): Option[Int]
 
 /** 用到的 secret 明文（名字 → 值）：错误信息、工具结果、进程日志里出现就打码。值不出现在 toString 里。 */
 final case class Revealed(values: Map[String, String]):

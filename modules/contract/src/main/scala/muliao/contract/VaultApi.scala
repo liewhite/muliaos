@@ -165,7 +165,7 @@ object SecretValue:
     given sttp.tapir.generic.Configuration = sttp.tapir.generic.Configuration.default.withDiscriminator("kind")
     Schema.derived
 
-/** 谁在等 secret：会话里的某次工具调用（会话页据此把那次调用显示成「等你授权」，而不是「运行中」，#2593）、会话本身（运行开头连 MCP），
+/** 谁在等 secret：会话里的某次工具调用（会话页据此把那次调用显示成「等你授权」，而不是「运行中」，#2593）、会话本身（运行开头新连 MCP），
   * 或没有会话的后台（定时与常驻流的触发器、界面上的立即运行；会话里 trigger_run 的算那次调用）。调用编号只在当前运行里用来对上调用。JSON 里 `kind` 是分支名。
   */
 @jsonDiscriminator("kind")

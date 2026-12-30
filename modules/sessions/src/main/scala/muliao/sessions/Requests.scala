@@ -70,19 +70,21 @@ private[sessions] final case class Requests(
       workspace = ws
     )
 
-  /** 连上它能用、启用了的 MCP server（连接随驱动 fiber 结束而断开）。 */
+  /** 拿到它能用、启用了的 MCP server 的工具，用到这一轮驱动结束；连接按 agent 复用（[[McpConnector]]），只在新连时取 secret。 */
   private def connectMcp(i: SessionInfo, r: RunResources, ws: Path): ZIO[Scope, AppError, McpTools] =
     val specs = Chunk.fromIterable(r.mcps.filter(_.config.enabled).map(m => McpServerSpec(m.name, m.config.transport)))
     if specs.isEmpty then ZIO.succeed(McpTools(Nil, Nil))
     else
-      val purpose = AskPurpose(AskOrigin.Session(i.id), s"连接 MCP：${specs.map(_.name).mkString("、")}（本次运行开头）")
       val lookup = new SecretLookup:
         def reveal(key: String): IO[AppError, String] =
+          val users   = specs.filter(_.transport.secretRefs(key)).map(_.name).mkString("、")
+          val purpose = AskPurpose(AskOrigin.Session(i.id), s"连接 MCP：$users")
           vault.reveal(i.agent, List(key), SecretUse.Mcp, purpose).flatMap(m => ZIO.fromOption(m.get(key)).orElseFail(AppError.invalid(s"取不到 secret $key")))
+        def revision(key: String): Option[Int] = r.secrets.find(_.key == key).map(_.content.body.hashCode)
       resources.writableScope(i.agent).either.flatMap {
         case Left(e) => ZIO.succeed(McpTools(Nil, List(s"MCP 这次没有连：算写沙箱失败（${e.message}）")))
         case Right(scope) =>
-          mcp.connectAll(specs, lookup, Launch(ws, scope)).map(c => McpTools(c.tools.toList, c.problems.toList))
+          mcp.connectAll(i.agent, specs, lookup, Launch(ws, scope)).map(c => McpTools(c.tools.toList, c.problems.toList))
       }
 
   // ---- 窗口 ----

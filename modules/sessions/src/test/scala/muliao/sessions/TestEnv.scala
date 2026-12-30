@@ -75,7 +75,7 @@ object TestEnv:
     Ref.make(f).zip(Ref.make(Chunk.empty[ModelRequest])).map((h, s) => FakeModels(h, s))
 
   val noMcp: McpConnector = new McpConnector:
-    def connectAll(servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected] =
+    def connectAll(owner: AgentId, servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected] =
       ZIO.succeed(Connected(Chunk.empty, Chunk.empty))
     def probe(server: McpServerSpec, secrets: SecretLookup, launch: Launch): IO[AppError, Chunk[String]] = ZIO.succeed(Chunk.empty)
 

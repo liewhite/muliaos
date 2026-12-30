@@ -3,7 +3,8 @@ package muliao.models.mcp
 import io.modelcontextprotocol.client.{McpClient, McpSyncClient}
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport
 import io.modelcontextprotocol.json.{McpJsonDefaults, McpJsonMapper}
-import io.modelcontextprotocol.spec.{McpClientTransport, McpSchema}
+import io.modelcontextprotocol.spec.{McpClientTransport, McpError, McpSchema}
+import muliao.contract.AgentId
 import muliao.exec.{CommandSpec, Exec, Masker, Program, Sandbox, SecretEnv}
 import muliao.platform.AppError
 import muliao.platform.http.{ProxySettings, SystemProxy}
@@ -16,6 +17,7 @@ import java.net.{InetSocketAddress, Proxy, ProxySelector, SocketAddress, URI}
 import java.net.http.{HttpClient, HttpRequest}
 import java.nio.file.Path
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
 
 /** stdio server 以谁的身份跑：工作目录与写沙箱（由调用方按使用者的权限算好）。 */
@@ -26,15 +28,18 @@ final case class Connected(tools: Chunk[Tool[Any, Nothing]], problems: Chunk[Str
 
 /** MCP 客户端：把 MCP server 连成给 agent 的工具。协议细节交给官方 MCP Java SDK。
   *
+  *   - 连接按（使用者，server）复用（#2535）：配置没变就接着用，变了（连接方式、用到的 secret 的值、工作目录或写沙箱）重连；
+  *     调用方的 scope 结束只是放手，没人用满 [[McpConnector.IdleTimeout]] 才断开；stdio 进程退出或调用时连接出错就作废，下次用时重连；
   *   - 一个 server 出问题只影响它自己：secret 取不到、连不上、列不出工具，这次就没有它的工具，原因进 [[Connected.problems]]；
   *   - 工具名是 `<server>_<工具名>`；
   *   - 连接、调用的错误与工具结果里出现代入的 secret 明文就打码成 `[secret:名字]`；
-  *   - 连接归调用方的 scope：scope 结束时断开，stdio server 的整个进程组被结束。
+  *   - 断开时 stdio server 的整个进程组被结束；服务关闭时全部断开。
   */
 trait McpConnector:
-  def connectAll(servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected]
+  /** 给 `owner` 拿到这些 server 的工具，用到调用方的 scope 结束。 */
+  def connectAll(owner: AgentId, servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected]
 
-  /** 试连一个 server，列出它的工具名（不带前缀）。连不上以领域错误交回（调用方改配置）。 */
+  /** 试连一个 server，列出它的工具名（不带前缀）；单独连，用完即断，不进复用。连不上以领域错误交回（调用方改配置）。 */
   def probe(server: McpServerSpec, secrets: SecretLookup, launch: Launch): IO[AppError, Chunk[String]]
 
 object McpConnector:
@@ -42,18 +47,80 @@ object McpConnector:
   val ConnectTimeout: Duration = 30.seconds
   /** 一次工具调用最多等多久 */
   val CallTimeout: Duration = 10.minutes
+  /** 连接没人用多久就断开（用户定，#2535） */
+  val IdleTimeout: Duration = 30.minutes
 
-  /** `connectTimeout`：连接等待时间（测试里用短的，免得连不上的用例真等 30 秒）。 */
-  def layer(connectTimeout: Duration = ConnectTimeout): URLayer[SystemProxy, McpConnector] =
-    ZLayer.fromFunction((proxy: SystemProxy) => Live(proxy, connectTimeout))
+  /** `connectTimeout`、`idleTimeout`：测试里用短的。 */
+  def layer(connectTimeout: Duration = ConnectTimeout, idleTimeout: Duration = IdleTimeout): URLayer[SystemProxy, McpConnector] =
+    ZLayer.scoped {
+      for
+        proxy <- ZIO.service[SystemProxy]
+        pool  <- Ref.make(Map.empty[Key, Pooled])
+        live   = Live(proxy, connectTimeout, idleTimeout, pool)
+        _     <- live.sweep.repeat(Schedule.spaced(Duration.fromMillis(idleTimeout.toMillis / 10).min(1.minute))).forkScoped
+        _     <- ZIO.addFinalizer(live.closeAll)
+      yield live
+    }
 
   private val mapper: McpJsonMapper = McpJsonDefaults.getMapper()
 
-  private final case class Live(proxy: SystemProxy, connectTimeout: Duration) extends McpConnector:
+  /** 复用的单位：谁用哪个 server。 */
+  private final case class Key(owner: AgentId, server: String)
 
-    def connectAll(servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected] =
+  /** 一份连接按什么连的：连接方式（未代入）、用到的 secret 的版本、工作目录与写沙箱。不同就不能复用。 */
+  private final case class Config(transport: McpTransport, revisions: Map[String, Option[Int]], launch: Launch)
+
+  /** 一份连接现在的用法。 */
+  private enum Use:
+    /** 在池里可复用；`users` 为 0 时从 `idleSince` 起空闲。 */
+    case Open(users: Int, idleSince: Long)
+    /** 已移出池（配置变了、连接坏了）：还在用的人用完它，最后一个放手时断开。 */
+    case Retiring(users: Int)
+    case Closed
+
+  /** 一份连接：断开就是关掉 `scope`（客户端、进程都在里面）。 */
+  private final class Conn(val key: Key, val config: Config, scope: Scope.Closeable, use: Ref.Synchronized[Use]):
+    private def close: UIO[Unit] = scope.close(Exit.unit) *> ZIO.logInfo(s"MCP server ${key.server}（${key.owner.value}）的连接已断开")
+
+    /** 接着用它；已作废的不能用。 */
+    def acquire: UIO[Boolean] = use.modify {
+      case Use.Open(u, t) => (true, Use.Open(u + 1, t))
+      case other          => (false, other)
+    }
+
+    def release(now: Long): UIO[Unit] = use.updateZIO {
+      case Use.Open(u, _)  => ZIO.succeed(Use.Open(u - 1, now))
+      case Use.Retiring(1) => close.as(Use.Closed)
+      case Use.Retiring(u) => ZIO.succeed(Use.Retiring(u - 1))
+      case Use.Closed      => ZIO.succeed(Use.Closed)
+    }
+
+    /** 作废：没人用就当场断开，否则等最后一个放手。 */
+    def retire: UIO[Unit] = use.updateZIO {
+      case Use.Open(0, _) => close.as(Use.Closed)
+      case Use.Open(u, _) => ZIO.succeed(Use.Retiring(u))
+      case other          => ZIO.succeed(other)
+    }
+
+    /** 在 `cutoff` 之前就没人用了的断开；断开了交回 true。 */
+    def expire(cutoff: Long): UIO[Boolean] = use.modifyZIO {
+      case Use.Open(0, t) if t <= cutoff => close.as((true, Use.Closed))
+      case other                         => ZIO.succeed((false, other))
+    }
+
+    def forceClose: UIO[Unit] = use.updateZIO {
+      case Use.Closed => ZIO.succeed(Use.Closed)
+      case _          => close.as(Use.Closed)
+    }
+
+  /** 池里的一项：连接和它的工具。 */
+  private final case class Pooled(conn: Conn, tools: Chunk[Tool[Any, Nothing]])
+
+  private final case class Live(proxy: SystemProxy, connectTimeout: Duration, idleTimeout: Duration, pool: Ref[Map[Key, Pooled]]) extends McpConnector:
+
+    def connectAll(owner: AgentId, servers: Chunk[McpServerSpec], secrets: SecretLookup, launch: Launch): ZIO[Scope, Nothing, Connected] =
       ZIO
-        .foreachPar(servers)(s => isolated(connect(s, secrets, launch)).either.map(s -> _))
+        .foreachPar(servers)(s => lease(Key(owner, s.name), s, secrets, launch).either.map(s -> _))
         .map { results =>
           val connected = results.collect { case (_, Right(tools)) => tools }.flatten
           // 两个 server 的工具前缀后撞名：都不要，免得调错
@@ -65,18 +132,69 @@ object McpConnector:
         }
         .tap(c => ZIO.foreachDiscard(c.problems)(p => ZIO.logWarning(p)))
 
-    /** 在调用方 scope 下的子 scope 里连：连不上时当场收掉已起的进程，连上了就随调用方的 scope 一起结束。 */
-    private def isolated[E, A](connecting: ZIO[Scope, E, A]): ZIO[Scope, E, A] =
+    /** 拿一个 server 的工具：池里有同配置的就接着用，否则新连一份放进池（替下旧的）。调用方的 scope 结束时放手。 */
+    private def lease(key: Key, server: McpServerSpec, secrets: SecretLookup, launch: Launch): ZIO[Scope, String, Chunk[Tool[Any, Nothing]]] =
+      val config = Config(server.transport, server.transport.secretRefs.map(k => k -> secrets.revision(k)).toMap, launch)
+      pool.get.map(_.get(key)).flatMap {
+        case Some(p) if p.conn.config == config =>
+          ZIO.uninterruptible(p.conn.acquire.tap(ok => ZIO.addFinalizer(release(p.conn)).when(ok))).flatMap { ok =>
+            if ok then ZIO.succeed(p.tools) else fresh(key, server, config, secrets)
+          }
+        case other => ZIO.foreachDiscard(other)(p => retire(p.conn)) *> fresh(key, server, config, secrets)
+      }
+
+    /** 新连一份：连接活在自己的 scope 里（不随调用方结束），连上后放进池；连不上当场收掉已起的进程。 */
+    private def fresh(key: Key, server: McpServerSpec, config: Config, secrets: SecretLookup): ZIO[Scope, String, Chunk[Tool[Any, Nothing]]] =
+      ZIO.uninterruptibleMask { restore =>
+        for
+          scope <- Scope.make
+          use   <- Ref.Synchronized.make[Use](Use.Open(1, 0L))
+          conn   = Conn(key, config, scope, use)
+          got   <- restore(scope.extend[Any](connect(server, secrets, config.launch, retire(conn)))).onError(c => scope.close(Exit.failCause(c)))
+          (tools, gone) = got
+          // stdio 进程退出：作废，下次用时重连（另起 fiber 断开：这个 fiber 本身随连接的 scope 结束；
+          // 要可中断，否则在这里不可中断的区域里起的它关 scope 时中断不了，断开卡死）
+          _     <- gone.flatMap(why => ZIO.logInfo(s"MCP server ${key.server}（${key.owner.value}）：$why") *> retire(conn).forkDaemon).interruptible.forkIn(scope)
+          _     <- ZIO.addFinalizer(release(conn))
+          old   <- pool.modify(m => (m.get(key), m.updated(key, Pooled(conn, tools))))
+          _     <- ZIO.foreachDiscard(old)(_.conn.retire)
+          _     <- ZIO.logInfo(s"MCP server ${key.server}（${key.owner.value}）已连上")
+        yield tools
+      }
+
+    private def release(conn: Conn): UIO[Unit] = Clock.currentTime(TimeUnit.MILLISECONDS).flatMap(conn.release)
+
+    /** 移出池（还是它的话）并作废。 */
+    private def retire(conn: Conn): UIO[Unit] =
+      pool.update(m => if m.get(conn.key).exists(_.conn eq conn) then m - conn.key else m) *> conn.retire
+
+    /** 断开空闲满 [[idleTimeout]] 的。 */
+    def sweep: UIO[Unit] =
       for
-        child <- ZIO.serviceWithZIO[Scope](_.fork)
-        a     <- child.extend[Any](connecting).tapErrorCause(c => child.close(Exit.failCause(c)))
-      yield a
+        now <- Clock.currentTime(TimeUnit.MILLISECONDS)
+        ps  <- pool.get
+        _ <- ZIO.foreachDiscard(ps.values) { p =>
+               p.conn.expire(now - idleTimeout.toMillis).flatMap(closed =>
+                 pool.update(m => if m.get(p.conn.key).exists(_.conn eq p.conn) then m - p.conn.key else m).when(closed)
+               )
+             }
+      yield ()
+
+    /** 服务关闭：全部断开。 */
+    def closeAll: UIO[Unit] = pool.getAndSet(Map.empty).flatMap(ps => ZIO.foreachParDiscard(ps.values)(_.conn.forceClose))
 
     def probe(server: McpServerSpec, secrets: SecretLookup, launch: Launch): IO[AppError, Chunk[String]] =
-      ZIO.scoped(connect(server, secrets, launch).map(_.map(_.spec.name.stripPrefix(s"${server.name}_")))).mapError(AppError.invalid)
+      ZIO.scoped(connect(server, secrets, launch, ZIO.unit).map(_._1.map(_.spec.name.stripPrefix(s"${server.name}_")))).mapError(AppError.invalid)
 
-    /** 连一个 server；失败原因已打码。 */
-    private def connect(server: McpServerSpec, secrets: SecretLookup, launch: Launch): ZIO[Scope, String, Chunk[Tool[Any, Nothing]]] =
+    /** 连一个 server，得到它的工具和「server 没了」的信号（stdio 进程退出时给出说明）；失败原因已打码。
+      * `broken`：调用时连接本身出错（不是 server 回了错误）时执行。
+      */
+    private def connect(
+        server: McpServerSpec,
+        secrets: SecretLookup,
+        launch: Launch,
+        broken: UIO[Unit]
+    ): ZIO[Scope, String, (Chunk[Tool[Any, Nothing]], UIO[String])] =
       VaultTemplate.fill(server.transport, secrets).mapError(_.message).flatMap { case Filled(transport, revealed) =>
         val masker = Masker(Chunk.fromIterable(revealed.values.map(SecretEnv(_, _))))
         val attempt =
@@ -96,9 +214,9 @@ object McpConnector:
             listed <- ZIO.attemptBlockingInterrupt { client.initialize(); listAll(client) }
                         .timeoutFail(new RuntimeException(s"${connectTimeout.toSeconds} 秒内没连上"))(connectTimeout)
                         .catchAll(e => ZIO.sleep(200.millis) *> stderr.flatMap(lines => ZIO.fail(withStderr(e, lines))))
-          yield listed.map(tool(server.name, client, masker, gone))
-        attempt.mapError(e => masker.mask(describe(e))).flatMap { tools =>
-          ZIO.foreach(tools)(ZIO.fromEither(_))
+          yield (listed.map(tool(server.name, client, masker, gone, broken)), gone)
+        attempt.mapError(e => masker.mask(describe(e))).flatMap { case (tools, gone) =>
+          ZIO.foreach(tools)(ZIO.fromEither(_)).map(_ -> gone)
         }
       }
 
@@ -114,8 +232,7 @@ object McpConnector:
     private def withStderr(e: Throwable, lines: Chunk[String]): Throwable =
       if lines.isEmpty then e else RuntimeException(s"${describe(e)}（server 的标准错误：${lines.mkString(" / ")}）")
 
-    /** 建传输；同时给出「server 没了」的信号（stdio 进程退出，调用中的请求据此尽早失败，不用等到超时）和 server 标准错误的最近几行。 */
-    /** 打开的连接：传输、进程退出时给出说明、最近的标准错误。 */
+    /** 打开的连接：传输、「server 没了」的信号（stdio 进程退出时给出说明，调用中的请求据此尽早失败，不用等到超时）、最近的标准错误。 */
     private final case class Opened(transport: McpClientTransport, gone: UIO[String], stderr: UIO[Chunk[String]])
 
     private def open(
@@ -154,7 +271,9 @@ object McpConnector:
       msgs.toList.distinct.mkString("：")
 
     /** 一个 MCP 工具 → 给 agent 的工具。名字不合规的（太长、有怪字符）不加载。 */
-    private def tool(server: String, client: McpSyncClient, masker: Masker, gone: UIO[String])(t: McpSchema.Tool): Either[String, Tool[Any, Nothing]] =
+    private def tool(server: String, client: McpSyncClient, masker: Masker, gone: UIO[String], broken: UIO[Unit])(
+        t: McpSchema.Tool
+    ): Either[String, Tool[Any, Nothing]] =
       val name = s"${server}_${t.name}"
       Either.cond(ToolSpec.validName(name), (), s"工具名 $name 不合规（只能用字母、数字、_、-，最长 64 个字符）").map { _ =>
         val schema = mapper.writeValueAsString(Option(t.inputSchema).getOrElse(java.util.Map.of("type", "object"))).fromJson[Json].getOrElse(Json.Obj())
@@ -169,6 +288,8 @@ object McpConnector:
                     val map = mapper.readValue(o.toJson, classOf[java.util.Map[String, Object]])
                     client.callTool(McpSchema.CallToolRequest.builder(t.name).arguments(map).build())
                   }
+                  // server 回了 JSON-RPC 错误（McpError）说明连接还好；别的（超时、传输出错、会话失效）作废连接，下次用时重连
+                  .tapError(e => broken.unless(Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists(_.isInstanceOf[McpError])))
                   .mapError(e => ToolFailure.Rejected(masker.mask(s"调用 MCP 工具 $name 失败：${describe(e)}")))
                   .raceFirst(gone.flatMap(why => ZIO.fail(ToolFailure.Rejected(s"调用 MCP 工具 $name 失败：$why"))))
                   .flatMap(result(_, masker))

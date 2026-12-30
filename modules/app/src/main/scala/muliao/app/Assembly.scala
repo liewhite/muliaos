@@ -53,7 +53,7 @@ object Assembly:
     muliao.history.Module
   )
 
-  /** 全部内置工具的静态定义，每个领域一份（网页工具配了 `[web]` 才有）。MCP 工具按运行连接，不在其中。 */
+  /** 全部内置工具的静态定义，每个领域一份（网页工具配了 `[web]` 才有）。MCP 工具在运行开头从按 agent 复用的连接里取，不在其中。 */
   def toolSpecs(web: Boolean): List[ToolSpec] =
     Sessions.specs ++ Workspace.specs ++ SessionLink.specs ++ BoardTools.specs ++ Triggers.specs ++ HistoryTools.specs ++ AgentTools.specs ++
       (if web then WebTools.specs else Nil)

@@ -75,7 +75,7 @@ trait ModelCheck:
 /** 平台的全部内置工具的名字与类别，用于按规则分发和校验新规则。 */
 final case class ToolInfo(name: String, access: Access)
 
-/** 全部内置工具（由组装入口从各领域静态的工具定义给出，MCP 工具按运行连接、不在其中）。 */
+/** 全部内置工具（由组装入口从各领域静态的工具定义给出，MCP 工具在运行开头从按 agent 复用的连接里取、不在其中）。 */
 final case class ToolCatalog(tools: List[ToolInfo])
 
 object ToolCatalog:
