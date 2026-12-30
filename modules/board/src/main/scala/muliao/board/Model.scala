@@ -66,6 +66,8 @@ enum Activity derives JsonCodec:
   case Started
   /** 叫停了处理它的会话；留言另记一条评论 */
   case Stopped
+  /** 换新会话接手：`agent` 处理它的会话 `replaced` 被换下（保留可查），之后的动态投进新开的会话 */
+  case SessionReplaced(agent: AgentId, replaced: SessionId)
   /** issue 会话最终失败（不自动重投） */
   case SessionFailed(error: String)
   /** 投不进 agent 的 issue 会话（如 agent 已归档） */

@@ -89,7 +89,9 @@ upstream **dependencies** (cycles are rejected). Every change and comment is app
 
 - **Delivery.** While an issue is `in_progress`, assigned to an agent and all its dependencies are finished, every new event is delivered
   to that agent's dedicated session for the issue (one per issue and agent). A chain of dependent issues can be created in one go
-  and each step starts when the previous one finishes.
+  and each step starts when the previous one finishes. When that session's context has grown too large or is no longer useful,
+  click *New session* on the issue page (the session must be idle): the old session is kept and can still be continued, and later
+  events go to a fresh session without the old context. The issue page shows each session's context size and last activity.
 - **Stalled.** An issue that should be worked on but whose session is idle is shown as stalled, and the agent is asked once to state
   whether it is done, handing over to you, or waiting.
 - **Review.** When an agent finishes it sets `in_review` and assigns you. *Approve* marks it `done`; *Send back* with a reason

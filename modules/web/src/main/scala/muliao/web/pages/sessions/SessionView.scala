@@ -246,7 +246,9 @@ object SessionView:
         case Some(s) =>
           s.origin match
             case Origin.Issue(n) => issueTitle(n, s.title)
-            case _               => span(s.title)
+            case Origin.ReplacedIssue(n) =>
+              div(cls := "flex min-w-0 items-center gap-1.5", issueTitle(n, s.title), span(cls := "shrink-0 text-xs font-normal text-muted", "已换下"))
+            case _ => span(s.title)
         case None => span("会话")
       },
       backTo = Some(() => backNow.now()),

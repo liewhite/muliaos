@@ -39,6 +39,14 @@ trait Sessions:
   /** 这些 issue 的 issue 会话（每个 issue + agent 一个）。 */
   def issueSessions(issues: List[IssueId]): IO[AppError, List[IssueSession]]
 
+  /** 一个 issue 的 issue 会话与换下的会话及其现状（issue 页用），先开的在前。 */
+  def sessionsOfIssue(issue: IssueId): IO[AppError, List[IssueSessionInfo]]
+
+  /** 换新会话接手：把 agent 处理 issue 的会话换下（保留，用户仍能续写，issue 的动态不再投进去），之后投给 [[Address.IssueOf]] 的信开新会话。
+    * 会话要空闲（在跑或在等时冲突）。`after`（传入换下的会话）是调用方要和换下同一事务提交的改动（看板：记动态、投递）。
+    */
+  def replaceIssueSession[A](agent: AgentId, issue: IssueId, after: SessionId => Tx[A]): IO[AppError, A]
+
   def info(id: SessionId): IO[AppError, SessionInfo]
   def states(ids: List[SessionId]): IO[AppError, Map[SessionId, WorkState]]
   def state(id: SessionId): IO[AppError, WorkState]
@@ -151,6 +159,22 @@ object Sessions:
         db.read(Repo.issueSessions(issues)).flatMap(ZIO.foreach(_)(SessionInfo.decode)).map(_.collect { case SessionInfo(id, agent, Origin.Issue(i), _, _, _, _, _, _) =>
           IssueSession(i, agent, id)
         })
+    def sessionsOfIssue(issue: IssueId): IO[AppError, List[IssueSessionInfo]] =
+      for
+        infos <- db.read(Repo.sessionsOfIssue(issue)).flatMap(ZIO.foreach(_)(SessionInfo.decode))
+        sts   <- workStates.states(infos.map(_.id))
+        out <- ZIO.foreach(infos.flatMap(i => roleOf(i.origin).map(i -> _))) { (i, role) =>
+                 requests.contextSize(i.id).map(size => IssueSessionInfo(i.agent, i.id, role, sts.getOrElse(i.id, WorkState.Idle), size, i.updatedAt))
+               }
+      yield out
+
+    private def roleOf(o: Origin): Option[IssueSessionRole] = o match
+      case Origin.Issue(_)         => Some(IssueSessionRole.Handling)
+      case Origin.ReplacedIssue(_) => Some(IssueSessionRole.Replaced)
+      case _                       => None
+
+    def replaceIssueSession[A](agent: AgentId, issue: IssueId, after: SessionId => Tx[A]) = control.replaceIssue(agent, issue, after)
+
     def info(id: SessionId)          = kernel.info(id)
     def states(ids: List[SessionId]) = workStates.states(ids)
     def state(id: SessionId)         = workStates.state(id)

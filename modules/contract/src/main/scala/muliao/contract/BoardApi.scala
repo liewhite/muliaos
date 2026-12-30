@@ -96,8 +96,28 @@ final case class IssueEventView(
     files: List[FileView] = Nil
 ) derives JsonCodec, Schema
 
-/** 处理这个 issue 的一个会话。 */
-final case class IssueSessionView(agent: AgentId, agentName: String, session: SessionId, state: WorkState) derives JsonCodec, Schema
+/** 会话和这个 issue 的关系。 */
+enum IssueSessionRole(val label: String) extends Labeled:
+  /** 正在处理：issue 的动态投到这里（每个 agent 一个） */
+  case Handling extends IssueSessionRole("handling")
+  /** 已换下：换成新会话接手后留着可查，issue 的动态不再投进来 */
+  case Replaced extends IssueSessionRole("replaced")
+
+object IssueSessionRole extends Labels[IssueSessionRole]("issue 会话的角色", IssueSessionRole.values)
+
+/** 和这个 issue 有关的一个会话。
+  * @param contextTokens 当前上下文大小（最近一次请求的输入 token，同会话页）；刚压缩完、还没有回复时为 0
+  * @param lastActive    最后活动时间
+  */
+final case class IssueSessionView(
+    agent: AgentId,
+    agentName: String,
+    session: SessionId,
+    role: IssueSessionRole,
+    state: WorkState,
+    contextTokens: Long,
+    lastActive: Long
+) derives JsonCodec, Schema
 
 final case class IssueDetail(
     summary: IssueSummary,
@@ -143,6 +163,9 @@ final case class SendBackIn(reason: String) derives JsonCodec, Schema
 /** 叫停：停掉在做的会话，再改成 `status`（backlog / blocked / cancelled / in_progress；in_progress 是改方向，要留言）。 */
 final case class StopIssueIn(status: IssueStatus, message: Option[String] = None) derives JsonCodec, Schema
 
+/** 换新会话接手：把这个 agent 处理它的会话换下。 */
+final case class ReplaceSessionIn(agent: AgentId) derives JsonCodec, Schema
+
 /** issue 列表的筛选：`status` 不给是全部；`assignee` 是 `user` 或 agent 编号；`owner` 是 agent 编号。 */
 final case class IssueQuery(status: List[IssueStatus] = Nil, assignee: Option[Assignee] = None, owner: Option[AgentId] = None)
 
@@ -187,7 +210,14 @@ object BoardApi:
     one.post.in("start").out(statusCode(StatusCode.NoContent)).name("startIssue")
       .description("开始：改成 in_progress 并投给指派的 agent（已经在做就重新投一次，用于叫醒停滞的 issue）。")
 
+  val replaceSession: Endpoint[Option[String], (IssueId, ReplaceSessionIn), ApiError, Unit, Any] =
+    one.post.in("replace-session").in(jsonBody[ReplaceSessionIn]).out(statusCode(StatusCode.NoContent)).name("replaceIssueSession")
+      .description(
+        "换新会话接手：这个 agent 处理它的会话换下（保留可查，用户仍能续写），时间线记一条动态并照常投递：由它在做时当场开新会话，否则下一条动态再开。" +
+          "会话在跑或在等时 409（先叫停）；这个 agent 没有处理它的会话时 404。"
+      )
+
   val delete: Endpoint[Option[String], IssueId, ApiError, Unit, Any] =
     one.delete.out(statusCode(StatusCode.NoContent)).name("deleteIssue").description("删除 issue；下游对它的依赖一并去掉。")
 
-  val all = List(list, get, create, update, comment, approve, sendBack, stop, start, delete)
+  val all = List(list, get, create, update, comment, approve, sendBack, stop, start, replaceSession, delete)

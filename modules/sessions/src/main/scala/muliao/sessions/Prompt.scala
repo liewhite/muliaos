@@ -21,6 +21,8 @@ private[sessions] object Prompt:
         "要等很久的事别在这里等：脱离会话跑（nohup），或改建 once 触发器。"
     case Origin.Issue(i) =>
       s"这个会话专门处理看板上的 issue #${i.value}：它的每条新动态都会投到这里，只带本次动态，全文用 issue_show 看。用户看的是 issue 而不是这个会话：结果用 issue_comment 记录，用 issue_update 推进状态。"
+    case Origin.ReplacedIssue(i) =>
+      s"这个会话以前处理看板上的 issue #${i.value}，已换成新会话接手：issue 的新动态投给新会话，不再投到这里。用户在这里发的消息照常回答；涉及这个 issue 的结果用 issue_comment 记到 issue 上。"
     case Origin.Thread(_, n) =>
       s"这是别的会话委派给你的 thread「${n.value}」：任务写在来信里，你的最后一条回答会交回给发起方（或推送给用户），所以最后一条回答要完整、自成一体。"
 

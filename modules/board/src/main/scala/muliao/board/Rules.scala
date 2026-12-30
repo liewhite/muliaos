@@ -153,6 +153,11 @@ final class Render(names: AgentId => String, zone: ZoneId):
     case Activity.SentBack(r)              => ("打回", Some(r))
     case Activity.Started                  => ("点了开始", None)
     case Activity.Stopped                  => ("叫停了处理它的会话", None)
+    case Activity.SessionReplaced(a, old) =>
+      (
+        s"让 ${names(a)} 换新会话接手",
+        Some(s"新会话不带旧会话的上下文，从 issue 的描述和时间线接着做；旧会话 ${old.value.take(8)} 保留，要查细节用 session_read。")
+      )
     case Activity.SessionFailed(e)         => ("记下：issue 会话最终失败，不自动重投（会话页可重试）", Some(e))
     case Activity.DeliveryFailed(a, r)     => (s"没能投给 ${names(a)}：$r", None)
 

@@ -176,6 +176,30 @@ private[sessions] final case class Control(
       done <- ZIO.scoped(requests.prepareKit(id).flatMap(k => compaction.compact(k, None))).ensuring(slots.release(id) *> ringIfMail(id).ignore)
     yield done
 
+  // ---- 换下 issue 会话 ----
+
+  /** 把 agent 处理 issue 的会话换下（来源改成换下的 issue 会话），`after` 与它同一事务提交（看板：记动态、投递，投递时开出新会话）。
+    * 要求空闲：先占住驱动槽挡住新运行，再在写事务里判空闲（投信也是写事务，所以判过之后到提交前投不进信）。
+    * 结束后放开槽；判空闲失败而期间有信排进来的，照常叫醒。
+    */
+  def replaceIssue[A](agent: AgentId, issue: IssueId, after: SessionId => Tx[A]): IO[AppError, A] =
+    val doing = "先叫停再换"
+    for
+      row <- db.read(Repo.issueSession(agent, issue)).someOrFail(AppError.notFound(s"这个 agent 没有处理 #${issue.value} 的会话"))
+      _   <- states.requireIdle(row.id, doing)
+      _   <- slots.reserve(row.id)
+      out <- db.write(
+               for
+                 cur <- Repo.issueSession(agent, issue)
+                 _   <- ZIO.fail(AppError.conflict(s"处理 #${issue.value} 的会话刚变了（换下或删除），刷新后再看")).unless(cur.exists(_.id == row.id))
+                 _   <- states.requireIdleIn(row.id, doing)
+                 t   <- kernel.now
+                 _   <- Repo.markReplaced(row.id) *> touched(row.id, t)
+                 a   <- after(row.id)
+               yield a
+             ).ensuring(slots.release(row.id) *> ringIfMail(row.id).ignore)
+    yield out
+
   // ---- 删除 ----
 
   /** 删除会话：忙时拒绝；它开出的 thread 保留；交给它的未完成委派以「被删除」回给发起方。 */

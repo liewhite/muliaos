@@ -360,6 +360,62 @@ object BoardSpec extends ZIOSpecDefault:
         yield assertTrue(st == WorkState.Idle, sum.status == IssueStatus.Cancelled, h.stopped.contains(th))
       ))
     },
+    test("换新会话：在跑时拒绝；空闲时旧会话换下（来源改成换下的 issue 会话、保留可续写），在做的当场开新会话，不在做的等下一条动态再开；之后的动态只投新会话；详情列出两者") {
+      ZIO.scoped(fresh { req =>
+        if says(req, "建了这个 issue") && says(req, "【卡住】") then Script.Say(List(call("k1", "block", "{}")))
+        else Script.Say(List(text("好")))
+      }(
+        for
+          bob     <- agent("bob")
+          carol   <- agent("carol")
+          b       <- board
+          ss      <- ZIO.service[Sessions]
+          // #1 在做：等它空闲后换，当场开出新会话收到这条动态
+          _       <- b.create(By.user, List(draft("A", carol, assignee = Some(bob))))
+          _       <- settled(1, bob, 2)
+          old1    <- sessionOf(1, bob).someOrFail(AppError.Internal("没有会话"))
+          _       <- b.replaceSession(iid(1), bob)
+          new1    <- eventually("开出新会话")(sessionOf(1, bob))(_.exists(_ != old1)).map(_.get)
+          ls1     <- settled(1, bob, 1)
+          o1      <- ss.info(old1).map(_.origin)
+          d1      <- detail(1)
+          _       <- b.comment(By.user, iid(1), "接着做")
+          _       <- eventually("新会话收到评论")(letters(1, bob))(_.exists(_.contains("接着做")))
+          _       <- idle(new1)
+          oldTl   <- timeline(old1)
+          again   <- b.replaceSession(iid(1), carol).either
+          // #2 卡在运行里：拒绝；叫停（改成 blocked，没人处理）后换，不开新会话；点开始时才开
+          _       <- b.create(By.user, List(draft("B【卡住】", carol, assignee = Some(bob))))
+          old2    <- eventually("bob 卡住")(sessionOf(2, bob))(_.isDefined).map(_.get)
+          _       <- eventually("调了 block")(timeline(old2))(_.exists(_.kind == "reply"))
+          busy    <- b.replaceSession(iid(2), bob).either
+          _       <- b.stop(By.user, iid(2), Halt.make(IssueStatus.Blocked, None).toOption.get)
+          _       <- idle(old2)
+          _       <- b.replaceSession(iid(2), bob)
+          none2   <- sessionOf(2, bob)
+          _       <- b.start(iid(2))
+          new2    <- eventually("开始时开出新会话")(sessionOf(2, bob))(_.isDefined).map(_.get)
+          ls2     <- settled(2, bob, 1)
+          // 用户仍能续写换下的会话
+          _       <- ss.deliver(Address.To(old1), Letter(Source.User, "旧会话还在吗"))
+          _       <- eventually("旧会话回答了")(timeline(old1))(_.count(_.kind == "reply") > oldTl.count(_.kind == "reply"))
+        yield assertTrue(
+          new1 != old1,
+          o1 == Origin.ReplacedIssue(iid(1)),
+          ls1.head.contains("用户 让 bob 换新会话接手"),
+          ls1.head.contains(s"旧会话 ${old1.value.take(8)} 保留"),
+          d1.sessions.map(s => (s.session, s.role)) == List(old1 -> IssueSessionRole.Replaced, new1 -> IssueSessionRole.Handling),
+          d1.sessions.forall(_.lastActive > 0),
+          d1.events.last.text == "让 bob 换新会话接手",
+          !oldTl.exists(_.text.exists(_.contains("接着做"))),
+          again.left.exists(_.message.contains("没有处理 #1 的会话")),
+          busy.left.exists(_.message.contains("先叫停再换")),
+          none2.isEmpty,
+          new2 != old2,
+          ls2.head.contains("用户 点了开始")
+        )
+      ))
+    },
     test("工具：一批建（键互相引用）、列表 JSON、详情文字；参数不合法时告诉模型哪里错") {
       val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()
       ZIO.scoped(fresh { req =>
@@ -512,7 +568,7 @@ object BoardSpec extends ZIOSpecDefault:
           )
       ))
     },
-    test("HTTP：建、看、改、评论、通过（过时的 409）、列表筛选、删除") {
+    test("HTTP：建、看、改、评论、换会话（没有处理它的会话 404）、通过（过时的 409）、列表筛选、删除") {
       ZIO.scoped(fresh(_ => Script.Say(List(text("好"))))(
         for
           bob  <- agent("bob")
@@ -529,6 +585,8 @@ object BoardSpec extends ZIOSpecDefault:
           patc <- call("PATCH", s"/api/issues/${id.value}", Some("""{"status":"in_review","priority":"high"}"""))
           com  <- call("POST", s"/api/issues/${id.value}/comments", Some(CommentIn("看过了").toJson))
           get  <- call("GET", s"/api/issues/${id.value}", None)
+          zed  <- agent("zed")
+          rep  <- call("POST", s"/api/issues/${id.value}/replace-session", Some(ReplaceSessionIn(zed).toJson))
           ok   <- call("POST", s"/api/issues/${id.value}/approve", None)
           dup  <- call("POST", s"/api/issues/${id.value}/approve", None)
           done <- call("GET", "/api/issues?status=done&status=cancelled", None)
@@ -542,6 +600,7 @@ object BoardSpec extends ZIOSpecDefault:
             made.status == 200,
             patc.body.fromJson[IssueDetail].toOption.exists(x => x.summary.status == IssueStatus.InReview && x.summary.priority == Priority.High),
             com.status == 204,
+            rep.status == 404,
             d.events.map(_.text) == List("建了这个 issue", "把状态从 backlog 改成 in_review", "把优先级从 none 改成 high", "评论"),
             d.events.forall(_.actor == "用户"),
             ok.status == 204,

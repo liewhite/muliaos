@@ -11,10 +11,11 @@ object Model:
 
   /** 会话来源在列表上的标签。 */
   def originTag(o: OriginKind): String = o match
-    case OriginKind.User    => "对话"
-    case OriginKind.Trigger => "触发"
-    case OriginKind.Thread  => "委派"
-    case OriginKind.Issue   => "Issue"
+    case OriginKind.User          => "对话"
+    case OriginKind.Trigger       => "触发"
+    case OriginKind.Thread        => "委派"
+    case OriginKind.Issue         => "Issue"
+    case OriginKind.ReplacedIssue => "Issue·已换下"
 
   /** agent 竖栏的一项：agent 与它在已取到的会话里的统计。`work` 是它的会话里最忙的状态（有运行中的就是运行中）。 */
   final case class AgentTile(agent: AgentSummary, work: WorkState, unread: Int, lastActive: Option[Long]):

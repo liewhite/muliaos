@@ -38,18 +38,23 @@ private[sessions] object SessionInfo:
 
   /** 从库里的种类、引用（触发器名 / issue 号 / thread 名）、发起会话还原来源。 */
   private def origin(r: SessionRow): Either[String, Origin] = (r.origin, r.originRef) match
-    case (OriginKind.User, _)          => Right(Origin.User)
-    case (OriginKind.Trigger, Some(n)) => TriggerName.make(n).map(Origin.Trigger(_))
-    case (OriginKind.Issue, Some(n))   => n.toLongOption.flatMap(i => IssueId.make(i).toOption).map(Origin.Issue(_)).toRight(s"issue 号 $n")
-    case (OriginKind.Thread, Some(n))  => ThreadName.make(n).map(Origin.Thread(r.parentId, _))
-    case (k, None)                     => Left(s"${k.label} 没有引用")
+    case (OriginKind.User, _)                => Right(Origin.User)
+    case (OriginKind.Trigger, Some(n))       => TriggerName.make(n).map(Origin.Trigger(_))
+    case (OriginKind.Issue, Some(n))         => issue(n).map(Origin.Issue(_))
+    case (OriginKind.ReplacedIssue, Some(n)) => issue(n).map(Origin.ReplacedIssue(_))
+    case (OriginKind.Thread, Some(n))        => ThreadName.make(n).map(Origin.Thread(r.parentId, _))
+    case (k, None)                           => Left(s"${k.label} 没有引用")
+
+  private def issue(ref: String): Either[String, IssueId] =
+    ref.toLongOption.flatMap(i => IssueId.make(i).toOption).toRight(s"issue 号 $ref")
 
   def row(id: SessionId, agent: AgentId, origin: Origin, title: String, model: Option[ModelRef], now: Long): SessionRow =
     val (ref, parent) = origin match
-      case Origin.User         => (None, None)
-      case Origin.Trigger(n)   => (Some(n.value), None)
-      case Origin.Issue(i)     => (Some(i.value.toString), None)
-      case Origin.Thread(p, n) => (Some(n.value), p)
+      case Origin.User             => (None, None)
+      case Origin.Trigger(n)       => (Some(n.value), None)
+      case Origin.Issue(i)         => (Some(i.value.toString), None)
+      case Origin.ReplacedIssue(i) => (Some(i.value.toString), None)
+      case Origin.Thread(p, n)     => (Some(n.value), p)
     SessionRow(id, agent, origin.kind, ref, parent, title, "[]", false, now, now, model.map(_.toString))
 
 /** 本领域各部分共用的底子：库、「数据变了」广播、实时事件、接进来的东西、配置，以及读会话基本信息。 */
@@ -185,17 +190,23 @@ private[sessions] final case class States(db: Database, slots: Slots, grants: Gr
     if ids.isEmpty then ZIO.succeed(Map.empty)
     else
       for
-        last    <- db.read(Repo.lastRuns(ids)).flatMap(Decode.runs).map(_.map(r => r.session -> r).toMap)
-        busy     = last.values.filter(_.active.isDefined).map(_.session).toList
-        rows    <- if busy.isEmpty then ZIO.succeed(Nil) else db.read(Repo.openCallsOf(busy))
-        open    <- ZIO.foreach(rows)(r => Decode.call(r).map(r.sessionId -> _)).map(_.groupMap(_._1)(_._2))
-        queued  <- db.read(Repo.queuedCounts(ids))
-        waiting <- db.read(Repo.waitCounts(ids))
         driving <- slots.busy
         asks    <- grants.waiting
-      yield ids.map { id =>
-        id -> Plan.status(Facts(last.get(id), open.getOrElse(id, Nil), queued.contains(id), waiting.contains(id), driving(id), authorizingOf(asks, id)))
-      }.toMap
+        out     <- db.read(statusesOf(ids, driving, asks))
+      yield out
+
+  /** 按库里的现状（在读或写事务里）与给定的驱动、授权情况算状态。 */
+  private def statusesOf(ids: List[SessionId], driving: Set[SessionId], asks: List[AskOrigin]): Read[Map[SessionId, SessionStatus]] =
+    for
+      last    <- Repo.lastRuns(ids).flatMap(Decode.runs).map(_.map(r => r.session -> r).toMap)
+      busy     = last.values.filter(_.active.isDefined).map(_.session).toList
+      rows    <- if busy.isEmpty then ZIO.succeed(Nil) else Repo.openCallsOf(busy)
+      open    <- ZIO.foreach(rows)(r => Decode.call(r).map(r.sessionId -> _)).map(_.groupMap(_._1)(_._2))
+      queued  <- Repo.queuedCounts(ids)
+      waiting <- Repo.waitCounts(ids)
+    yield ids.map { id =>
+      id -> Plan.status(Facts(last.get(id), open.getOrElse(id, Nil), queued.contains(id), waiting.contains(id), driving(id), authorizingOf(asks, id)))
+    }.toMap
 
   /** 这个会话在等 passkey 授权的请求（时间线据此把调用标成等你授权）。 */
   def authorizing(id: SessionId): UIO[Authorizing] = grants.waiting.map(authorizingOf(_, id))
@@ -211,11 +222,16 @@ private[sessions] final case class States(db: Database, slots: Slots, grants: Gr
 
   /** 要求会话空闲（删除、重试、手动压缩前）。`doing` 写在冲突说明里。 */
   def requireIdle(id: SessionId, doing: String): IO[AppError, Unit] =
-    state(id).flatMap {
-      case WorkState.Idle    => ZIO.unit
-      case WorkState.Running => ZIO.fail(AppError.conflict(s"会话正在运行，$doing"))
-      case WorkState.Waiting => ZIO.fail(AppError.conflict(s"会话正在等待，$doing"))
-    }
+    state(id).flatMap(idle(_, doing))
+
+  /** 在写事务里要求会话空闲，与随后的改动一起提交（中间投不进信、建不了运行）。调用方已用 [[Slots.reserve]] 占住它的驱动槽，所以不算「有驱动」。 */
+  def requireIdleIn(id: SessionId, doing: String): Tx[Unit] =
+    grants.waiting.flatMap(asks => statusesOf(List(id), Set.empty, asks)).flatMap(m => idle(m(id).work, doing))
+
+  private def idle(w: WorkState, doing: String): IO[AppError, Unit] = w match
+    case WorkState.Idle    => ZIO.unit
+    case WorkState.Running => ZIO.fail(AppError.conflict(s"会话正在运行，$doing"))
+    case WorkState.Waiting => ZIO.fail(AppError.conflict(s"会话正在等待，$doing"))
 
 private[sessions] object States:
   val layer: URLayer[Database & Slots & Grants, States] = ZLayer.derive[States]

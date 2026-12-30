@@ -70,7 +70,7 @@ agent 只拿到权限允许的工具。工具列表只由权限和配置的 MCP 
 issue 有标题、Markdown 描述、状态（`backlog`、`in_progress`、`in_review`、`blocked`、`done`、`cancelled`）、优先级、**owner**（负责这个项目的 agent，必填）、
 **指派人**（某个 agent、你或空）和上游**依赖**（成环会被拒绝）。每次改动、每条评论都追加到 issue 的时间线上；建 issue 和评论可以带文件（截图、报告等），时间线上直接显示，处理它的 agent 也随这条动态收到。
 
-- **投递。** issue 处于 `in_progress`、指派给某 agent、上游都已结束时，每条新动态投进这个 agent 专门处理这个 issue 的会话（每个 issue 和 agent 一个）。
+- **投递。** issue 处于 `in_progress`、指派给某 agent、上游都已结束时，每条新动态投进这个 agent 专门处理这个 issue 的会话（每个 issue 和 agent 一个）。旧会话上下文太大或已经没用时，可以在 issue 页点「换新会话」（会话要空闲）：旧会话保留、仍能续写，之后的动态投进一个不带旧上下文的新会话。issue 页列出各会话的上下文大小和最后活动时间。
   一串互相依赖的 issue 可以一次建好，前一步做完下一步自动开始。
 - **停滞。** 该有人做、但它的会话空闲的 issue 标为停滞，并请 agent 表态一次：做完了、交给你，还是在等。
 - **审核。** agent 做完设 `in_review` 并指派给你。「通过」→ `done`；「打回」写理由 → 回到 agent 手里。推送通知里也能直接操作。

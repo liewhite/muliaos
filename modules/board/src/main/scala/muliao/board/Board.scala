@@ -44,6 +44,11 @@ trait Board:
   /** 用户点「开始」：改成 in_progress 并投给指派的 agent（已在做就重新投一次）。 */
   def start(id: IssueId): IO[AppError, Unit]
 
+  /** 用户点「换新会话」：把 `agent` 处理它的会话换下（[[Sessions.replaceIssueSession]]，要求空闲），同一事务里记一条动态并照 [[Rules.recipients]] 投递：
+    * 由它在做时这条动态开出新会话，否则下一条投给它的动态再开。
+    */
+  def replaceSession(id: IssueId, agent: AgentId): IO[AppError, Unit]
+
   def delete(id: IssueId): IO[AppError, Unit]
 
   /** [from, to) 里对 issue 的操作（活动回顾用），按时间排：`agent` 给出时是它做的，加上用户在它负责或被指派的 issue 上做的；
@@ -88,6 +93,7 @@ object Board:
           case Activity.AssigneeChanged(f, t) => (f ++ t).flatMap(_.agent).toList
           case Activity.OwnerChanged(f, t)    => (f ++ t).toList
           case Activity.DeliveryFailed(a, _)  => List(a)
+          case Activity.SessionReplaced(a, _) => List(a)
           case _                              => Nil
         )
       }
@@ -256,9 +262,8 @@ object Board:
         ns    <- agents.names(agentsIn(List(issue), events))
         r      = Render(ns, zone)
         sum   <- summaries(List(issue), st.get, ns).map(_.head)
-        links <- sessions.issueSessions(List(id))
+        links <- sessions.sessionsOfIssue(id)
         lns   <- agents.names(links.map(_.agent).toSet)
-        sts   <- sessions.states(links.map(_.session))
         uploads  <- files.lookup(events.flatMap(_.activity.attached))
       yield
         IssueDetail(
@@ -272,7 +277,7 @@ object Board:
             val (text, body) = r.activity(e.activity)
             IssueEventView(e.id, e.at, r.actor(e.actor), e.actor.where, text, body, e.activity.attached.flatMap(uploads.get).map(Timeline.file))
           },
-          sessions = links.map(l => IssueSessionView(l.agent, lns(l.agent), l.session, sts.getOrElse(l.session, WorkState.Idle)))
+          sessions = links.map(l => IssueSessionView(l.agent, lns(l.agent), l.session, l.role, l.state, l.contextTokens, l.lastActive))
         )
 
     def activity(agent: Option[AgentId], from: Long, to: Long): IO[AppError, List[IssueActivity]] =
@@ -443,6 +448,10 @@ object Board:
           _  <- apply(By.user, i, after, List(Some(Activity.Started), Option.when(i.status != after.status)(Activity.StatusChanged(i.status, after.status))).flatten)
         yield ()
       )
+
+    def replaceSession(id: IssueId, agent: AgentId): IO[AppError, Unit] =
+      db.read(Repo.require(id)) *>
+        sessions.replaceIssueSession(agent, id, old => Repo.require(id).flatMap(i => apply(By.user, i, i, List(Activity.SessionReplaced(agent, old))))).unit
 
     /** 删掉的 issue 连同动态一起没了，不经 [[record]]，自己广播。 */
     def delete(id: IssueId): IO[AppError, Unit] =

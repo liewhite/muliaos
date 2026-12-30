@@ -92,7 +92,7 @@ object IssueView:
       controls(id, summary, change),
       change.errorView(),
       links(d),
-      sessions(d),
+      sessions(id, d),
       child.maybe <-- summary.map(reviewable).distinct.map(r => Option.when(r)(review(id, reject))),
       child.maybe <-- editing.signal.map(e =>
         Option.when(!e)(
@@ -192,20 +192,43 @@ object IssueView:
       }
     )
 
-  private def sessions(d: Signal[IssueDetail]): HtmlElement =
+  /** 关联会话：处理它的会话（工作状态、上下文大小、最后活动，可换新会话接手），再列换下的会话。 */
+  private def sessions(id: IssueId, d: Signal[IssueDetail]): HtmlElement =
+    val act = new Action
+    def replace(s: IssueSessionView): Unit =
+      Confirm
+        .ask(
+          s"让 ${s.agentName} 换新会话接手？",
+          Some("旧会话保留，在会话列表里还能打开、续写；这个 issue 以后的动态投给新会话。新会话不带旧会话的上下文，从描述和时间线接着做；issue 正由它在做时立刻开工。"),
+          "换新会话"
+        )
+        .foreach(ok => if ok then act.fire(Http.call(BoardApi.replaceSession)((id, ReplaceSessionIn(s.agent))), toast = Some("换新会话")))
+    def replaceBtn(s: IssueSessionView): HtmlElement =
+      val idle = s.state == WorkState.Idle
+      Ui.btn(Variant.Secondary, Size.Sm, pending = act.busy.signal, disabledIf = Val(!idle))(
+        title := (if idle then "旧会话保留可查，之后的动态投给一个不带旧上下文的新会话" else "会话在跑或在等，先叫停再换"),
+        Icon("RefreshCw", "size-3.5"),
+        "换新会话",
+        onClick --> (_ => replace(s))
+      )
+    def row(s: IssueSessionView): HtmlElement =
+      // 处理它的会话后面放换新会话的按钮，换下的会话前面标出来
+      val (before, after) = s.role match
+        case IssueSessionRole.Handling => (None, Some(replaceBtn(s)))
+        case IssueSessionRole.Replaced => (Some(span(cls := "text-xs text-muted", "已换下")), None)
+      val context = if s.contextTokens == 0 then "—" else Format.tokens(s.contextTokens)
+      div(
+        cls := "flex flex-wrap items-center gap-x-2 gap-y-1",
+        before,
+        Ui.appLink(Route.session(s.session).url)(cls := "flex items-center gap-1 text-accent", Icon("MessageSquare", "size-4"), s"${s.agentName} 的会话"),
+        span(cls := "text-xs text-muted", s"${workLabel(Work.of(s.state))} · 上下文 $context · 最后活动 ${Format.relative(s.lastActive)}"),
+        after
+      )
     div(
-      cls := "flex flex-wrap items-center gap-x-3 gap-y-1 text-sm empty:hidden",
+      cls := "flex flex-col gap-1 text-sm empty:hidden",
       children <-- d.map(_.sessions).map {
         case Nil => Nil
-        case ss =>
-          span(cls := "text-muted", "关联会话") :: ss.map { s =>
-            Ui.appLink(Route.session(s.session).url)(
-              cls := "flex items-center gap-1 text-accent",
-              Icon("MessageSquare", "size-4"),
-              s"${s.agentName} 的会话",
-              span(cls := "text-xs text-muted", s"（${workLabel(Work.of(s.state))}）")
-            )
-          }
+        case ss  => span(cls := "text-muted", "关联会话") :: ss.sortBy(_.role.ordinal).map(row)
       }
     )
 

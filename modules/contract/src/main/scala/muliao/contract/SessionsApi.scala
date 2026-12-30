@@ -61,6 +61,8 @@ enum OriginKind(val label: String) extends Labeled:
   case Trigger extends OriginKind("trigger")
   /** 某 agent 处理某 issue 的专属会话 */
   case Issue   extends OriginKind("issue")
+  /** 曾处理某 issue、已换成新会话接手的会话 */
+  case ReplacedIssue extends OriginKind("replaced_issue")
   /** 委派开出的 thread */
   case Thread  extends OriginKind("thread")
 
@@ -72,16 +74,19 @@ enum Origin derives JsonCodec:
   /** 用户在界面上新建 */
   case User
   case Trigger(name: TriggerName)
-  /** 某 agent 处理某 issue 的专属会话（每个 issue + agent 一个） */
+  /** 某 agent 处理某 issue 的专属会话（每个 issue + agent 一个）：issue 的动态投到这里 */
   case Issue(id: IssueId)
+  /** 曾处理某 issue、已换成新会话接手的会话（换下时由 [[Issue]] 改成这个）：issue 的动态不再投进来，用户仍能续写 */
+  case ReplacedIssue(id: IssueId)
   /** 委派开出的 thread：挂在发起会话下（发起会话删了就是 None），同名续聊 */
   case Thread(parent: Option[SessionId], name: ThreadName)
 
   def kind: OriginKind = this match
-    case User         => OriginKind.User
-    case Trigger(_)   => OriginKind.Trigger
-    case Issue(_)     => OriginKind.Issue
-    case Thread(_, _) => OriginKind.Thread
+    case User             => OriginKind.User
+    case Trigger(_)       => OriginKind.Trigger
+    case Issue(_)         => OriginKind.Issue
+    case ReplacedIssue(_) => OriginKind.ReplacedIssue
+    case Thread(_, _)     => OriginKind.Thread
 
 object Origin:
   given Schema[Origin] =

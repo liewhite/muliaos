@@ -72,6 +72,9 @@ enum Address:
 /** 某 agent 处理某 issue 的会话。 */
 final case class IssueSession(issue: IssueId, agent: AgentId, session: SessionId)
 
+/** 和某 issue 有关的一个会话（处理它的，或换下的）及其现状：工作状态、上下文大小、最后活动时间。 */
+final case class IssueSessionInfo(agent: AgentId, session: SessionId, role: IssueSessionRole, state: WorkState, contextTokens: Long, lastActive: Long)
+
 /** 投递成功：投进了哪个会话、是不是新开的。 */
 final case class Delivered(session: SessionId, created: Boolean)
 

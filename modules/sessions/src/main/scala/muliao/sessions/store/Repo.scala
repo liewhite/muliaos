@@ -132,6 +132,12 @@ private[sessions] object Repo:
     val refs = issues.map(_.value.toString)
     Sql.run(sessions.filter(s => s.origin == lift(OriginKind.Issue) && s.originRef.exists(r => liftQuery(refs).contains(r)))).orInternal
 
+  /** 一个 issue 的 issue 会话与换下的会话，先开的在前。 */
+  def sessionsOfIssue(issue: IssueId): Read[List[SessionRow]] =
+    val ref   = issue.value.toString
+    val kinds = List(OriginKind.Issue, OriginKind.ReplacedIssue)
+    Sql.run(sessions.filter(s => liftQuery(kinds).contains(s.origin) && s.originRef.exists(_ == lift(ref))).sortBy(_.createdAt)).orInternal
+
   def thread(parent: SessionId, agent: AgentId, name: ThreadName): Read[Option[SessionRow]] =
     val ref = name.value
     Sql.run(
@@ -202,6 +208,12 @@ private[sessions] object Repo:
 
   def touch(id: SessionId, at: Long): Tx[Unit] =
     Sql.run(sessions.filter(_.id == lift(id)).update(_.updatedAt -> lift(at))).unit.orInternal
+
+  /** 把 issue 会话换下：来源从 issue 改成换下的 issue 会话（引用仍是 issue 号）。来源只有这一种改法。 */
+  def markReplaced(id: SessionId): Tx[Unit] =
+    Sql.run(
+      sessions.filter(s => s.id == lift(id) && s.origin == lift(OriginKind.Issue)).update(_.origin -> lift(OriginKind.ReplacedIssue))
+    ).unit.orInternal
 
   def setPendingReply(id: SessionId, json: String): Tx[Unit] =
     Sql.run(sessions.filter(_.id == lift(id)).update(_.pendingReply -> lift(json))).unit.orInternal

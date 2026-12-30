@@ -107,7 +107,8 @@ object OverviewText:
 
   /** 会话是怎么开的。 */
   def origin(o: Origin): String = o match
-    case Origin.User          => "用户新建"
-    case Origin.Trigger(n)    => s"触发器 ${n.value}"
-    case Origin.Issue(i)      => s"issue #${i.value}"
-    case Origin.Thread(_, th) => s"thread ${th.value}"
+    case Origin.User             => "用户新建"
+    case Origin.Trigger(n)       => s"触发器 ${n.value}"
+    case Origin.Issue(i)         => s"issue #${i.value}"
+    case Origin.ReplacedIssue(i) => s"issue #${i.value}（已换下）"
+    case Origin.Thread(_, th)    => s"thread ${th.value}"
