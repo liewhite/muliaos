@@ -3,7 +3,7 @@ package muliao.board
 import muliao.contract.*
 import zio.test.*
 
-/** 看板规则（纯函数）：谁在处理、投给谁、停滞、改动成动态、交给用户、打回给谁、审核条件、依赖成环。 */
+/** 看板规则（纯函数）：谁在处理、投给谁、停滞、改动成动态、交给用户、用户的话回到谁、审核条件、依赖成环。 */
 object RulesSpec extends ZIOSpecDefault:
   private val bob   = AgentId.wrap("bob")
   private val carol = AgentId.wrap("carol")
@@ -19,21 +19,23 @@ object RulesSpec extends ZIOSpecDefault:
       val inOwn   = By(Actor.Agent(bob, None), Some(one))
       val inOther = By(Actor.Agent(bob, None), Some(two))
       assertTrue(
-        Rules.recipients(base, Nil, By.user, List(Activity.Commented("x"))) == List(bob),
-        Rules.recipients(base, Nil, inOwn, List(Activity.Commented("x"))).isEmpty,
-        Rules.recipients(base, Nil, inOther, List(Activity.Commented("x"))) == List(bob),
-        Rules.recipients(base, Nil, By(Actor.Agent(carol, None)), List(Activity.StatusChanged(IssueStatus.Backlog, IssueStatus.InProgress))) == List(bob)
+        Rules.recipients(base, Nil, By.user, List(Activity.Commented("x")), Nil) == List(bob),
+        Rules.recipients(base, Nil, inOwn, List(Activity.Commented("x")), Nil).isEmpty,
+        Rules.recipients(base, Nil, inOther, List(Activity.Commented("x")), Nil) == List(bob),
+        Rules.recipients(base, Nil, By(Actor.Agent(carol, None)), List(Activity.StatusChanged(IssueStatus.Backlog, IssueStatus.InProgress)), Nil) == List(bob)
       )
     },
-    test("没人处理（不在做、等上游、指派给用户）：只有用户的评论投给 owner") {
+    test("没人处理（不在做、等上游、指派给用户）：只有用户的评论投出去，在用户手上的给交给用户的 agent，其余给 owner") {
       val backlog = base.copy(status = IssueStatus.Backlog)
       val toUser  = base.copy(assignee = Some(Assignee.User))
+      val handed  = List(ev(Actor.Agent(bob, None), Activity.AssigneeChanged(Some(Assignee.Agent(bob)), Some(Assignee.User))))
       assertTrue(
-        Rules.recipients(backlog, Nil, By.user, List(Activity.Commented("x"))) == List(carol),
-        Rules.recipients(base, List(two), By.user, List(Activity.Commented("x"))) == List(carol),
-        Rules.recipients(toUser, Nil, By.user, List(Activity.Commented("x"))) == List(carol),
-        Rules.recipients(backlog, Nil, By.user, List(Activity.PriorityChanged(Priority.Unset, Priority.High))).isEmpty,
-        Rules.recipients(backlog, Nil, By(Actor.Agent(bob, None)), List(Activity.Commented("x"))).isEmpty
+        Rules.recipients(backlog, Nil, By.user, List(Activity.Commented("x")), handed) == List(carol),
+        Rules.recipients(base, List(two), By.user, List(Activity.Commented("x")), Nil) == List(carol),
+        Rules.recipients(toUser, Nil, By.user, List(Activity.Commented("x")), handed) == List(bob),
+        Rules.recipients(toUser, Nil, By.user, List(Activity.Commented("x")), Nil) == List(carol),
+        Rules.recipients(backlog, Nil, By.user, List(Activity.PriorityChanged(Priority.Unset, Priority.High)), Nil).isEmpty,
+        Rules.recipients(backlog, Nil, By(Actor.Agent(bob, None)), List(Activity.Commented("x")), Nil).isEmpty
       )
     },
     test("停滞：该有人处理、会话空闲或还没有") {
@@ -62,19 +64,24 @@ object RulesSpec extends ZIOSpecDefault:
         un == List(Activity.AssigneeChanged(Some(Assignee.Agent(bob)), None))
       )
     },
-    test("交给用户：agent 把指派或状态改到用户名下才算；用户自己改的、已结束的不算") {
+    test("交给用户：agent 把指派或状态改到用户名下才算，要带说明、它就是正文，标题按状态；用户自己改的、已结束的不算") {
       val review = base.copy(status = IssueStatus.InReview, assignee = Some(Assignee.User))
       val agent  = By(Actor.Agent(bob, None))
+      val say    = Some("请审报告")
+      def handed(before: Option[Issue], after: Issue, by: By = agent) = Rules.handover(before, after, by, say).toOption.flatten
       assertTrue(
-        Rules.handedToUser(Some(base), review, agent),
-        Rules.handedToUser(None, review, agent),
-        Rules.handedToUser(Some(review.copy(status = IssueStatus.InProgress)), review.copy(status = IssueStatus.Blocked), agent),
-        !Rules.handedToUser(Some(review), review.copy(priority = Priority.High), agent),
-        !Rules.handedToUser(Some(base), review, By.user),
-        !Rules.handedToUser(Some(base), review.copy(status = IssueStatus.Done), agent)
+        handed(Some(base), review).contains(Rules.Handover(one, "#1 待你审核：t", "请审报告")),
+        handed(None, review).isDefined,
+        handed(Some(review.copy(status = IssueStatus.InProgress)), review.copy(status = IssueStatus.Blocked)).map(_.title).contains("#1 等你处理：t"),
+        handed(Some(review), review.copy(priority = Priority.High)).isEmpty,
+        handed(Some(base), review, By.user).isEmpty,
+        handed(Some(base), review.copy(status = IssueStatus.Done)).isEmpty,
+        Rules.handover(Some(base), review, agent, None).left.exists(_.contains("message")),
+        Rules.handover(Some(base), review, agent, Some("  ")).isLeft,
+        Rules.handover(Some(base), base.copy(priority = Priority.High), agent, None) == Right(None)
       )
     },
-    test("审核：只对指派给用户、没结束的有效；打回给最近把它交给用户的 agent，没有就给 owner") {
+    test("审核：只对指派给用户、没结束的有效；用户的话回到最近把它交给用户的 agent，没有或不在用户手上就给 owner") {
       val review = base.copy(status = IssueStatus.InReview, assignee = Some(Assignee.User))
       val events = List(
         ev(Actor.Agent(carol, None), Activity.AssigneeChanged(None, Some(Assignee.User))),
@@ -85,9 +92,10 @@ object RulesSpec extends ZIOSpecDefault:
         Rules.reviewable(review).isRight,
         Rules.reviewable(base).isLeft,
         Rules.reviewable(review.copy(status = IssueStatus.Done)).isLeft,
-        Rules.sendBackTo(review, events).contains(bob),
-        Rules.sendBackTo(review, Nil).contains(carol),
-        Rules.sendBackTo(review.copy(owner = None), Nil).isEmpty
+        Rules.returnTo(review, events).contains(bob),
+        Rules.returnTo(review, Nil).contains(carol),
+        Rules.returnTo(review.copy(owner = None), Nil).isEmpty,
+        Rules.returnTo(base, events).contains(carol)
       )
     },
     test("依赖成环：给出首尾相同的环；无环为 None") {

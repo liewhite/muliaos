@@ -25,7 +25,9 @@ trait Board:
 
   /** 建一批（可以互相依赖，任一项不合法整批不建）。返回按输入顺序的编号。 */
   def create(by: By, drafts: List[Draft]): IO[AppError, List[IssueId]]
-  def update(by: By, id: IssueId, p: Patch): IO[AppError, Unit]
+
+  /** 按补丁改；`message` 记成发起方的评论，与改动同一事务记下。这次改动把 issue 交给用户时必须给，它就是通知正文（见 [[Rules.handover]]）。 */
+  def update(by: By, id: IssueId, p: Patch, message: Option[String] = None): IO[AppError, Unit]
 
   /** 评论（正文与附件至少有一样；附件是附件库里已有的编号，随评论投给 agent）。返回投给了哪些 agent（空：没投给任何会话，见 [[Rules.recipients]]）。 */
   def comment(by: By, id: IssueId, text: String, fileIds: List[FileId] = Nil): IO[AppError, List[AgentId]]
@@ -33,7 +35,7 @@ trait Board:
   /** 审核通过：改成 done。 */
   def approve(id: IssueId): IO[AppError, Unit]
 
-  /** 打回：回到 in_progress，指派回把它交给用户的 agent，理由投给它。 */
+  /** 打回：回到 in_progress，指派给 [[Rules.returnTo]] 的 agent，理由投给它。 */
   def sendBack(id: IssueId, reason: String): IO[AppError, Unit]
 
   /** 叫停：停掉处理它的全部会话（不管现在指派给谁，连同开出的 thread），再改状态；有留言时记成评论并投给指派的 agent。不能在这个 issue 自己的会话里叫停。 */
@@ -140,8 +142,9 @@ object Board:
     private def dispatch(by: By, issue: Issue, events: List[IssueEvent], also: Option[AgentId] = None, attached: List[UploadRow] = Nil): Tx[List[AgentId]] =
       for
         st     <- Repo.statuses(issue.dependsOn)
+        all    <- Repo.eventsOf(issue.id)
         waiting = Rules.waitingOn(issue, st.get)
-        targets = (Rules.recipients(issue, waiting, by, events.map(_.activity)) ++ also).distinct
+        targets = (Rules.recipients(issue, waiting, by, events.map(_.activity), all) ++ also).distinct
         r      <- render(List(issue), events)
         _ <- ZIO.foreachDiscard(targets) { a =>
                sessions
@@ -159,19 +162,17 @@ object Board:
         Repo.downstream(after.id).flatMap(ZIO.foreachDiscard(_)(d => upstreamChanged(by, d, Activity.UpstreamChanged(after.id, before, after.status))))
       }.unit
 
-    /** 交给用户时发通知，点开去 issue 页（可直接通过、打回）。正文取它刚写的评论。 */
-    private def handover(by: By, before: Option[Issue], after: Issue): Tx[Unit] =
-      ZIO.when(Rules.handedToUser(before, after, by)) {
-        for
-          evs <- Repo.eventsOf(after.id)
-          r   <- render(List(after), Nil)
-          said = evs.reverseIterator.collectFirst { case IssueEvent(_, _, _, a, Activity.Commented(t, _)) if a.agent == by.actor.agent && t.trim.nonEmpty => t }
-          body = said.getOrElse(s"${r.actor(by.actor)} 把它改成 ${after.status.label}，交给你处理。")
-          _   <- notifications.notifyIn(Notice(s"#${after.id.value} 交给你：${after.title}", body, Target.Page(pageOf(after.id))))
-        yield ()
-      }.unit
+    /** 这次改动（`before` 为 None 是新建）把 issue 交给用户时发通知，点开去 issue 页（可直接通过、打回）；正文是这次交接带来的 `note`，
+      * 交接却没带就拒绝整次改动（见 [[Rules.handover]]）。
+      */
+    private def handover(by: By, before: Option[Issue], after: Issue, note: Option[String]): Tx[Unit] =
+      ZIO.fromEither(Rules.handover(before, after, by, note)).mapError(AppError.invalid).flatMap(
+        ZIO.foreachDiscard(_)(h => notifications.notifyIn(Notice(h.title, h.body, Target.Page(pageOf(h.issue)))))
+      )
 
-    /** 改一个 issue 的通用流程：校验、写回、记动态、下游、交给用户的通知、投递。返回投给了谁。 */
+    /** 改一个 issue 的通用流程：交给用户的通知（交接没带说明就拒绝，什么都不写）、写回、记动态、下游、投递。返回投给了谁。
+      * 交接的说明就是这一批里的评论（issue_update 与叫停的 message）。
+      */
     private def apply(
         by: By,
         before: Issue,
@@ -184,10 +185,10 @@ object Board:
         for
           t    <- now
           after = after0.copy(updatedAt = t)
+          _    <- handover(by, Some(before), after, activities.collectFirst { case Activity.Commented(text, _) => text })
           _    <- Repo.save(after)
           evs  <- record(after.id, by.actor, activities)
           _    <- cascade(by, before.status, after)
-          _    <- handover(by, Some(before), after)
           to   <- dispatch(by, after, evs, also, attached)
         yield to
       }.map(_.getOrElse(Nil))
@@ -327,15 +328,14 @@ object Board:
                              }
                    _ <- ZIO.foreachDiscard(issues)(Repo.save)
                    _ <- ZIO.foreachDiscard(issues.zip(attached)) { (i, rows) =>
-                          record(i.id, by.actor, List(Activity.Created(rows.map(_.id)))).flatMap(evs =>
-                            handover(by, None, i) *> dispatch(by, i, evs, attached = rows)
-                          )
+                          handover(by, None, i, Some(i.description)) *>
+                            record(i.id, by.actor, List(Activity.Created(rows.map(_.id)))).flatMap(evs => dispatch(by, i, evs, attached = rows))
                         }
                  yield ids
                )
       yield ids
 
-    def update(by: By, id: IssueId, p: Patch): IO[AppError, Unit] =
+    def update(by: By, id: IssueId, p: Patch, message: Option[String]): IO[AppError, Unit] =
       db.write(
         for
           before          <- Repo.require(id)
@@ -344,7 +344,8 @@ object Board:
           _               <- ZIO.foreachDiscard(p.owner.filterNot(before.owner.contains))(checkOwner)
           _               <- checkAssignee(after.assignee).when(after.assignee != before.assignee)
           _               <- checkUpstream(id, after.dependsOn).when(after.dependsOn != before.dependsOn)
-          _               <- apply(by, before, after.copy(title = after.title.trim), changes)
+          said             = message.filter(_.trim.nonEmpty).map(Activity.Commented(_))
+          _               <- apply(by, before, after.copy(title = after.title.trim), changes ++ said)
         yield ()
       )
 
@@ -375,7 +376,7 @@ object Board:
                  i      <- Repo.require(id)
                  _      <- reviewed(i)
                  events <- Repo.eventsOf(id)
-                 to     <- ZIO.fromOption(Rules.sendBackTo(i, events)).orElseFail(AppError.conflict(s"#${id.value} 找不到可以交回的 agent（没有 owner）"))
+                 to     <- ZIO.fromOption(Rules.returnTo(i, events)).orElseFail(AppError.conflict(s"#${id.value} 找不到可以交回的 agent（没有 owner）"))
                  _      <- agents.requireActive(to)
                  after   = i.copy(status = IssueStatus.InProgress, assignee = Some(Assignee.Agent(to)))
                  _ <- apply(

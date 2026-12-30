@@ -177,7 +177,7 @@ object BoardApi:
 
   val sendBack: Endpoint[Option[String], (IssueId, SendBackIn), ApiError, Unit, Any] =
     one.post.in("send-back").in(jsonBody[SendBackIn]).out(statusCode(StatusCode.NoContent)).name("sendBackIssue")
-      .description("打回：回到 in_progress，指派回把它交给用户的 agent（找不到就是 owner），理由投给它。条件同通过。")
+      .description("打回：回到 in_progress，指派回最近把它交给用户的 agent（找不到就是 owner），理由投给它。条件同通过。")
 
   val stop: Endpoint[Option[String], (IssueId, StopIssueIn), ApiError, Unit, Any] =
     one.post.in("stop").in(jsonBody[StopIssueIn]).out(statusCode(StatusCode.NoContent)).name("stopIssue")

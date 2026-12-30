@@ -188,7 +188,7 @@ object BoardSpec extends ZIOSpecDefault:
           sum1  <- summary(1)
           _     <- b.comment(By.user, iid(1), "动一动")
           ls2   <- settled(1, bob, 4)
-          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview), assignee = Some(Some(Assignee.User))))
+          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview), assignee = Some(Some(Assignee.User))), Some("做完了"))
           sum2  <- summary(1)
           ls3   <- letters(1, bob)
         yield assertTrue(
@@ -202,12 +202,12 @@ object BoardSpec extends ZIOSpecDefault:
         )
       ))
     },
-    test("审核：交给用户发通知（正文是它刚写的评论）；打回给交出它的 agent 并带理由；通过；过时的通过、打回被拒") {
+    test("审核：交给用户由交接自己带说明（没带就不改），它就是通知正文；打回给交出它的 agent 并带理由；通过；过时的通过、打回被拒") {
       ZIO.scoped(fresh { req =>
         if says(req, "【交审】") && says(req, "建了这个 issue") then
           Script.Say(List(
-            call("c1", "issue_comment", """{"issue_id":1,"body":"做完了，见报告"}"""),
-            call("c2", "issue_update", """{"issue_id":1,"status":"in_review","assignee":"user"}""")
+            call("c1", "issue_update", """{"issue_id":1,"status":"in_review","assignee":"user"}"""),
+            call("c2", "issue_update", """{"issue_id":1,"status":"in_review","assignee":"user","message":"做完了，见报告"}""")
           ))
         else Script.Say(List(text("好")))
       }(
@@ -218,21 +218,37 @@ object BoardSpec extends ZIOSpecDefault:
           _     <- b.create(By.user, List(draft("报告【交审】", bob, assignee = Some(bob))))
           box   <- eventually("交审通知")(n.inbox(10))(_.items.exists(_.url.contains("/issues/1")))
           s1    <- summary(1)
+          ev1   <- detail(1).map(_.events)
           early <- b.approve(iid(2)).either
           _     <- b.sendBack(iid(1), "再补测试")
           ls    <- settled(1, bob, 3)
           s2    <- summary(1)
           stale <- b.approve(iid(1)).either
-          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview), assignee = Some(Some(Assignee.User))))
+          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.Blocked), assignee = Some(Some(Assignee.User))), Some("请上传定稿"))
+          box2  <- n.inbox(10)
+          _     <- b.update(asAgent(bob, Some(1)), iid(1), Patch(status = Some(IssueStatus.InReview)), Some("补完了"))
           _     <- b.approve(iid(1))
           s3    <- summary(1)
           again <- b.approve(iid(1)).either
           back  <- b.sendBack(iid(1), "x").either
+          // agent 建 issue 直接交给用户：描述就是正文，空的整批不建
+          toUser = draft("请你定", bob, status = IssueStatus.Blocked).copy(assignee = Some(Assignee.User))
+          noDesc <- b.create(asAgent(bob), List(toUser)).either
+          made   <- b.create(asAgent(bob), List(toUser.copy(description = "选 A 还是 B")))
+          box3   <- n.inbox(10)
         yield
           val note = box.items.find(_.url.contains("/issues/1")).get
           assertTrue(
-            note.title == "#1 交给你：报告【交审】",
+            box.items.count(_.url.contains("/issues/1")) == 1,
+            ev1.count(_.text.contains("改成 in_review")) == 1,
+            noDesc.left.exists(_.message.contains("description")),
+            box3.items.head.title == s"#${made.head.value} 等你处理：请你定",
+            box3.items.head.body == "选 A 还是 B",
+            note.title == "#1 待你审核：报告【交审】",
             note.body == "做完了，见报告",
+            ev1.count(_.comment.contains("做完了，见报告")) == 1,
+            box2.items.head.title == "#1 等你处理：报告【交审】",
+            box2.items.head.body == "请上传定稿",
             s1.status == IssueStatus.InReview,
             s1.assignee.contains(Assignee.User),
             early.isLeft,

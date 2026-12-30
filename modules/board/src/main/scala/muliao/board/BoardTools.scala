@@ -76,12 +76,13 @@ object BoardTools:
       @fieldName("issue_id") @description("issue 号") issueId: Long,
       @description("新标题") title: Option[String] = None,
       @description("新描述（整段替换）") description: Option[String] = None,
-      @description("新状态：做完设 in_review（有别的 issue 依赖它时设 done，下游才开始）；只有用户能处理时设 blocked 并指派 user") status: Option[IssueStatus] = None,
+      @description("新状态：做完设 in_review（有别的 issue 依赖它时设 done，下游才开始）；只有用户能处理时设 blocked 并指派 user（都要给 message）") status: Option[IssueStatus] = None,
       @description("新优先级") priority: Option[Priority] = None,
       @description("新指派：agent 名或 `user`（交给用户会通知他）") assignee: Option[String] = None,
       @description("true：去掉指派") unassign: Boolean = false,
       @description("新 owner（agent 名）") owner: Option[String] = None,
-      @fieldName("depends_on") @description("完整的新依赖列表（替换旧的，[] 去掉全部）；不能成环") dependsOn: Option[List[Long]] = None
+      @fieldName("depends_on") @description("完整的新依赖列表（替换旧的，[] 去掉全部）；不能成环") dependsOn: Option[List[Long]] = None,
+      @description("记成你的评论，和这次改动一起记下。交给用户时（指派改成 user，或已在用户手上时改状态）必填：写清做完了什么、要他审什么或做什么，这段话就是推给他的通知正文") message: Option[String] = None
   )
   given Schema[UpdateIn] = DeriveSchema.gen[UpdateIn]
 
@@ -133,30 +134,32 @@ object BoardTools:
     "issue_create",
     """建 issue。指派给 agent 且 in_progress 的，建好就投进那个 agent 专门处理它的会话（每个 issue + agent 一个），之后每条新动态都投到那里；指派给你自己也一样：在这里建，在那个会话里做。
       |要按顺序做就给 depends_on：全部上游结束（done 或 cancelled）才投递，所以一条链可以一次建好、都设 in_progress，上一步做完下一步自动开始。
-      |一次建几个互相依赖的用 issues（每项给 key，别的项在 depends_on_keys 里引用）；拆大活时把步骤和一个依赖全部步骤的父 issue（写总目标）一起建。""".stripMargin,
+      |一次建几个互相依赖的用 issues（每项给 key，别的项在 depends_on_keys 里引用）；拆大活时把步骤和一个依赖全部步骤的父 issue（写总目标）一起建。
+      |直接指派 user（交给用户）时 description 就是推给他的通知正文，不能空。""".stripMargin,
     Access.Write,
     Scheduling.Ordered
   )
 
   val IssueUpdateDef = ToolDef[RunContext, UpdateIn](
     "issue_update",
-    """改 issue，只改给出的字段。改动投给正在处理它的 agent（你在它自己的 issue 会话里改的不投回给你）；指派给用户会通知他。
-      |做完：没有别的 issue 依赖它就设 in_review、指派 user，由用户审核后设 done；有下游依赖它（issue_show 的「被依赖」）就自己设 done，下游才开始。
-      |只有用户能处理的设 blocked、指派 user，并评论说明要他做什么。改状态不会停下正在跑的会话，要叫停用 issue_stop。""".stripMargin,
+    """改 issue，只改给出的字段；message 记成你的评论、和改动一起记下。改动投给正在处理它的 agent（你在它自己的 issue 会话里改的不投回给你）。
+      |交给用户（指派改成 user，或已在用户手上时改状态）要在同一次调用里给 message，它就是推给用户的通知正文，没给就整次不改；用户之后的回复和打回回到你这里。
+      |做完：没有别的 issue 依赖它就设 in_review、指派 user，message 写做完了什么、要他审什么，由用户审核后设 done；有下游依赖它（issue_show 的「被依赖」）就自己设 done，下游才开始。
+      |只有用户能处理的设 blocked、指派 user，message 写明要他做什么。改状态不会停下正在跑的会话，要叫停用 issue_stop。""".stripMargin,
     Access.Write,
     Scheduling.Ordered
   )
 
   val IssueCommentDef = ToolDef[RunContext, CommentIn](
     "issue_comment",
-    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里；产出的文件（截图、报告、表格）用 files 附在评论上。评论投给正在处理它的 agent；没人处理时，用户的评论投给 owner，agent 的评论不投给谁（结果会说明）。",
+    "在 issue 上评论（Markdown）：进展、发现、结果、给用户的问题。用户看的是 issue，不是你的会话，结论要记在这里；产出的文件（截图、报告、表格）用 files 附在评论上。评论投给正在处理它的 agent；没人处理时，用户的评论投给把它交给用户的 agent（在用户手上时）或 owner，agent 的评论不投给谁（结果会说明）。要把 issue 交给用户，用 issue_update 的 message 写说明，不先评论再改。",
     Access.Write,
     Scheduling.Ordered
   )
 
   val IssueStopDef = ToolDef[RunContext, StopIn](
     "issue_stop",
-    "叫停处理某 issue 的全部会话（不管现在指派给谁；像用户点停止：当前运行结束、排队的消息丢弃、它们开的 thread 一并停下），再把 issue 改成 status。message 记成你的评论并投给指派的 agent 处理它的会话（指派给用户时不投），它会再跑一次照此收尾或改方向。用来叫停已不需要的工作；只改状态不会停下正在跑的会话。不能在这个 issue 自己的会话里用（那里用 issue_update）。",
+    "叫停处理某 issue 的全部会话（不管现在指派给谁；像用户点停止：当前运行结束、排队的消息丢弃、它们开的 thread 一并停下），再把 issue 改成 status。message 记成你的评论并投给指派的 agent 处理它的会话（指派给用户时不投，而是作为通知正文推给用户，这时改到 backlog/blocked 必填），它会再跑一次照此收尾或改方向。用来叫停已不需要的工作；只改状态不会停下正在跑的会话。不能在这个 issue 自己的会话里用（那里用 issue_update）。",
     Access.Write,
     Scheduling.Ordered
   )
@@ -274,7 +277,7 @@ object BoardTools:
           up <- ZIO.foreach(in.dependsOn)(ZIO.foreach(_)(issueId))
         yield id -> Patch(in.title, in.description, in.status, in.priority, o,
           if in.unassign then Some(None) else a.map(Some(_)), up)
-      run(patch.flatMap((id, p) => board.update(by(ctx), id, p).as(id)))(id => s"已更新 #${id.value}")
+      run(patch.flatMap((id, p) => board.update(by(ctx), id, p, in.message).as(id)))(id => s"已更新 #${id.value}")
     }
 
     // 在别处评论却没投给任何会话时说明，免得评论者以为对方会看到（#1549）；在这个 issue 自己的会话里评论是记录自己的进展，不提示。

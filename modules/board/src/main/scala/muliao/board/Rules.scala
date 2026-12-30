@@ -6,8 +6,11 @@ import muliao.contract.WorkState
 import java.time.{Instant, ZoneId}
 import java.time.format.DateTimeFormatter
 
-/** 看板的规则，都是纯函数：谁在处理、投给谁、停滞、改动成哪些动态、交给用户、打回给谁、依赖成环。 */
+/** 看板的规则，都是纯函数：谁在处理、投给谁、停滞、改动成哪些动态、交给用户、用户的话回到谁、依赖成环。 */
 object Rules:
+
+  /** 交给用户的通知：标题说要他做什么，正文是这次交接自己带来的说明。 */
+  final case class Handover(issue: IssueId, title: String, body: String)
 
   /** 还没结束的上游。`statusOf` 缺的（理论上不会：删 issue 时一并去掉依赖）当作已结束。 */
   def waitingOn(i: Issue, statusOf: IssueId => Option[IssueStatus]): List[IssueId] =
@@ -21,8 +24,10 @@ object Rules:
   def stalled(i: Issue, waiting: List[IssueId], session: Option[WorkState]): Boolean =
     worker(i, waiting).isDefined && session.forall(_ == WorkState.Idle)
 
-  /** 一批动态投给谁：有 agent 在处理就投给它（它在自己的 issue 会话里做的不投回）；没人处理时，用户的评论投给 owner。 */
-  def recipients(i: Issue, waiting: List[IssueId], by: By, activities: List[Activity]): List[AgentId] =
+  /** 一批动态投给谁：有 agent 在处理就投给它（它在自己的 issue 会话里做的不投回）；没人处理时，用户的评论按 [[returnTo]] 投。
+    * `history`：这个 issue 的全部动态（含这一批）。
+    */
+  def recipients(i: Issue, waiting: List[IssueId], by: By, activities: List[Activity], history: List[IssueEvent]): List[AgentId] =
     worker(i, waiting) match
       case Some(a) => if by.isOwnWork(a, i.id) then Nil else List(a)
       case None =>
@@ -30,7 +35,7 @@ object Rules:
           case Activity.Commented(_, _) => true
           case _                        => false
         }
-        if userComment then i.owner.toList else Nil
+        if userComment then returnTo(i, history).toList else Nil
 
   /** 按补丁改，得到改后的 issue 与每个字段一条动态（没变的字段不记）。 */
   def diff(i: Issue, p: Patch): (Issue, List[Activity]) =
@@ -56,16 +61,30 @@ object Rules:
     ).flatten
     (after, activities)
 
-  /** 这次改动是不是把 issue 交给了用户（要通知用户）：不是用户自己改的、改后指派给用户且没结束，并且指派或状态变了。 */
-  def handedToUser(before: Option[Issue], after: Issue, by: By): Boolean =
-    by.actor != Actor.User && after.assignee.contains(Assignee.User) && !after.status.finished &&
+  /** 这次改动（`before` 为 None 是新建）是不是把 issue 交给了用户：不是用户自己改的、改后指派给用户且没结束，并且指派或状态变了。
+    * 交给用户就要带说明 `note`（要他做什么），它原样是通知正文：是交接却没带为 Left，不是交接为 Right(None)。
+    */
+  def handover(before: Option[Issue], after: Issue, by: By, note: Option[String]): Either[String, Option[Handover]] =
+    val handed = by.actor != Actor.User && after.assignee.contains(Assignee.User) && !after.status.finished &&
       before.forall(b => !b.assignee.contains(Assignee.User) || b.status != after.status)
+    Option.when(handed)(after).fold(Right(None)) { i =>
+      note.map(_.trim).filter(_.nonEmpty)
+        .toRight(s"把 #${i.id.value} 交给用户要写明要他做什么（改动时给 message，建 issue 时写在 description），它就是推给用户的通知正文；这次什么都没改")
+        .map(n => Some(Handover(i.id, s"#${i.id.value} ${ask(i.status)}：${i.title}", n)))
+    }
 
-  /** 打回给谁：最近一次把指派改成用户的 agent；没有就是 owner。 */
-  def sendBackTo(i: Issue, events: List[IssueEvent]): Option[AgentId] =
-    events.reverseIterator
-      .collectFirst { case IssueEvent(_, _, _, Actor.Agent(a, _), Activity.AssigneeChanged(_, Some(Assignee.User))) => a }
-      .orElse(i.owner)
+  /** 交给用户时要他做什么：交审是审核，其余（blocked、backlog 等）是等他处理。 */
+  private def ask(s: IssueStatus): String = s match
+    case IssueStatus.InReview => "待你审核"
+    case _                    => "等你处理"
+
+  /** 用户的话（评论、打回）回到哪个 agent：issue 在用户手上时给最近一个把它交给用户的 agent；不在用户手上，或找不到这样的 agent，给 owner。 */
+  def returnTo(i: Issue, history: List[IssueEvent]): Option[AgentId] =
+    val handedBy = i.assignee match
+      case Some(Assignee.User) =>
+        history.reverseIterator.collectFirst { case IssueEvent(_, _, _, Actor.Agent(a, _), Activity.AssigneeChanged(_, Some(Assignee.User))) => a }
+      case _ => None
+    handedBy.orElse(i.owner)
 
   /** 审核（通过、打回）只对当前指派给用户、还没结束的 issue 有效，防过时的操作覆盖。 */
   def reviewable(i: Issue): Either[String, Unit] =
@@ -147,7 +166,7 @@ final class Render(names: AgentId => String, zone: ZoneId):
   /** issue 会话一次运行结束后变成停滞时，请 agent 表态。 */
   def nudge(i: Issue): String =
     s"""issue #${i.id.value}（${i.title}）还是 in_progress、指派给你，但这个会话已经空闲，也没有在等的事（后台任务、委派回报、唤醒）。请表态：
-       |- 做完了：issue_comment 记结果，再 issue_update 设 in_review 指派 user（有下游依赖它时设 done，下游才会开始）；
-       |- 只有用户能处理：设 blocked、指派 user，评论写清要用户做什么；
+       |- 做完了：issue_update 设 in_review、指派 user，message 写结果和要他审什么（有下游依赖它时设 done，下游才会开始，结果先 issue_comment 记下）；
+       |- 只有用户能处理：issue_update 设 blocked、指派 user，message 写清要用户做什么；
        |- 还要等别的事：等别的 issue 结束就 issue_update 给本 issue 设 depends_on（上游 done 或 cancelled 时自动投到这里）；等后台任务、report_back 的委派，结果自己会回来；其余要隔段时间再看的用 wake_me。
        |这条只提醒一次；之后有新动态才会再投到这里。""".stripMargin
