@@ -127,15 +127,30 @@ private[sessions] object ModelView:
 
   private val imageTypes = Set("image/png", "image/jpeg", "image/gif", "image/webp")
 
+  /** 把内容直接交给模型的附件类型；其余附件只给一行说明（本机位置）。 */
+  enum Inline:
+    case Image(mediaType: String)
+    case Pdf
+
+  /** 一个附件怎么给模型看：组请求读不读它的内容、怎么展示都只看这里。 */
+  def shownAs(u: UploadRow): Option[Inline] =
+    if imageTypes(u.mediaType) then Some(Inline.Image(u.mediaType))
+    else if u.mediaType == "application/pdf" then Some(Inline.Pdf)
+    else None
+
+  /** 组请求要读内容的 sha256：直接交给模型的附件与工具结果里的图片（视频、压缩包等只给说明，不读）。 */
+  def contentShas(uploads: List[UploadRow], resultImages: List[String]): List[String] =
+    (uploads.filter(shownAs(_).isDefined).map(_.sha256) ++ resultImages).distinct
+
   private def attachmentParts(id: FileId, a: Attachments): Chunk[UserPart] =
     a.uploads.get(id) match
       case None => Chunk(UserPart.Text(s"[附件 ${id.value} 不存在]"))
       case Some(u) =>
         val where = Files.describe(u, a.path(u.sha256))
-        (u.mediaType, a.bytes.get(u.sha256)) match
-          case (t, Some(b)) if imageTypes(t)         => Chunk(UserPart.Text(where), UserPart.Image(t, b))
-          case ("application/pdf", Some(b))          => Chunk(UserPart.Text(where), UserPart.Pdf(b))
-          case _                                     => Chunk(UserPart.Text(where))
+        (shownAs(u), a.bytes.get(u.sha256)) match
+          case (Some(Inline.Image(t)), Some(b)) => Chunk(UserPart.Text(where), UserPart.Image(t, b))
+          case (Some(Inline.Pdf), Some(b))      => Chunk(UserPart.Text(where), UserPart.Pdf(b))
+          case _                                => Chunk(UserPart.Text(where))
 
   private def resultParts(r: CallResult, a: Attachments): Chunk[ToolContent] =
     r.content.map {

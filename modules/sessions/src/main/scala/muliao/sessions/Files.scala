@@ -81,7 +81,7 @@ object Files:
         }
         .mapError {
           case _: TooLarge             => AppError.invalid(s"文件太大：附件最多 ${human(settings.uploadMaxBytes)}（配置 sessions.upload_max_bytes）")
-          case e: NoSuchFileException => AppError.notFound(s"${e.getFile} 不存在")
+          case e: NoSuchFileException => AppError.invalid(s"${e.getFile} 不存在")
           case e                      => AppError.internal(s"存附件失败：${e.getMessage}", e)
         }
 

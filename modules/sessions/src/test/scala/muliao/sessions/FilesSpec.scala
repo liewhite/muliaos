@@ -70,6 +70,6 @@ object FilesSpec extends ZIOSpecDefault:
     test("文件不存在：报不存在") {
       val gone = JFiles.createTempDirectory("attach-gone").resolve("nope.zip")
       withFiles(100)((fs, _) => fs.upload("nope.zip", "application/zip", Files.Content.File(gone)).flip)
-        .map(e => assertTrue(e == AppError.notFound(s"$gone 不存在")))
+        .map(e => assertTrue(e == AppError.invalid(s"$gone 不存在")))
     }
   )

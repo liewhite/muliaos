@@ -118,7 +118,7 @@ private[sessions] final case class Requests(
     val resultShas = calls.filter((e, _) => windowIds(e)).values.flatten.flatMap(_.status.outcome.toList.flatMap(_.content.collect { case StoredPart.Image(_, s) => s }))
     for
       uploads <- db.read(Repo.uploadsOf(fileIds))
-      shas     = (uploads.map(_.sha256) ++ resultShas).distinct
+      shas     = ModelView.contentShas(uploads, resultShas.toList)
       bytes   <- ZIO.foreach(shas)(s => files.read(s).option.map(s -> _))
     yield ModelView.Attachments(uploads.map(u => u.id -> u).toMap, bytes.collect { case (s, Some(b)) => s -> b }.toMap, files.path)
 
