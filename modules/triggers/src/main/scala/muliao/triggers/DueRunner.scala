@@ -44,7 +44,7 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
       }
     )
 
-  /** 定时的：被挡住已计入连续跳过，失败记日志。一次性的（错过就没有下一次）：被挡住就等上一次做完再触发，失败告诉用户。 */
+  /** 被挡住按原因的 [[OnBusy]]（定时已计入连续跳过，一次性等上一次做完再触发）。失败：定时记日志，一次性（错过就没有下一次）告诉用户。 */
   private def fireDue(t: Trigger, cause: DueRunner.Cause): UIO[Unit] =
     def failed(why: String): UIO[Unit] = cause match
       case Occasion.Due   => ZIO.logWarning(s"触发器 ${t.name.value} 这次没触发：$why")
@@ -54,9 +54,9 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
         case Fired.Started(_) | Fired.Quiet(_) => ZIO.unit
         case Fired.Missed(Miss.Failed(why))    => failed(why)
         case Fired.Missed(Miss.Busy(_)) =>
-          cause match
-            case Occasion.Due   => ZIO.unit
-            case Occasion.Final => Clock.sleep(tuning.busyPoll) *> load(t.id).flatMap(ZIO.foreachDiscard(_)(fireDue(_, cause)))
+          cause.onBusy match
+            case OnBusy.Wait                 => Clock.sleep(tuning.busyPoll) *> load(t.id).flatMap(ZIO.foreachDiscard(_)(fireDue(_, cause)))
+            case OnBusy.Skip | OnBusy.Report => ZIO.unit
       }
       .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> failed(s"触发出错（${e.message}）"))
 

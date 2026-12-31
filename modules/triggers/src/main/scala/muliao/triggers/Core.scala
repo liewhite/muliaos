@@ -15,20 +15,28 @@ import zio.json.*
 
 import java.time.{Instant, ZoneId}
 
+/** 被上一次挡住（它开的会话没做完，或还在跑前置检查）时怎么办。 */
+enum OnBusy:
+  /** 跳过这一次并计入连续跳过；挡路会话在等待就通知用户（每个挡路会话一次） */
+  case Skip
+  /** 等上一次做完再触发（调用方每 `busyPoll` 重试）；挡路会话在等待就通知用户（可能永远等不到，每个挡路会话一次） */
+  case Wait
+  /** 只报给调用方 */
+  case Report
+
 /** 为什么触发，以及这种触发没做成时怎么办。
-  * @param countsSkip    被挡住时计一次跳过
-  * @param notifiesBlock 被在等待的会话挡住时通知用户（每个挡路会话一次）
-  * @param recordsFault  前置检查失败记成脚本故障（立即运行只报给调用方，免得 agent 验证脚本时开出告警会话）
+  * @param onBusy        被上一次挡住时怎么办
+  * @param recordsFault  前置检查失败记成脚本故障（以后还会自己再跑的才记；立即运行只报给调用方，免得 agent 验证脚本时开出告警会话）
   */
-enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFault: Boolean):
-  /** 定时到期：被挡住就跳过这一次 */
-  case Due extends Occasion(countsSkip = true, notifiesBlock = true, recordsFault = true)
-  /** 一次性到期（触发器已结束）：被挡住就等上一次做完再触发（不计跳过）；不会再跑，前置检查失败不记故障 */
-  case Final extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = false)
-  /** 常驻流的事件（每项一行）：被挡住就排队等上一次做完 */
-  case Events(lines: Chunk[String]) extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = true)
+enum Occasion(val onBusy: OnBusy, val recordsFault: Boolean):
+  /** 定时到期 */
+  case Due extends Occasion(OnBusy.Skip, recordsFault = true)
+  /** 一次性到期（触发器已结束，不会再跑） */
+  case Final extends Occasion(OnBusy.Wait, recordsFault = false)
+  /** 常驻流的事件（每项一行） */
+  case Events(lines: Chunk[String]) extends Occasion(OnBusy.Wait, recordsFault = true)
   /** 立即运行（界面或 trigger_run）；`by` 是谁在等（会话里 trigger_run 的那次调用，或界面上的后台），前置检查要等 passkey 授权时据此显示（#2593） */
-  case Manual(by: AskOrigin) extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false)
+  case Manual(by: AskOrigin) extends Occasion(OnBusy.Report, recordsFault = false)
 
   /** 前置检查要 passkey secret 时，授权请求记在谁名下。 */
   def askOrigin: AskOrigin = this match
@@ -149,10 +157,10 @@ private[triggers] final case class Core(
 
   private def guarded(t: Trigger, cause: Occasion): IO[AppError, Fired] =
     inFlight.modify(s => if s(t.id) then (false, s) else (true, s + t.id)).flatMap {
-      case false => blocked(t, cause, None).as(Fired.Missed(Miss.Busy(None)))
+      case false => blocked(t, cause.onBusy, None).as(Fired.Missed(Miss.Busy(None)))
       case true =>
         (blocker(t).flatMap {
-          case Some((s, state)) => blocked(t, cause, Some(s -> state)).as(Fired.Missed(Miss.Busy(Some(s))))
+          case Some((s, state)) => blocked(t, cause.onBusy, Some(s -> state)).as(Fired.Missed(Miss.Busy(Some(s))))
           case None             => unblocked(t) *> checked(t, cause)
         }).ensuring(inFlight.update(_ - t.id))
     }
@@ -175,18 +183,20 @@ private[triggers] final case class Core(
       case None    => ZIO.none
       case Some(s) => sessions.states(List(s)).map(_.get(s).filter(_ != WorkState.Idle).map(s -> _))
 
-  /** 没触发成（上一次还在跑前置检查，或 `by` 这个上一次开的会话没做完）：按触发原因计跳过；挡路的会话在等待
-    * （可能永远等不到）就通知用户，每段连续被挡对每个挡路会话一次。
-    */
-  def blocked(t: Trigger, cause: Occasion, by: Option[(SessionId, WorkState)]): IO[AppError, Unit] =
-    val waiting = by.collect { case (s, WorkState.Waiting) if cause.notifiesBlock => s }
-    ZIO.when(cause.countsSkip || waiting.exists(s => !t.blockNotified.contains(s)))(
+  /** 没触发成（上一次还在跑前置检查，或 `by` 这个上一次开的会话没做完）：按 [[OnBusy]] 计跳过、通知用户，每段连续被挡对每个挡路会话通知一次。 */
+  def blocked(t: Trigger, onBusy: OnBusy, by: Option[(SessionId, WorkState)]): IO[AppError, Unit] =
+    val (countsSkip, notifies) = onBusy match
+      case OnBusy.Skip   => (true, true)
+      case OnBusy.Wait   => (false, true)
+      case OnBusy.Report => (false, false)
+    val waiting = by.collect { case (s, WorkState.Waiting) if notifies => s }
+    ZIO.when(countsSkip || waiting.exists(s => !t.blockNotified.contains(s)))(
       db.write(
         for
           cur   <- loadTx(t.id)
           notify = waiting.filterNot(cur.blockNotified.contains)
           _     <- ZIO.foreachDiscard(notify)(s => notifications.notifyIn(blockedNotice(cur, s)))
-          _     <- Repo.save(encode(cur.copy(skipped = cur.skipped + (if cause.countsSkip then 1 else 0), blockNotified = notify.orElse(cur.blockNotified))))
+          _     <- Repo.save(encode(cur.copy(skipped = cur.skipped + (if countsSkip then 1 else 0), blockNotified = notify.orElse(cur.blockNotified))))
           _     <- changed
         yield ()
       )
