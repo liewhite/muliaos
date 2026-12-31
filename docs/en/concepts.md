@@ -112,8 +112,8 @@ A trigger wakes an agent without anyone sending a message. Each firing opens a n
 - **Precheck.** A cheap command run before firing: fire only if it prints something (the output becomes the event), or only when
   its output changes (the event is a diff). Failing prechecks and crashing stream commands are recorded as faults and the owning agent is told to fix them.
 - **No overlap.** If the session opened last time is still busy, the firing is skipped and counted. Missed schedules during downtime
-  fire once on startup; disabled triggers do not catch up. A `once` trigger that is blocked, or whose precheck fails, at its time is
-  finished without running and you get a notification that it did not run (a manual test run whose session is still busy blocks it).
+  fire once on startup; disabled triggers do not catch up. A `once` trigger that is blocked at its time (e.g. by a manual
+  test run's session) waits for that session to finish and then fires; if its precheck fails it is finished without running and you get a notification.
 
 ## Memory and skills
 

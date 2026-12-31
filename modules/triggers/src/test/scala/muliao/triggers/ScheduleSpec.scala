@@ -32,8 +32,12 @@ object ScheduleSpec extends ZIOSpecDefault:
 
   private val say: muliao.models.llm.ModelRequest => Script = _ => Script.Say(List(text("收到")))
 
-  /** 一次性的先试跑一次，试跑开的会话停在 `state` 时到点：这次作废、触发器结束，只推送一条「没做」，点开去挡路的会话。 */
-  private def onceBlockedBy(script: muliao.models.llm.ModelRequest => Script, state: WorkState) =
+  /** 一次性的先试跑一次，试跑开的会话停在 `state` 时到点：触发器结束但不作废，等试跑的会话做完再开新会话；不计跳过、不推送「没做」。
+    * 返回等待期间收到的通知与试跑的会话，各用例再断言通知。
+    */
+  private def onceBlockedBy(script: muliao.models.llm.ModelRequest => Script, state: WorkState)(
+      check: (List[NotificationView], SessionId) => TestResult
+  ) =
     ZIO.scoped(fresh(script)(
       for
         a  <- agent("bot")
@@ -43,22 +47,24 @@ object ScheduleSpec extends ZIOSpecDefault:
         s  <- ZIO.fromOption(r.session).orElseFail(AppError.Internal("试跑没开会话"))
         _  <- eventually(s"试跑的会话$state")(stateOf(s))(_ == state)
         _  <- TestClock.adjust(2.minutes)
-        n  <- eventually("推送没做")(inbox)(_.nonEmpty)
-        v  <- eventually("结束")(tg.view(t.id))(_.finishedAt.nonEmpty)
-        _  <- pause(200.millis)
-        n2 <- inbox
-        ss <- triggerSessions(a)
+        v1 <- eventually("结束")(tg.view(t.id))(_.finishedAt.nonEmpty)
+        _  <- TestClock.adjust(1.second)
+        _  <- pause(300.millis)
+        n  <- inbox
+        s1 <- triggerSessions(a)
         _  <- ZIO.serviceWithZIO[Sessions](_.stop(List(s)))
+        _  <- eventually("试跑的停下")(stateOf(s))(_ == WorkState.Idle)
+        _  <- TestClock.adjust(1.second)
+        s2 <- eventually("试跑做完后触发")(triggerSessions(a))(_.size == 2)
+        v2 <- tg.view(t.id)
+        _  <- ZIO.serviceWithZIO[Sessions](_.stop(s2.map(_.id)))
       yield assertTrue(
-        n2.size == 1,
-        n.head.title.contains("remind 没做"),
-        n.head.body.contains("还没做完"),
-        n.head.body.contains("不会再补"),
-        n.head.session.contains(s),
-        ss.map(_.id) == List(s),
-        v.lastSession.contains(s),
-        v.skipped == 0
-      )
+        s1.map(_.id) == List(s),
+        v1.skipped == 0,
+        !n.exists(_.title.contains("没做")),
+        v2.lastSession.exists(_ != s),
+        v2.skipped == 0
+      ) && check(n, s)
     ))
 
   def spec = suite("定时与一次性（测试时钟）")(
@@ -221,11 +227,13 @@ object ScheduleSpec extends ZIOSpecDefault:
         )
       ))
     },
-    test("一次性：试跑开的会话到点还在跑，这次作废并推送没做") {
-      onceBlockedBy(_ => Script.Hang(), WorkState.Running)
+    test("一次性：试跑开的会话到点还在跑，等它做完再触发，不通知") {
+      onceBlockedBy(_ => Script.Hang(), WorkState.Running)((n, _) => assertTrue(n.isEmpty))
     },
-    test("一次性：试跑开的会话到点在等待，只推送没做，不再发「被挡住」") {
-      onceBlockedBy(_ => Script.Say(List(call("c1", "approve_me", "{}"))), WorkState.Waiting)
+    test("一次性：试跑开的会话到点在等待，通知一次被挡住，等它做完再触发") {
+      onceBlockedBy(_ => Script.Say(List(call("c1", "approve_me", "{}"))), WorkState.Waiting)((n, s) =>
+        assertTrue(n.size == 1, n.head.title.contains("被挡住"), n.head.session.contains(s))
+      )
     },
     test("一次性：到点前置检查失败，只推送用户没做，不记故障、不开告警会话") {
       ZIO.scoped(fresh(say)(

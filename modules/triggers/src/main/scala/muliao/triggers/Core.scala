@@ -19,17 +19,16 @@ import java.time.{Instant, ZoneId}
   * @param countsSkip    被挡住时计一次跳过
   * @param notifiesBlock 被在等待的会话挡住时通知用户（每个挡路会话一次）
   * @param recordsFault  前置检查失败记成脚本故障（立即运行只报给调用方，免得 agent 验证脚本时开出告警会话）
-  * @param last          错过就没有下一次：没做成要告诉用户
   */
-enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFault: Boolean, val last: Boolean):
-  /** 定时到期 */
-  case Due extends Occasion(countsSkip = true, notifiesBlock = true, recordsFault = true, last = false)
-  /** 一次性到期（触发器已结束）：不会再有下一次，所以不计跳过、不发「被挡住」、不记故障，没做成只告诉用户一次 */
-  case Final extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false, last = true)
-  /** 常驻流的事件（每项一行） */
-  case Events(lines: Chunk[String]) extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = true, last = false)
+enum Occasion(val countsSkip: Boolean, val notifiesBlock: Boolean, val recordsFault: Boolean):
+  /** 定时到期：被挡住就跳过这一次 */
+  case Due extends Occasion(countsSkip = true, notifiesBlock = true, recordsFault = true)
+  /** 一次性到期（触发器已结束）：被挡住就等上一次做完再触发（不计跳过）；不会再跑，前置检查失败不记故障 */
+  case Final extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = false)
+  /** 常驻流的事件（每项一行）：被挡住就排队等上一次做完 */
+  case Events(lines: Chunk[String]) extends Occasion(countsSkip = false, notifiesBlock = true, recordsFault = true)
   /** 立即运行（界面或 trigger_run）；`by` 是谁在等（会话里 trigger_run 的那次调用，或界面上的后台），前置检查要等 passkey 授权时据此显示（#2593） */
-  case Manual(by: AskOrigin) extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false, last = false)
+  case Manual(by: AskOrigin) extends Occasion(countsSkip = false, notifiesBlock = false, recordsFault = false)
 
   /** 前置检查要 passkey secret 时，授权请求记在谁名下。 */
   def askOrigin: AskOrigin = this match
@@ -242,13 +241,10 @@ private[triggers] final case class Core(
 
   // ---- 一次性没做成 ----
 
-  /** 告诉用户一次性触发器到点没做成（它已结束，不会再补）；被会话挡住的点开去那个会话。 */
-  def notDone(t: Trigger, miss: Miss): UIO[Unit] =
-    val (why, target) = miss match
-      case Miss.Busy(Some(s))               => ("上一次触发开的会话还没做完（点开查看）", Target.Session(s))
-      case Miss.Busy(None) | Miss.Failed(_) => (miss.why, Target.Page(Triggers.PageUrl))
+  /** 告诉用户一次性触发器到点没做成（它已结束，不会再补）。 */
+  def notDone(t: Trigger, why: String): UIO[Unit] =
     notifications
-      .notify(Notice(s"一次性触发器 ${t.name.value} 没做", s"到点时$why，这次任务没有执行，触发器已结束、不会再补。", target))
+      .notify(Notice(s"一次性触发器 ${t.name.value} 没做", s"到点时$why，这次任务没有执行，触发器已结束、不会再补。", Target.Page(Triggers.PageUrl)))
       .catchAll(e => ZIO.logError(s"通知用户「触发器 ${t.name.value} 没做」失败：${e.message}"))
       .unit
 
