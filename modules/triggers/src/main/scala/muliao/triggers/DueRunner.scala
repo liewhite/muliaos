@@ -54,9 +54,9 @@ private[triggers] final case class DueRunner(core: Core, scope: Scope):
         case Fired.Started(_) | Fired.Quiet(_) => ZIO.unit
         case Fired.Missed(Miss.Failed(why))    => failed(why)
         case Fired.Missed(Miss.Busy(_)) =>
-          cause.onBusy match
-            case OnBusy.Wait                 => Clock.sleep(tuning.busyPoll) *> load(t.id).flatMap(ZIO.foreachDiscard(_)(fireDue(_, cause)))
-            case OnBusy.Skip | OnBusy.Report => ZIO.unit
+          cause match
+            case Occasion.Due   => ZIO.unit
+            case Occasion.Final => Clock.sleep(tuning.busyPoll) *> load(t.id).flatMap(ZIO.foreachDiscard(_)(fireDue(_, cause)))
       }
       .catchAll(e => ZIO.logError(s"触发器 ${t.name.value} 触发失败：${e.message}") *> failed(s"触发出错（${e.message}）"))
 
