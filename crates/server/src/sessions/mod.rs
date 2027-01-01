@@ -479,6 +479,8 @@ impl Sessions {
                 Stored::Failed(_) if queued => store::set_state(tx, id, &Stored::Idle)?,
                 Stored::Failed(_) => store::set_state(tx, id, &Stored::Running)?,
             }
+            // 亲手重试的，就在等它做完
+            store::set_awaited(tx, id, true)?;
             Ok(((), me.wake(id)))
         };
         self.change(retry).await
@@ -620,7 +622,7 @@ pub fn state(tx: &Transaction, id: SessionId) -> Result<Option<State>> {
     store::exists(tx, id)?.then(|| store::state(tx, id)).transpose()
 }
 
-/// 有没有用户在等它做完：上次做完以后，用户又亲手发过消息。
+/// 有没有用户在等它做完：上次做完以后，用户又亲手发过消息或重试过。失败不算做完。
 pub fn is_awaited(tx: &Transaction, id: SessionId) -> Result<bool> {
     store::is_awaited(tx, id)
 }

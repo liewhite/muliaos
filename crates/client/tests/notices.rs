@@ -4,6 +4,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -167,9 +168,11 @@ fn soon(ms: i64) -> String {
 #[test]
 fn an_awaited_answer_reaches_every_device() {
     let service = PushService::start(|_, _| 201);
-    let w = World::new(|_, request| match request.to_string().contains("会炸") {
-        true => Answer::Fail(400),
-        false => Answer::Say("三点开会"),
+    let exploded = AtomicBool::new(false);
+    let w = World::new(move |_, request| {
+        let text = request.to_string();
+        let once = text.contains("先炸一次") && !exploded.swap(true, Ordering::SeqCst);
+        if once || text.contains("会炸") { Answer::Fail(400) } else { Answer::Say("三点开会") }
     });
     let (one, other) = (Phone::with_push(&w, "one", &service), Phone::with_push(&w, "other", &service));
     let id = w.open("几点开会？\n说准一点");
@@ -202,6 +205,16 @@ fn an_awaited_answer_reaches_every_device() {
     until("the failure is told", || w.notices().len() == 2);
     let failure = &w.notices()[1];
     assert!(failure.title == "工人 · 会炸 运行失败" && failure.body.contains("400"), "{failure:?}");
+
+    // 失败了还没答上：重试做成了要告诉他
+    let retried = w.open("先炸一次");
+    until("the failure is told", || w.notices().len() == 3);
+    assert!(w.notices()[2].title.ends_with("运行失败"));
+    w.rest(retried);
+    w.server.block(w.server.sessions.retry(retried)).unwrap();
+    until("the answer is told", || w.notices().len() == 4);
+    let answered = &w.notices()[3];
+    assert_eq!((&*answered.title, &*answered.body), ("工人 · 先炸一次", "三点开会"));
 
     // 换过平台密钥，设备就都要重新订阅
     let w = w.restart_server();
