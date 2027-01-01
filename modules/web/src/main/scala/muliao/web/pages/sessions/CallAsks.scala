@@ -113,7 +113,8 @@ object CallAsks:
         case Lock.Passkey => Passkey.sealFor(s.key, SecretShape.Opaque(s.scope), text.now(), creds.now()).map((box, _) => SecretFill.Passkey(box))
       fill.flatMap(f => answer(AnswerIn.Secret(f)))
     val replacing = s.existing.map {
-      case SecretLock.Passkey => " 已有同名的 secret（passkey 加密），保存就替换它的值；选服务端加密会不再受 passkey 保护。"
+      case SecretLock.Passkey if Passkey.available => " 已有同名的 secret（passkey 加密），保存就替换它的值；选服务端加密会不再受 passkey 保护。"
+      case SecretLock.Passkey => " 已有同名的 secret（passkey 加密）：在这里保存会替换它的值并改成服务端加密；要保持 passkey 加密，在 HTTPS 的域名地址打开再填。"
       case SecretLock.Plain   => " 已有同名的 secret（明文保存），保存就替换它的值并改成加密保存。"
       case SecretLock.Server  => " 已有同名的 secret，保存就替换它的值。"
     }
