@@ -14,10 +14,12 @@ use crate::db::{json, now};
 use crate::execution::{self, ClientId, Request, SecretRef};
 use crate::models::ModelRef;
 use crate::refuse;
-use access::{Permissions, Rules};
+use access::{Layer, Permissions, Rules};
 
-pub const SCHEMA: crate::db::Schema =
-    crate::db::Schema { domain: "agents", steps: &[include_str!("schema.sql"), include_str!("departed.sql")] };
+pub const SCHEMA: crate::db::Schema = crate::db::Schema {
+    domain: "agents",
+    steps: &[include_str!("schema.sql"), include_str!("departed.sql"), include_str!("default.sql")],
+};
 
 /// 一个 agent 不变的编号，改名也不变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -221,6 +223,27 @@ fn check_name(name: &str) -> Result<()> {
 
 pub fn set_archived(tx: &Transaction, id: AgentId, archived: bool) -> Result<()> {
     tx.execute("UPDATE agent SET archived = ?2 WHERE id = ?1", (id.to_string(), archived))?;
+    if archived && default_agent(tx)? == Some(id) {
+        set_default(tx, None)?;
+    }
+    Ok(())
+}
+
+/// 新会话默认选哪个。
+pub fn default_agent(tx: &Transaction) -> Result<Option<AgentId>> {
+    let id: Option<String> = tx.query_row("SELECT agent FROM default_agent", [], |r| r.get(0)).optional()?;
+    Ok(id.map(|id| id.parse()).transpose()?)
+}
+
+/// 换掉默认的那个；None 就是没有默认的。
+pub fn set_default(tx: &Transaction, id: Option<AgentId>) -> Result<()> {
+    tx.execute("DELETE FROM default_agent", [])?;
+    if let Some(id) = id {
+        if get(tx, id)?.archived {
+            refuse!("归档的 agent 不接新会话，不能当默认的");
+        }
+        tx.execute("INSERT INTO default_agent (only, agent) VALUES (1, ?1)", [id.to_string()])?;
+    }
     Ok(())
 }
 
@@ -255,6 +278,10 @@ pub const ADMIN: &str = "admin";
 const BUILTIN: [(&str, &str); 2] =
     [(BASE, "每个 agent 都有：全部非管理类工具、全局记忆，加上这里列出的"), (ADMIN, "全部工具，能用、能改全部资源")];
 
+pub fn is_builtin(role: &str) -> bool {
+    BUILTIN.iter().any(|(name, _)| *name == role)
+}
+
 /// 全部角色，含内置的。
 pub fn roles(tx: &Transaction) -> Result<Vec<Role>> {
     let mut stmt = tx.prepare("SELECT name, description, allow, deny FROM role ORDER BY name")?;
@@ -287,7 +314,7 @@ pub fn set_role(tx: &Transaction, Role { name, description, rules }: &Role) -> R
 }
 
 pub fn remove_role(tx: &Transaction, name: &str) -> Result<()> {
-    if BUILTIN.iter().any(|(builtin, _)| *builtin == name) {
+    if is_builtin(name) {
         refuse!("{name} 是内置角色，不能删");
     }
     let users: Vec<String> =
@@ -303,19 +330,32 @@ pub fn remove_role(tx: &Transaction, name: &str) -> Result<()> {
 
 /// 最终权限。
 pub fn permissions(tx: &Transaction, id: AgentId) -> Result<Permissions> {
-    Ok(combine(&get(tx, id)?, &roles(tx)?))
+    let Agent { config, .. } = get(tx, id)?;
+    Ok(combine(id, &config.roles, config.rules, &roles(tx)?))
 }
 
-/// 其余每个 agent 的最终权限。
-pub fn permissions_of_others(tx: &Transaction, id: AgentId) -> Result<Vec<Permissions>> {
+/// 每个 agent 的最终权限。
+pub fn permissions_of_all(tx: &Transaction) -> Result<Vec<Permissions>> {
     let roles = roles(tx)?;
-    Ok(all(tx)?.iter().filter(|a| a.id != id).map(|a| combine(a, &roles)).collect())
+    Ok(all(tx)?.into_iter().map(|a| combine(a.id, &a.config.roles, a.config.rules, &roles)).collect())
 }
 
-fn combine(Agent { id, config, .. }: &Agent, roles: &[Role]) -> Permissions {
-    let has = |name: &str| name == BASE || config.roles.iter().any(|r| r == name);
-    let from_roles = roles.iter().filter(|r| has(&r.name)).map(|r| r.rules.clone());
-    Permissions { agent: *id, admin: has(ADMIN), rules: from_roles.chain([config.rules.clone()]).collect() }
+/// 要是 `id` 有这些角色和规则，最终权限会是什么。不认得的角色不算。
+pub fn permissions_if(tx: &Transaction, id: AgentId, roles: &[String], rules: Rules) -> Result<Permissions> {
+    Ok(combine(id, roles, rules, &self::roles(tx)?))
+}
+
+fn combine(id: AgentId, granted: &[String], own: Rules, roles: &[Role]) -> Permissions {
+    let has = |name: &str| name == BASE || granted.iter().any(|r| r == name);
+    let from_roles = roles.iter().filter(|r| has(&r.name));
+    let from_roles = from_roles.map(|r| Layer { role: Some(r.name.clone()), rules: r.rules.clone() });
+    Permissions { agent: id, admin: has(ADMIN), rules: from_roles.chain([Layer { role: None, rules: own }]).collect() }
+}
+
+/// 只有这一个角色的规则时的权限，用来看它给了什么。
+pub fn permissions_of_role(name: &str, rules: Rules) -> Permissions {
+    let rules = vec![Layer { role: Some(name.into()), rules }];
+    Permissions { agent: AgentId::new(), admin: name == ADMIN, rules }
 }
 
 /// 列里存的主人。

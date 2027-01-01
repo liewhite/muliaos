@@ -8,8 +8,10 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::{Client, ClientId, SecretRef, Settled, WhyNot, WhyUnknown};
 use crate::db::{json, now};
+use crate::refuse;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "execution", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "execution", steps: &[include_str!("schema.sql"), include_str!("connected.sql")] };
 
 /// 开始新的任期。取当前时间与上一任加一中较大的：从备份恢复了旧库，任期也不会倒退到客户端见过的以下。
 pub fn next_epoch(tx: &Transaction) -> Result<Epoch> {
@@ -27,7 +29,9 @@ pub fn add_client(tx: &Transaction, id: ClientId, name: &str, token_hash: &str) 
     let taken = tx
         .query_row("SELECT 1 FROM client WHERE name = ?1 AND token_hash IS NOT NULL", [name], |_| Ok(()))
         .optional()?;
-    ensure!(taken.is_none(), "there is already a client named {name}");
+    if taken.is_some() {
+        refuse!("已经有叫 {name} 的客户端");
+    }
     tx.execute(
         "INSERT INTO client (id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
         (id.to_string(), name, token_hash, now()),
@@ -36,11 +40,13 @@ pub fn add_client(tx: &Transaction, id: ClientId, name: &str, token_hash: &str) 
 }
 
 pub fn clients(tx: &Transaction) -> Result<Vec<Client>> {
-    let mut stmt = tx.prepare("SELECT id, name, machine FROM client WHERE token_hash IS NOT NULL ORDER BY name")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)))?;
+    let mut stmt =
+        tx.prepare("SELECT id, name, machine, connected_at FROM client WHERE token_hash IS NOT NULL ORDER BY name")?;
+    let rows =
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?, r.get(3)?)))?;
     rows.map(|row| {
-        let (id, name, machine) = row?;
-        Ok(Client { id: id.parse()?, name, machine: machine.map(|m| json(&m)).transpose()? })
+        let (id, name, machine, connected_at) = row?;
+        Ok(Client { id: id.parse()?, name, machine: machine.map(|m| json(&m)).transpose()?, connected_at })
     })
     .collect()
 }
@@ -49,7 +55,9 @@ pub fn clients(tx: &Transaction) -> Result<Vec<Client>> {
 pub fn remove_client(tx: &Transaction, id: ClientId) -> Result<Vec<CallId>> {
     let n =
         tx.execute("UPDATE client SET token_hash = NULL WHERE id = ?1 AND token_hash IS NOT NULL", [id.to_string()])?;
-    ensure!(n == 1, "no such client");
+    if n == 0 {
+        refuse!("没有这个客户端，可能已经移除了");
+    }
     let open = open(tx, id)?;
     for call in &open {
         let why = match call.stage {
@@ -70,8 +78,8 @@ pub fn client_by_token(tx: &Transaction, token_hash: &str) -> Result<Option<Clie
 /// 连上了：记下它所在的机器。已被移除就是错误。
 pub fn connected(tx: &Transaction, id: ClientId, machine: &Machine) -> Result<()> {
     let n = tx.execute(
-        "UPDATE client SET machine = ?2 WHERE id = ?1 AND token_hash IS NOT NULL",
-        (id.to_string(), serde_json::to_string(machine)?),
+        "UPDATE client SET machine = ?2, connected_at = ?3 WHERE id = ?1 AND token_hash IS NOT NULL",
+        (id.to_string(), serde_json::to_string(machine)?, now()),
     )?;
     ensure!(n == 1, "the client was removed");
     Ok(())

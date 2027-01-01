@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use muliao_protocol::{Attempt, CallId, Done, Epoch, Failure, JournalId, MAX_REQUEST, Machine, Primitive, Secrets};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::db::{After, Db, Schema};
+use crate::refuse;
 
 pub const SCHEMA: Schema = store::SCHEMA;
 
@@ -415,7 +416,9 @@ pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
 /// 登记一个客户端，返回它的令牌。库里只存哈希，令牌只在这里出现一次。服务在跑时也可以从别的进程调。
 pub async fn add_client(db: &Db, name: &str) -> Result<(ClientId, String)> {
     let name = name.trim().to_string();
-    ensure!(!name.is_empty(), "the client needs a name");
+    if name.is_empty() {
+        refuse!("客户端要有名字");
+    }
     let (id, token) = (ClientId(Uuid::new_v4()), format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let hash = token_hash(&token);
     db.write(move |tx| store::add_client(tx, id, &name, &hash)).await?;
@@ -429,6 +432,8 @@ pub struct Client {
     pub name: String,
     /// 连上过才知道
     pub machine: Option<Machine>,
+    /// 最近一次连上的时间，Unix 毫秒
+    pub connected_at: Option<i64>,
 }
 
 /// 它还在，没被移除。

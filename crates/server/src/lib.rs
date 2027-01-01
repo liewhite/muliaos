@@ -9,6 +9,7 @@ pub mod models;
 pub mod refused;
 pub mod roster;
 pub mod sessions;
+pub mod sites;
 mod text;
 pub mod tools;
 pub mod triggers;
@@ -100,7 +101,7 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 8] = [
+const SCHEMAS: [db::Schema; 9] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
@@ -108,6 +109,7 @@ const SCHEMAS: [db::Schema; 8] = [
     sessions::SCHEMA,
     board::SCHEMA,
     triggers::SCHEMA,
+    sites::SCHEMA,
     web::SCHEMA,
 ];
 
@@ -117,6 +119,7 @@ pub struct Platform {
     pub board: board::Board,
     pub triggers: triggers::Triggers,
     pub roster: roster::Roster,
+    pub vault: vault::Vault,
     models: models::Models,
     tools: Vec<tools::Tool>,
 }
@@ -142,7 +145,7 @@ impl Platform {
             .chain(board::tools::all(&board))
             .chain(triggers::tools::all(&triggers));
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, board, triggers, roster, models, tools })
+        Ok(Self { sessions, board, triggers, roster, vault: vault.clone(), models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
