@@ -224,16 +224,6 @@ impl Sessions {
         Ok(After::new(move || me.0.clock.notify_one()))
     }
 
-    /// 有没有谁在等 `thread` 的回答：它手里的都做完才交回，这时再问别的，两边拿到的会是同一个。
-    pub(super) fn is_asked(&self, tx: &Transaction, thread: SessionId) -> Result<bool> {
-        let fits = |a: &Asked| matches!(a.ask, Ask::Thread { session, .. } if session == thread);
-        Ok(store::asks(tx, None)?.iter().any(fits))
-    }
-
-    pub(super) fn is_followed(&self, tx: &Transaction, thread: SessionId) -> Result<bool> {
-        Ok(!select(tx, "WHERE on_session = ?1", [thread.to_string()])?.is_empty())
-    }
-
     /// 这个会话有了结局：交给在等它的。
     pub(super) fn answer_waiters(&self, tx: &Transaction, done: SessionId, output: &Output) -> Result<After> {
         let waiting = select(tx, "WHERE on_session = ?1 ORDER BY id", [done.to_string()])?;
@@ -404,6 +394,17 @@ impl Sessions {
         }
         Ok((session, after))
     }
+}
+
+/// 有没有谁用 `ask_agent` 在等 `thread`：它手里的都做完才交回，这时再问别的，两边拿到的会是同一个。
+pub(super) fn is_asked(tx: &Transaction, thread: SessionId) -> Result<bool> {
+    let fits = |a: &Asked| matches!(a.ask, Ask::Thread { session, .. } if session == thread);
+    Ok(store::asks(tx, None)?.iter().any(fits))
+}
+
+/// 有没有会话等着它把结果投过去。
+pub(super) fn is_followed(tx: &Transaction, thread: SessionId) -> Result<bool> {
+    Ok(!select(tx, "WHERE on_session = ?1", [thread.to_string()])?.is_empty())
 }
 
 /// 这个会话开出的 thread。

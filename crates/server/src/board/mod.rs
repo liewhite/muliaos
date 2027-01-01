@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{self, AgentId};
 use crate::db::{After, Db};
+use crate::notices::{self, Notice, Notices, Target};
 use crate::refuse;
 use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, State, Watcher};
 use render::Reader;
@@ -347,12 +348,13 @@ const TITLE: usize = 200;
 pub struct Board {
     db: Db,
     sessions: Sessions,
+    notices: Notices,
     timezone: TimeZone,
 }
 
 impl Board {
-    pub fn new(db: Db, sessions: Sessions, timezone: TimeZone) -> Self {
-        Self { db, sessions, timezone }
+    pub fn new(db: Db, sessions: Sessions, notices: Notices, timezone: TimeZone) -> Self {
+        Self { db, sessions, notices, timezone }
     }
 
     pub fn render(&self, tx: &Transaction) -> Result<Render> {
@@ -558,6 +560,7 @@ impl Board {
         }
         let downstream = store::downstream(tx, id)?;
         store::remove(tx, id)?;
+        notices::forget(tx, &Target::Issue(id.0))?;
         let mut after = After::default();
         for (down, _) in downstream {
             let new = vec![store::append(tx, down, &Actor::User, Activity::UpstreamDeleted { issue: id })?];
@@ -610,7 +613,7 @@ impl Board {
         let what: Vec<_> = new.iter().map(|e| e.what.clone()).collect();
         let by = rules::By { actor, inside: inside(tx, actor)? };
         let to = rules::recipients(&handling, issue, &by, &what, &history(tx, issue.id)?);
-        let (mut sent, mut after) = (Vec::new(), After::default());
+        let (mut sent, mut after) = (Vec::new(), self.tell_user(tx, issue, &what)?);
         if !to.is_empty() {
             let letter = self.render(tx)?.letter(issue, &handling, &new);
             for agent in to {
@@ -628,6 +631,33 @@ impl Board {
             }
         }
         Ok((Reach { issue: issue.id, handling, sent: Some(sent) }, after))
+    }
+
+    /// 刚交给用户的，通知他。
+    fn tell_user(&self, tx: &Transaction, issue: &Issue, new: &[Activity]) -> Result<After> {
+        let handed = new.iter().find_map(|what| match what {
+            Activity::HandedOver { text } => Some(text.clone()),
+            Activity::Created
+            | Activity::Commented { .. }
+            | Activity::Retitled { .. }
+            | Activity::Redescribed
+            | Activity::Status { .. }
+            | Activity::Priority { .. }
+            | Activity::Owner { .. }
+            | Activity::Assignee { .. }
+            | Activity::Upstream { .. }
+            | Activity::UpstreamMoved { .. }
+            | Activity::UpstreamDeleted { .. }
+            | Activity::Stopped
+            | Activity::SessionReplaced { .. }
+            | Activity::SessionFailed { .. }
+            | Activity::DeliveryFailed { .. } => None,
+        });
+        let Some(body) = handed else { return Ok(After::default()) };
+        let review = issue.status == Status::InReview;
+        let what = if review { "待你审核" } else { "等你处理" };
+        let title = format!("{what} · {} {}", issue.id, issue.title);
+        self.notices.send(tx, Notice { title, body, target: Target::Issue(issue.id.0), review })
     }
 
     /// 投进这个 agent 处理这个 issue 的会话，没有就开一个。

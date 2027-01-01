@@ -6,6 +6,7 @@ use ts_rs::TS;
 use crate::agents::AgentId;
 use crate::files;
 use crate::models::{Part, Stop};
+use crate::notices::Target;
 use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source, Wait, What};
 use crate::tools::{Answer, Ask, Card, CardReply, Output};
 
@@ -17,6 +18,11 @@ pub struct Overview {
     pub sessions: Vec<Line>,
     /// 等用户处理的，早的在前
     pub todos: Vec<Todo>,
+    /// 角标上的数
+    #[ts(type = "number")]
+    pub badge: i64,
+    /// 有未读通知指向的：会话、issue 在这里面就是未读
+    pub unread: Vec<Target>,
 }
 
 /// 等用户处理的一张卡。
@@ -413,9 +419,10 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{issues::*, triggers::*};
+    use super::super::{issues::*, notices::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
+    use crate::notices::Device;
     use crate::tools::{Choice, Question};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
 
@@ -479,6 +486,11 @@ mod tests {
             TriggerAction,
             TriggerEdit,
             TriggerDone,
+            Target,
+            Notice,
+            ReadNotices,
+            PushKey,
+            Device,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

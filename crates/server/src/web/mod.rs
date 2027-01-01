@@ -4,6 +4,7 @@ mod feed;
 mod files;
 mod issues;
 mod login;
+mod notices;
 mod triggers;
 mod view;
 
@@ -19,6 +20,7 @@ use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
+use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -32,6 +34,7 @@ use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
 use crate::files::Files;
+use crate::notices::Notices;
 use crate::refused::Refused;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
 use crate::triggers::Triggers;
@@ -67,6 +70,7 @@ struct Inner {
     board: Board,
     triggers: Triggers,
     files: Files,
+    notices: Notices,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -86,10 +90,11 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, files, .. } = platform;
+        let Platform { sessions, board, triggers, notices, files, .. } = platform;
         let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
+        let notices = notices.clone();
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, files: files.clone(), logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, notices, files: files.clone(), logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -105,6 +110,7 @@ impl Web {
             .merge(files::routes())
             .merge(issues::routes())
             .merge(triggers::routes())
+            .merge(notices::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -201,15 +207,17 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 // ---- 接口 ----
 
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
-    let Inner { db, sessions, .. } = &*web.0;
-    let read = |tx: &rusqlite::Transaction| Ok((agents::all(tx)?, sessions::cards(tx)?));
-    let (all, cards) = db.read(read).await?;
+    let Inner { db, sessions, notices, .. } = &*web.0;
+    let notices = notices.clone();
+    let look =
+        move |tx: &Transaction| Ok((agents::all(tx)?, sessions::cards(tx)?, notices.badge(tx)?, notices.unread(tx)?));
+    let (all, cards, badge, unread) = db.read(look).await?;
     let names: HashMap<_, _> = all.iter().map(|a| (a.id, a.config.name.clone())).collect();
     let line = |line: crate::sessions::Line| Line {
         id: line.id.to_string(),
         agent: line.agent.to_string(),
         agent_name: names.get(&line.agent).cloned().unwrap_or_default(),
-        title: title(&line.first),
+        title: crate::text::title(&line.first),
         state: line.state.into(),
         at: line.at,
     };
@@ -229,13 +237,7 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         at,
     };
     let todos = cards.into_iter().map(todo).collect();
-    Ok(Json(Overview { agents: agents.collect(), sessions, todos }))
-}
-
-/// 第一行有字的，截短。
-fn title(first: &str) -> String {
-    let line = first.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("（空）");
-    line.chars().take(80).collect()
+    Ok(Json(Overview { agents: agents.collect(), sessions, todos, badge, unread }))
 }
 
 async fn mail(web: &Web, text: String, sent: Vec<view::Attached>) -> Result<Mail, ApiError> {

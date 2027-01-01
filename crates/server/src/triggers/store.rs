@@ -9,10 +9,11 @@ use crate::agents::AgentId;
 use crate::db::json;
 use crate::refuse;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "triggers", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "triggers", steps: &[include_str!("schema.sql"), include_str!("warned.sql")] };
 
 const COLUMNS: &str =
-    "id, name, agent, prompt, how, phase, revision, skipped, last_session, last_fired, baseline, fault, stream";
+    "id, name, agent, prompt, how, phase, revision, skipped, last_session, last_fired, baseline, fault, stream, warned";
 
 fn trigger(r: &Row) -> rusqlite::Result<Result<Trigger>> {
     let text = |i| r.get::<_, String>(i);
@@ -20,7 +21,7 @@ fn trigger(r: &Row) -> rusqlite::Result<Result<Trigger>> {
     let (id, name, agent, prompt) = (text(0)?, text(1)?, text(2)?, text(3)?);
     let (how, phase, revision, skipped) = (text(4)?, text(5)?, r.get(6)?, r.get(7)?);
     let (last_session, last_fired, baseline) = (maybe(8)?, r.get(9)?, maybe(10)?);
-    let (fault, stream) = (maybe(11)?, text(12)?);
+    let (fault, stream, warned) = (maybe(11)?, text(12)?, maybe(13)?);
     Ok((|| {
         Ok(Trigger {
             id: id.parse()?,
@@ -36,6 +37,7 @@ fn trigger(r: &Row) -> rusqlite::Result<Result<Trigger>> {
             baseline,
             fault: fault.map(|f| json(&f)).transpose()?,
             stream: json(&stream)?,
+            warned: warned.map(|id| id.parse()).transpose()?,
         })
     })())
 }
@@ -69,10 +71,11 @@ pub fn save(tx: &Transaction, t: &Trigger) -> Result<()> {
     }
     tx.execute(
         "INSERT INTO trigger_def (id, name, key, agent, prompt, how, phase, revision, skipped, last_session, last_fired,
-           baseline, fault, stream)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+           baseline, fault, stream, warned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT (id) DO UPDATE SET name = ?2, key = ?3, agent = ?4, prompt = ?5, how = ?6, phase = ?7, revision = ?8,
-           skipped = ?9, last_session = ?10, last_fired = ?11, baseline = ?12, fault = ?13, stream = ?14",
+           skipped = ?9, last_session = ?10, last_fired = ?11, baseline = ?12, fault = ?13, stream = ?14,
+           warned = ?15",
         rusqlite::params![
             t.id.to_string(),
             t.name,
@@ -88,6 +91,7 @@ pub fn save(tx: &Transaction, t: &Trigger) -> Result<()> {
             t.baseline,
             t.fault.as_ref().map(text).transpose()?,
             text(&t.stream)?,
+            t.warned.map(|s| s.to_string()),
         ],
     )?;
     Ok(())

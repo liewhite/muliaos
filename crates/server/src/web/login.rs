@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{ApiError, Body, Web};
 use crate::db::now;
+use crate::notices;
 
 const COOKIE: &str = "muliao_login";
 const LASTS: Duration = Duration::from_secs(90 * 24 * 3600);
@@ -168,10 +169,18 @@ pub async fn login(
 pub async fn logout(State(web): State<Web>, headers: HeaderMap) -> Result<Response, ApiError> {
     if let Some(token) = token(&headers) {
         let token_hash = hash(&[token]);
-        let forget = move |tx: &Transaction| Ok(tx.execute("DELETE FROM login WHERE token_hash = ?1", [token_hash])?);
+        let forget = move |tx: &Transaction| {
+            notices::release_login(tx, &token_hash)?;
+            Ok(tx.execute("DELETE FROM login WHERE token_hash = ?1", [token_hash])?)
+        };
         web.0.db.write(forget).await?;
     }
     Ok((cookie(&headers, "", Duration::ZERO), StatusCode::NO_CONTENT).into_response())
+}
+
+/// 这是哪次登录。只用在要登录的接口里。
+pub fn current(headers: &HeaderMap) -> Option<String> {
+    token(headers).map(|token| hash(&[token]))
 }
 
 async fn valid(web: &Web, headers: &HeaderMap) -> Result<bool> {

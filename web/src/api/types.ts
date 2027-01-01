@@ -12,7 +12,15 @@ sessions: Array<Line>,
 /**
  * 等用户处理的，早的在前
  */
-todos: Array<Todo>, };
+todos: Array<Todo>, 
+/**
+ * 角标上的数
+ */
+badge: number, 
+/**
+ * 有未读通知指向的：会话、issue 在这里面就是未读
+ */
+unread: Array<Target>, };
 export type Todo = { session: string, agent_name: string, 
 /**
  * 时间线上的哪条回复、里面的第几个调用
@@ -269,3 +277,24 @@ session: string | null,
  * 立即运行了却没开会话，为什么
  */
 quiet: string | null, };
+export type Target = { "kind": "session", "id": string } | { "kind": "issue", "id": number } | { "kind": "trigger", "id": string } | { "kind": "inbox" };
+export type Notice = { id: number, 
+/**
+ * Unix 毫秒
+ */
+at: number, title: string, body: string, target: Target, unread: boolean, };
+export type ReadNotices = { "kind": "opened", target: Target, } | { "kind": "through", id: number, };
+export type PushKey = { 
+/**
+ * 浏览器订阅时要的；服务端没配置推送就没有
+ */
+key: string | null, };
+export type Device = { 
+/**
+ * 推送服务给这台设备的地址
+ */
+endpoint: string, 
+/**
+ * 设备的公钥和口令，base64url
+ */
+p256dh: string, auth: string, };

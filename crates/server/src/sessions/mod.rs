@@ -646,6 +646,39 @@ fn said(parts: &[Part]) -> String {
     text.collect()
 }
 
+/// 最近一次运行，说给用户听要用的。
+pub struct LastRun {
+    pub agent: AgentId,
+    /// 会话收到的第一条消息
+    pub first: String,
+    /// 用户在等回答
+    pub awaited: bool,
+    /// 有别的会话在等它，结局会交给它们
+    pub reported: bool,
+    /// 最后一条回复里的文字
+    pub answer: String,
+}
+
+pub fn last_run(tx: &Transaction, id: SessionId) -> Result<LastRun> {
+    Ok(LastRun {
+        agent: store::agent(tx, id)?,
+        first: store::first_mail(tx, id)?,
+        awaited: store::is_awaited(tx, id)?,
+        reported: waits::is_followed(tx, id)? || waits::is_asked(tx, id)?,
+        answer: store::last_answer(tx, id)?.unwrap_or_default(),
+    })
+}
+
+/// 最近一次存下东西是什么时候，Unix 毫秒。
+pub fn last_active(tx: &Transaction, id: SessionId) -> Result<i64> {
+    store::active_at(tx, id)
+}
+
+/// 它的全部会话。
+pub fn of_agent(tx: &Transaction, agent: AgentId) -> Result<Vec<SessionId>> {
+    store::of_agent(tx, agent)
+}
+
 // ---- 随 agent 一起改的 ----
 
 /// 有会话还有事没做完就拒绝。

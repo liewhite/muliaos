@@ -202,6 +202,14 @@ pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
     .collect()
 }
 
+/// 它收到的第一条消息；还没有就是空的。
+pub fn first_mail(tx: &Transaction, id: SessionId) -> Result<String> {
+    let first = "SELECT coalesce(
+        (SELECT body ->> '$.text' FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
+        (SELECT mail ->> '$.text' FROM mail WHERE session_id = ?1 ORDER BY id LIMIT 1), '')";
+    Ok(tx.query_row(first, [id.to_string()], |r| r.get(0))?)
+}
+
 /// 还有事要做、在等什么，或者有命令没收尾。失败了的也可能有。
 const BUSY: &str = "(stopping OR state = 'running'
    OR (state = 'idle' AND (compact OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)))
@@ -327,6 +335,11 @@ pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) 
         )?;
     }
     touch(tx, id)
+}
+
+/// 最近一次有动静，Unix 毫秒。
+pub fn active_at(tx: &Transaction, id: SessionId) -> Result<i64> {
+    Ok(tx.query_row("SELECT active_at FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?)
 }
 
 /// 它有了动静。

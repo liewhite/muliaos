@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import * as api from './api/client'
-import type { Card, CardReply, Question } from './api/types'
-import { Alert, useAction } from './ui'
+import type { Card, CardReply, Question, Todo } from './api/types'
+import { Alert, Link, time, useAction } from './ui'
 
 /** 等用户处理的一张卡。`item`、`position`：是哪条回复里的第几个调用。 */
 export function AskCard({ session, item, position, card }: { session: string; item: number; position: number; card: Card }) {
@@ -24,6 +24,28 @@ export function gistOf(card: Card): string {
     case 'approval':
       return card.title
   }
+}
+
+/** 全部等用户处理的，点开去那个会话。 */
+export function Todos({ todos, className = '' }: { todos: Todo[]; className?: string }) {
+  if (todos.length === 0) return null
+  return (
+    <section aria-label="待你处理" className={`shrink-0 ${className}`}>
+      <h2 className="px-2.5 pb-1 text-xs font-medium text-accent">待你处理 {todos.length}</h2>
+      {todos.map((todo) => (
+        <Link
+          key={`${todo.item}-${todo.position}`}
+          to={{ page: 'session', id: todo.session }}
+          className="flex flex-col rounded-xl px-2.5 py-1.5 text-sm hover:bg-surface-hover"
+        >
+          <span className="truncate">{gistOf(todo.card)}</span>
+          <span className="text-xs text-muted">
+            {todo.agent_name} · {time(todo.at)}
+          </span>
+        </Link>
+      ))}
+    </section>
+  )
 }
 
 type Given = { chosen: string[]; other: string }

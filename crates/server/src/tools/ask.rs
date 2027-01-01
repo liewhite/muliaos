@@ -73,6 +73,16 @@ pub enum CardReply {
 }
 
 impl Card {
+    /// 一句话：要用户做什么。
+    pub fn gist(&self) -> String {
+        match self {
+            Self::Questions { questions } => {
+                questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n")
+            }
+            Self::Approval { title, .. } => title.clone(),
+        }
+    }
+
     /// 这份答复答的是不是这张卡。
     pub fn check(&self, reply: &CardReply) -> anyhow::Result<()> {
         match (self, reply) {

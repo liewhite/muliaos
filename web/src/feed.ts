@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as api from './api/client'
 import { ApiError } from './api/client'
 import type { Event, Overview } from './api/types'
+import { watchAway } from './away'
 import { apply, type Conversation } from './conversation'
 
 const RETRY = 3000
@@ -77,11 +78,17 @@ export function useFeed(session: string | null, signedOut: () => void): Feed {
       }
     }
     connect()
-    return () => {
-      closed = true
+    const disconnect = () => {
       source.close()
       clearTimeout(reconnecting)
       clearTimeout(refreshing)
+    }
+    // 重连时服务端会先说一次「变了」，列表和页面就都重新取
+    const unwatch = watchAway(document, disconnect, connect)
+    return () => {
+      closed = true
+      unwatch()
+      disconnect()
     }
   }, [session])
 

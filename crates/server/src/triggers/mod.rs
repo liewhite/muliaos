@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::agents::{self, Agent, AgentId};
 use crate::db::{After, Db, now};
 use crate::execution::Execution;
+use crate::notices::{self, Notice, Notices, Target};
 use crate::refuse;
 use crate::sessions::{self, Mail, SessionError, SessionId, Sessions};
 use crate::vault::{self, Purpose, Vault};
@@ -67,6 +68,8 @@ pub struct Trigger {
     baseline: Option<String>,
     pub fault: Option<Fault>,
     stream: stream::Progress,
+    /// 已经为哪个挡路的会话告诉过用户
+    warned: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -137,6 +140,7 @@ pub struct Triggers(Arc<Inner>);
 struct Inner {
     db: Db,
     sessions: Sessions,
+    notices: Notices,
     vault: Vault,
     timezone: TimeZone,
     /// [`Triggers::start`] 之后才有
@@ -149,10 +153,10 @@ struct Inner {
 
 impl Triggers {
     /// 还没开始触发，要等 [`Self::start`]。要在 tokio 里调。
-    pub fn new(db: Db, sessions: Sessions, vault: Vault, timezone: TimeZone) -> Self {
+    pub fn new(db: Db, sessions: Sessions, notices: Notices, vault: Vault, timezone: TimeZone) -> Self {
         let (execution, changed) = (OnceLock::new(), Notify::new());
         let runtime = tokio::runtime::Handle::current();
-        Self(Arc::new(Inner { db, sessions, vault, timezone, execution, changed, runtime }))
+        Self(Arc::new(Inner { db, sessions, notices, vault, timezone, execution, changed, runtime }))
     }
 
     /// 开始照看，先补上停机期间到期的。只能一次。
@@ -213,6 +217,7 @@ impl Triggers {
             baseline: None,
             fault: None,
             stream: Default::default(),
+            warned: None,
         };
         self.save(tx, &trigger)?;
         Ok((trigger, self.wake()))
@@ -259,6 +264,7 @@ impl Triggers {
     fn forget(&self, tx: &Transaction, trigger: &mut Trigger) -> Result<After> {
         let ended = trigger.stream.end(tx, self.execution())?;
         store::remove(tx, trigger.id)?;
+        notices::forget(tx, &Target::Trigger(trigger.id.0))?;
         Ok(self.wake().and(ended).and(self.sweep(tx, trigger)?))
     }
 
@@ -390,6 +396,9 @@ impl Triggers {
                 Fired::Started(_) => None,
             };
             trigger.phase = self.advanced(&trigger.how, missed)?;
+            if let Fired::Missed(why) = &fired {
+                after = after.and(self.missed(tx, &trigger, why)?);
+            }
         }
         store::save(tx, &trigger)?;
         Ok((fired, after))
@@ -401,6 +410,34 @@ impl Triggers {
             How::Once { .. } => Phase::Finished { at: now(), missed },
             How::Schedule { .. } | How::Stream { .. } => Phase::On { next: how.next(now(), &self.0.timezone)? },
         })
+    }
+
+    /// 到期了却没做成。只触发一次的不会再来，告诉用户；别的下次还有。
+    fn missed(&self, tx: &Transaction, trigger: &Trigger, why: &str) -> Result<After> {
+        match trigger.how {
+            How::Once { .. } => {
+                let title = format!("触发器「{}」到点了，但没做", trigger.name);
+                self.tell_user(tx, title, format!("{why}。它只触发一次，不会再补。"), page(trigger))
+            }
+            How::Schedule { .. } | How::Stream { .. } => Ok(After::default()),
+        }
+    }
+
+    /// 挡路的会话停在那里不动了，告诉用户去看看，只说一次（由调用方存）。
+    fn warn(&self, tx: &Transaction, trigger: &mut Trigger) -> Result<After> {
+        let (Way::Stuck, Some(last)) = (way(tx, trigger)?, trigger.last_session) else { return Ok(After::default()) };
+        trigger.warned = Some(last);
+        let then = match trigger.how {
+            How::Schedule { .. } => "它做完之前，到点的都会跳过",
+            How::Once { .. } => "它做完之后才会触发",
+            How::Stream { .. } => "它做完之前，新的事件都攒着",
+        };
+        let title = format!("触发器「{}」被挡住了", trigger.name);
+        self.tell_user(tx, title, format!("上一次开的会话很久没有进展，也没做完。{then}。"), Target::Session(last))
+    }
+
+    fn tell_user(&self, tx: &Transaction, title: String, body: String, target: Target) -> Result<After> {
+        self.0.notices.send(tx, Notice { title, body, target, review: false })
     }
 
     /// 开一个新会话，记在触发器上（由调用方存）。
@@ -439,8 +476,11 @@ impl Triggers {
         );
         match self.0.sessions.open(tx, trigger.agent, None, mail(trigger, text)) {
             Ok((_, after)) => Ok(after),
-            // 页面上看得到故障
-            Err(SessionError::Archived) => Ok(After::default()),
+            // 没有 agent 能修，只能告诉用户
+            Err(SessionError::Archived) => {
+                let title = format!("触发器「{}」出了故障", trigger.name);
+                self.tell_user(tx, title, format!("{ARCHIVED}，没有人去修。\n{error}"), page(trigger))
+            }
             Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed | SessionError::Busy)) => Err(e.into()),
             Err(SessionError::Internal(e)) => Err(e),
         }
@@ -455,14 +495,41 @@ pub struct Attempt {
 
 const ARCHIVED: &str = "它的 agent 已经归档";
 
+fn page(trigger: &Trigger) -> Target {
+    Target::Trigger(trigger.id.0)
+}
+
 fn mail(trigger: &Trigger, text: String) -> Mail {
     Mail::other(format!("触发器 {}", trigger.name), text)
 }
 
 /// 上一次开的会话还没做完，不能再开。
 fn blocked(tx: &Transaction, trigger: &Trigger) -> Result<Option<String>> {
+    Ok(match way(tx, trigger)? {
+        Way::Blocked | Way::Stuck => Some("上一次开的会话还没做完".into()),
+        Way::Clear => None,
+    })
+}
+
+/// 能不能开下一个会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Clear,
+    /// 上一次开的还没做完
+    Blocked,
+    /// 不但没做完，还半天没动静，而且没告诉过用户
+    Stuck,
+}
+
+/// 挡路的会话多久没有存下东西，就当它在等什么，而不是在干活。
+const QUIET: i64 = 10 * 60 * 1000;
+
+fn way(tx: &Transaction, trigger: &Trigger) -> Result<Way> {
     Ok(match trigger.last_session {
-        Some(last) if sessions::is_busy(tx, last)? => Some("上一次开的会话还没做完".into()),
-        Some(_) | None => None,
+        Some(last) if sessions::is_busy(tx, last)? => {
+            let quiet = now() - sessions::last_active(tx, last)? >= QUIET;
+            if quiet && trigger.warned != Some(last) { Way::Stuck } else { Way::Blocked }
+        }
+        Some(_) | None => Way::Clear,
     })
 }

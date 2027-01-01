@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
             let files = config.open_files()?;
             let vault = Vault::open(db.clone(), config.vault).await?;
             let Platform { roster, .. } =
-                Platform::new(&db, &vault, files, config.models, config.sessions, config.timezone)?;
+                Platform::new(&db, &vault, files, config.models, config.sessions, config.push, config.timezone)?;
             let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
             println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
             Ok(())
@@ -93,7 +93,7 @@ async fn serve(config: Config) -> Result<()> {
     let db = config.migrate_db(&lock)?;
     let files = config.open_files()?;
     let vault = Vault::open(db.clone(), config.vault).await?;
-    let mut platform = Platform::new(&db, &vault, files, config.models, config.sessions, config.timezone)?;
+    let mut platform = Platform::new(&db, &vault, files, config.models, config.sessions, config.push, config.timezone)?;
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
     platform.start(&execution).await?;
     let web = Web::new(db, &platform, config.web)?;

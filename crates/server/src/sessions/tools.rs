@@ -152,7 +152,7 @@ impl Commission {
         let mail = Mail::other(format!("agent {}", agents::get(tx, by)?.config.name), text);
         let errand = Errand { agent: agent.id, thread: thread.clone(), model };
         let (session, after) = sessions.delegate(tx, from, &errand, mail)?;
-        if sessions.is_asked(tx, session)? || (exclusive && sessions.is_followed(tx, session)?) {
+        if waits::is_asked(tx, session)? || (exclusive && waits::is_followed(tx, session)?) {
             refuse!("thread「{thread}」上一件事的回答还没回来，等它，或者换个名字另开一个 thread");
         }
         Ok((What::Thread { session, agent: agent.config.name, name: thread }, after))

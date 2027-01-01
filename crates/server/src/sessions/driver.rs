@@ -560,10 +560,11 @@ impl Sessions {
             },
             Ended::Failed(why) => Output::error(format!("它失败了，没有做完：{why}")),
         };
-        let told = self.answer_waiters(tx, id, &output)?;
+        // 先于交结果：它们要看得出还有谁在等
         let watchers: After = self.engine().watchers.iter().map(|w| w.ended(tx, id, &end)).collect::<Result<_>>()?;
+        let told = self.answer_waiters(tx, id, &output)?;
         store::set_awaited(tx, id, false)?;
-        Ok(told.and(watchers))
+        Ok(watchers.and(told))
     }
 
     /// 改这个会话，存好就告诉在看的人。

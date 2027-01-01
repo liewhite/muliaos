@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from 'react'
+import type { Target } from './api/types'
 
 export type Route =
-  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' }
+  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'notices' | 'settings' }
   | { page: 'session' | 'trigger'; id: string }
-  | { page: 'issue'; id: number }
+  /** `sendBack`：一进来就写打回的理由 */
+  | { page: 'issue'; id: number; sendBack?: true }
 
 const PLAIN = {
   home: '/',
@@ -13,14 +15,17 @@ const PLAIN = {
   newIssue: '/issues/new',
   triggers: '/triggers',
   newTrigger: '/triggers/new',
+  notices: '/notices',
+  settings: '/settings',
 } as const
 
 export function parse(path: string): Route {
   for (const page of Object.keys(PLAIN) as (keyof typeof PLAIN)[]) if (PLAIN[page] === path) return { page }
   const [, kind, id] = /^\/(s|triggers)\/([0-9a-f-]{36})$/.exec(path) ?? []
   if (id !== undefined) return { page: kind === 's' ? 'session' : 'trigger', id }
-  const issue = /^\/issues\/(\d{1,15})$/.exec(path)?.[1]
-  return issue === undefined ? { page: 'home' } : { page: 'issue', id: Number(issue) }
+  const [, issue, sendBack] = /^\/issues\/(\d{1,15})(\/send-back)?$/.exec(path) ?? []
+  if (issue === undefined) return { page: 'home' }
+  return { page: 'issue', id: Number(issue), ...(sendBack !== undefined && { sendBack: true }) }
 }
 
 export function url(route: Route): string {
@@ -28,11 +33,39 @@ export function url(route: Route): string {
     case 'session':
       return `/s/${route.id}`
     case 'issue':
-      return `/issues/${route.id}`
+      return `/issues/${route.id}${route.sendBack === true ? '/send-back' : ''}`
     case 'trigger':
       return `/triggers/${route.id}`
     default:
       return PLAIN[route.page]
+  }
+}
+
+/** 这个页面是通知指向的哪一个；没有通知会指向它就是 null。 */
+export function targetOf(route: Route): Target | null {
+  switch (route.page) {
+    case 'session':
+    case 'trigger':
+      return { kind: route.page, id: route.id }
+    case 'issue':
+      return { kind: 'issue', id: route.id }
+    case 'notices':
+      return { kind: 'inbox' }
+    default:
+      return null
+  }
+}
+
+/** 点开通知去哪。 */
+export function routeOf(target: Target, sendBack: boolean): Route {
+  switch (target.kind) {
+    case 'session':
+    case 'trigger':
+      return { page: target.kind, id: target.id }
+    case 'issue':
+      return { page: 'issue', id: target.id, ...(sendBack && { sendBack: true }) }
+    case 'inbox':
+      return { page: 'notices' }
   }
 }
 
