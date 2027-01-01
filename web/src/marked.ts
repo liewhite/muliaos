@@ -13,6 +13,9 @@ const marked = new Marked({
   },
 })
 
+/** 要转义的；写成 `&lt;` 的已经是实体，留着。 */
+const LITERAL = /[<>"]|&(?!#\d{1,7};|#[xX][\da-fA-F]{1,6};|\w+;)/g
+
 /** 正文里的 #12 是看板上的 issue。链接里的文字不动。 */
 const inLinks = new WeakSet<object>()
 marked.use({
@@ -22,7 +25,7 @@ marked.use({
   renderer: {
     text(token) {
       if ('tokens' in token && token.tokens) return this.parser.parseInline(token.tokens)
-      const text = 'escaped' in token && token.escaped ? token.text : escape(token.text)
+      const text = 'escaped' in token && token.escaped ? token.text : token.text.replace(LITERAL, escape)
       return inLinks.has(token) ? text : text.replace(/(?<![\w/&#])#(\d{1,9})(?!\w)/g, '<a href="/issues/$1">#$1</a>')
     },
   },

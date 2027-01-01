@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["ws"] }
 fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
 futures-util.workspace = true
 globset = "0.4.22"
+ipnet = "2"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 muliao-protocol.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

@@ -19,8 +19,9 @@ pub enum Step {
 
 pub fn next(Situation { state, open_calls, queued }: &Situation) -> Step {
     match (state, queued, open_calls) {
-        (State::Idle | State::Failed(_), true, _) => Step::Begin,
-        (State::Idle | State::Failed(_), false, _) => Step::Rest,
+        (State::Idle, true, _) => Step::Begin,
+        // 失败了等人：重试或来了新消息，会先把状态改回去
+        (State::Idle, false, _) | (State::Failed(_), ..) => Step::Rest,
         (State::Running, _, true) => Step::Call,
         (State::Running, _, false) => Step::Ask,
     }
@@ -163,7 +164,7 @@ mod tests {
         assert_eq!(step(State::Idle, false, false), Step::Rest);
         assert_eq!(step(State::Idle, false, true), Step::Begin);
         assert_eq!(step(failed(), true, false), Step::Rest, "only a retry or new mail continues");
-        assert_eq!(step(failed(), true, true), Step::Begin);
+        assert_eq!(step(failed(), true, true), Step::Rest, "it could not even begin");
         assert_eq!(step(State::Running, true, true), Step::Call);
         assert_eq!(step(State::Running, false, false), Step::Ask);
     }

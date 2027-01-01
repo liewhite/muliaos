@@ -205,7 +205,7 @@ function Shown({ detail, trouble, issues, edit }: { detail: IssueDetail; trouble
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
           {trouble !== null && <Alert>没有更新：{trouble}</Alert>}
-          <Actions issue={issue} running={detail.workers.some((w) => w.current && w.state.kind === 'running')} act={act} />
+          <Actions issue={issue} running={detail.workers.find((w) => w.current && w.state.kind === 'running')?.session ?? null} act={act} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dt]:text-muted">
             <dt>状态</dt>
             <dd>{STATUS[issue.status]}</dd>
@@ -332,7 +332,7 @@ function Workers({ workers, act }: { workers: IssueDetail['workers']; act: (acti
 type Asking = 'send_back' | 'stop'
 type StopTo = 'backlog' | 'blocked' | 'cancelled' | 'in_progress'
 
-function Actions({ issue, running, act }: { issue: Issue; running: boolean; act: (action: IssueAction) => Promise<unknown> }) {
+function Actions({ issue, running, act }: { issue: Issue; running: string | null; act: (action: IssueAction) => Promise<unknown> }) {
   const { busy, error, run } = useAction()
   const [asking, ask] = useState<Asking | null>(null)
   const [text, setText] = useState('')
@@ -353,8 +353,7 @@ function Actions({ issue, running, act }: { issue: Issue; running: boolean; act:
       go({ page: 'issues' }, 'replace')
     })
   }
-  // 改了状态会话还在跑的，也要停得下来
-  const agentHasIt = running || issue.standing === 'working' || issue.standing === 'stalled' || issue.standing === 'waiting'
+  const agentHasIt = issue.standing === 'working' || issue.standing === 'stalled' || issue.standing === 'waiting'
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-2">
@@ -376,6 +375,12 @@ function Actions({ issue, running, act }: { issue: Issue; running: boolean; act:
         {agentHasIt && (
           <button type="button" disabled={busy} onClick={() => open('stop')} className="button button--danger-soft button--sm">
             叫停
+          </button>
+        )}
+        {/* 已经不归它做了，它那个会话却还在跑 */}
+        {!agentHasIt && running !== null && (
+          <button type="button" disabled={busy} onClick={() => void run(() => api.stop(running))} className="button button--danger-soft button--sm">
+            停止会话
           </button>
         )}
         <button type="button" disabled={busy} onClick={remove} className="button button--ghost button--sm">

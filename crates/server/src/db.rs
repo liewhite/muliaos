@@ -145,6 +145,27 @@ impl Db {
         self.write_then(work, committed).await
     }
 
+    /// 在 `dir` 里存一份完整的副本，以时间命名，只留最近的 `keep` 份。库正在用着也行。
+    pub async fn backup(&self, dir: &Path, keep: usize) -> Result<PathBuf> {
+        let (dir, me) = (dir.to_path_buf(), self.path.clone());
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            let to = dir.join(format!("{}.db", now()));
+            let partial = to.with_extension("partial");
+            let _ = std::fs::remove_file(&partial);
+            let from = Connection::open_with_flags(&*me, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            configure(&from)?;
+            from.execute("VACUUM INTO ?1", [partial.to_str().context("the path is not UTF-8")?])?;
+            std::fs::rename(&partial, &to)?;
+            let files = std::fs::read_dir(&dir)?.map(|f| Ok(f?.path())).collect::<Result<Vec<_>>>()?;
+            let mut all: Vec<_> = files.into_iter().filter(|f| f.extension().is_some_and(|e| e == "db")).collect();
+            all.sort();
+            all.iter().rev().skip(keep).try_for_each(std::fs::remove_file)?;
+            Ok(to)
+        })
+        .await?
+    }
+
     /// 每次提交都会变，给要跟着刷新的。
     pub fn commits(&self) -> watch::Receiver<u64> {
         self.commits.subscribe()
@@ -237,6 +258,15 @@ mod tests {
         Db::migrate(&path, &[TWO]).unwrap();
         Db::migrate(&path, &[TWO]).unwrap();
         assert!(Db::migrate(&path, &[ONE]).is_err(), "the database is newer");
+
+        for _ in 0..3 {
+            let copy = db.backup(&dir.path().join("b"), 2).await.unwrap();
+            let count: i64 =
+                Connection::open(copy).unwrap().query_row("SELECT count(*) FROM a", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(std::fs::read_dir(dir.path().join("b")).unwrap().count(), 2, "only the last two are kept");
 
         assert!(Db::open(&path, &[TWO]).is_ok());
         assert!(Db::open(&path, &[ONE]).is_err() && Db::open(&path, &[TWO, BROKEN]).is_err(), "versions must match");

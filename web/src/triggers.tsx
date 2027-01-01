@@ -116,7 +116,7 @@ function Detail({ trigger, overview }: { trigger: Trigger; overview: Overview })
               >
                 {phase.kind === 'off' ? '启用' : '停用'}
               </button>
-              <button type="button" onClick={() => edit(true)} className="button button--ghost button--sm">
+              <button type="button" disabled={busy} onClick={() => edit(true)} className="button button--ghost button--sm">
                 编辑
               </button>
             </>

@@ -318,7 +318,11 @@ fn a_session_that_cannot_begin_is_a_failure() {
     assert!(w.issue(id).row.is_stalled());
     let mend = |tx: &Transaction| Ok(tx.execute_batch("DELETE FROM skill_file; DELETE FROM skill")?);
     w.server.block(w.server.db.write(mend)).unwrap();
+    // 修好了也等用户说了才接着做：这期间活可能已经取消了
+    let w = w.restart_server();
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let session = w.workers(id)[0];
+    assert!(matches!(w.see(session).state, State::Failed(_)));
     w.server.block(w.server.sessions.retry(session)).unwrap();
     w.rest(session);
     assert!(matches!(w.issue(id).workers[0].state, State::Idle | State::Running));

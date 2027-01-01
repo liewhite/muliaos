@@ -333,3 +333,13 @@ fn a_change_fires_exactly_once() {
     archive(false);
     assert!(matches!(w.run(id), Ok(Fired::Started(_))));
 }
+
+/// 一次输出很多，不用等到下次去看才读完。
+#[test]
+fn a_backlog_is_read_at_once() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    w.arm("流", stream("seq -f 'line %05g 0123456789012345678901234567890123456789' 1 4000; sleep 1000"));
+    until("the last line arrives", || w.opened().iter().any(|m| m.contains("line 04000 ")));
+    let all: usize = w.opened().iter().map(|m| m.matches("line 0").count()).sum();
+    assert_eq!(all, 4000, "each exactly once");
+}

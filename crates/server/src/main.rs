@@ -8,12 +8,17 @@ use muliao_server::roster::NewAgent;
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
 use muliao_server::{Config, DataLock, Platform, agents, db::Db};
+use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server key                                      print a new vault.key
+       muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 5
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
        muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin";
+
+/// 留最近几份备份。
+const BACKUPS: usize = 5;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -26,6 +31,12 @@ async fn main() -> Result<()> {
         ["serve", config] => serve(load(config)?).await,
         ["key"] => {
             println!("{}", vault::new_key());
+            Ok(())
+        }
+        ["backup", config] => {
+            let config = load(config)?;
+            let (db, _lock) = open(&config)?;
+            println!("{}", db.backup(&config.data_dir.join("backups"), BACKUPS).await?.display());
             Ok(())
         }
         ["client", "add", config, name] => {
@@ -85,6 +96,10 @@ async fn serve(config: Config) -> Result<()> {
     let web = Web::new(db, &platform, config.web)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    // 直接退出就行：每一步都已落盘，在跑的命令归客户端
-    muliao_server::serve(listener, &execution, web).await
+    // 直接退出就行：每一步都已落盘，在跑的命令归客户端。作为容器里的 1 号进程，不自己接信号就收不到
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        done = muliao_server::serve(listener, &execution, web) => done,
+        _ = term.recv() => Ok(()),
+    }
 }

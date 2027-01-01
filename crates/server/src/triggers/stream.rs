@@ -163,7 +163,11 @@ impl Triggers {
                 (watch.seen, watch.unreadable) = (size, None);
             }
             match (read, ended) {
-                (Read::Lines { text, offset, .. }, _) => {
+                (Read::Lines { text, offset, size }, _) => {
+                    if offset < size {
+                        // 一次没读完，接着读
+                        watch.read = None;
+                    }
                     self.change(&trigger, move |_, _, trigger| {
                         trigger.stream.pending += &text;
                         trigger.stream.offset = offset;
@@ -241,9 +245,14 @@ impl Triggers {
         watch: &mut Watch,
     ) -> Result<Next> {
         watch.failures = if watch.running.elapsed() < STABLE { watch.failures + 1 } else { 0 };
+        let lost = match &ended {
+            // 客户端半路结束了它，如磁盘满了、输出写不进去
+            Settled::Failed(failure) if !never_ran(&ended) => Some(failure.message.clone()),
+            Settled::Done(_) | Settled::Failed(_) | Settled::NotExecuted(_) | Settled::Unknown(_) => lost,
+        };
         let end = tools::shell_output(ended).text;
         let fault = match lost {
-            Some(why) => Some(format!("读不到它的输出，可能丢了事件：{why}\n命令：{end}")),
+            Some(why) => Some(format!("它的输出没有收全，可能丢了事件：{why}\n命令：{end}")),
             None => (watch.failures >= FAILURES).then(|| {
                 let errors = errors(trigger.id);
                 format!("连着 {} 次很快就退出。全部标准错误在 {errors}\n最近一次：{end}", watch.failures)
@@ -263,7 +272,10 @@ impl Triggers {
 
     /// 删掉触发器之后，它在客户端上的文件也删掉。没删成不要紧：只是占一点地方。
     pub(super) fn sweep(&self, tx: &Transaction, trigger: &Trigger) -> Result<After> {
-        let How::Stream { .. } = trigger.how else { return Ok(After::default()) };
+        // 改成别的种类之前跑过的，也留着文件
+        if !matches!(trigger.how, How::Stream { .. }) && trigger.stream.old.is_none() {
+            return Ok(After::default());
+        }
         let errors = errors(trigger.id);
         let old = trigger.stream.old.map(|old| format!(" {}", log(old))).unwrap_or_default();
         let shell = Shell {

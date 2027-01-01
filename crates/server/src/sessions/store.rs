@@ -22,10 +22,11 @@ pub fn exists(tx: &Transaction, id: SessionId) -> Result<bool> {
     Ok(tx.query_row("SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1)", [id.to_string()], |r| r.get(0))?)
 }
 
-/// 还有事要做的会话。
+/// 还有事要做的会话。失败的不算：要等用户重试，或者来了新消息。
 pub fn unfinished(tx: &Transaction) -> Result<Vec<SessionId>> {
     let mut stmt = tx.prepare(
-        "SELECT id FROM session WHERE state = 'running' OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)",
+        "SELECT id FROM session WHERE state = 'running'
+           OR (state = 'idle' AND EXISTS (SELECT 1 FROM mail WHERE session_id = session.id))",
     )?;
     stmt.query_map([], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
 }
@@ -94,7 +95,7 @@ pub fn is_busy(tx: &Transaction, agent: AgentId) -> Result<bool> {
     let busy = "SELECT EXISTS (
         SELECT 1 FROM session WHERE agent = ?1 AND (
           state = 'running'
-          OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)
+          OR (state = 'idle' AND EXISTS (SELECT 1 FROM mail WHERE session_id = session.id))
           OR EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open)))";
     Ok(tx.query_row(busy, [agent.to_string()], |r| r.get(0))?)
 }

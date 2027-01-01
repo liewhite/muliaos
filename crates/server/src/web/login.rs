@@ -10,6 +10,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use ipnet::IpNet;
 use rusqlite::Transaction;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -30,10 +31,23 @@ const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 /// 最多记着多少个来源
 const MAX_SOURCES: usize = 10_000;
 
+/// 一个地址，或一段（`10.42.0.0/16`）。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Network(IpNet);
+
+impl TryFrom<String> for Network {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let one = s.parse::<IpAddr>().map(IpNet::from);
+        one.or_else(|_| s.parse()).map(Self).map_err(|_| format!("not an address or a network: {s}"))
+    }
+}
+
 pub struct Logins {
     password: String,
     /// 信得过的反向代理
-    proxies: Vec<IpAddr>,
+    proxies: Vec<Network>,
     failures: Mutex<HashMap<IpAddr, Failures>>,
 }
 
@@ -52,7 +66,7 @@ impl Failures {
 }
 
 impl Logins {
-    pub fn new(password: String, proxies: Vec<IpAddr>) -> Self {
+    pub fn new(password: String, proxies: Vec<Network>) -> Self {
         Self { password, proxies, failures: Mutex::default() }
     }
 
@@ -94,11 +108,11 @@ fn hash(parts: &[&str]) -> String {
 }
 
 /// 从哪里来的。经配置里写明的代理时，取代理自己加上的最后一跳。
-fn source(peer: SocketAddr, headers: &HeaderMap, proxies: &[IpAddr]) -> IpAddr {
+fn source(peer: SocketAddr, headers: &HeaderMap, proxies: &[Network]) -> IpAddr {
     let peer = peer.ip().to_canonical();
     let hops = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
     let last = hops.and_then(|v| v.rsplit(',').next()).and_then(|ip| ip.trim().parse().ok());
-    let trusted = proxies.contains(&peer);
+    let trusted = proxies.iter().any(|n| n.0.contains(&peer));
     if last.is_some() && !trusted {
         tracing::warn!("ignoring X-Forwarded-For from {peer}: if it is your proxy, add it to web.proxies");
     }
@@ -243,7 +257,10 @@ mod tests {
     fn only_a_configured_proxy_is_believed() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "9.9.9.9, 8.8.8.8".parse().unwrap());
-        let from = |peer: &str| source(peer.parse().unwrap(), &headers, &["127.0.0.1".parse().unwrap()]).to_string();
+        let from = |peer: &str| {
+            source(peer.parse().unwrap(), &headers, &[Network::try_from("127.0.0.0/8".to_string()).unwrap()])
+                .to_string()
+        };
         assert_eq!(from("127.0.0.1:1"), "8.8.8.8");
         assert_eq!(from("[::ffff:127.0.0.1]:1"), "8.8.8.8");
         assert_eq!(from("192.168.1.2:1"), "192.168.1.2");

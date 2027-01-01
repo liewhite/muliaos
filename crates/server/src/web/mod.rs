@@ -6,7 +6,6 @@ mod login;
 mod triggers;
 mod view;
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,9 +44,9 @@ pub struct Settings {
     password: String,
     /// 构建好的前端在哪个目录；不给就只有接口
     dir: Option<PathBuf>,
-    /// 反向代理的地址：只有它们写的 `X-Forwarded-For` 才信
+    /// 反向代理的地址或网段：只有它们写的 `X-Forwarded-For` 才信
     #[serde(default)]
-    proxies: Vec<IpAddr>,
+    proxies: Vec<login::Network>,
 }
 
 impl std::fmt::Debug for Settings {
