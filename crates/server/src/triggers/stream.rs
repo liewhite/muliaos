@@ -275,13 +275,17 @@ impl Triggers {
     }
 
     /// agent 要换工作目录了，还没换：常驻命令和它的文件在原来的地方收好，启用着的到了新地方重新起。
-    /// 已经读到的事件照样触发。
-    pub fn relocate(&self, tx: &Transaction, agent: AgentId) -> Result<After> {
+    /// 已经读到的事件照样触发，还没读的不要了。`moved`：换到另一个客户端。
+    pub fn relocate(&self, tx: &Transaction, agent: AgentId, moved: bool) -> Result<After> {
         let relocate = |mut trigger: Trigger| {
             let pending = std::mem::take(&mut trigger.stream.pending);
             let ended = trigger.stream.end(tx, self.execution())?;
-            let swept = self.sweep(tx, &trigger)?;
-            trigger.stream = Progress { pending, ..Progress::default() };
+            // 还在同一台机器上，新命令接着用那个标准错误文件，也由它清掉旧的输出：先后没有保证，不能在这里删
+            let (swept, old) = match moved {
+                true => (self.sweep(tx, &trigger)?, None),
+                false => (After::default(), trigger.stream.old),
+            };
+            trigger.stream = Progress { pending, old, ..Progress::default() };
             // 换一个任务照看：现在的这个可能正读着原来的输出
             trigger.revision += 1;
             store::save(tx, &trigger)?;

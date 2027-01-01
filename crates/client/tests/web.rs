@@ -245,9 +245,14 @@ fn other_sites_cannot_act_for_the_user() {
         let request = page.http.get(&url).header(COOKIE, &page.cookie).header("sec-fetch-site", site);
         assert_eq!(w.server.block(request.send()).unwrap().status(), status, "{site}");
     }
-    let huge = page.ask(Method::POST, "sessions", Some(json!({ "agent": "", "text": "x".repeat(2 << 20) })));
-    assert_eq!(huge.status(), 413);
-    assert!(w.server.block(huge.json::<Value>()).unwrap()["error"].as_str().unwrap().contains("1 MB"));
+    // 不等收完就拒绝，所以也可能是断开
+    let huge = json!({ "agent": "", "text": "x".repeat(2 << 20) });
+    let url = format!("http://{}/api/sessions", w.server.address);
+    let refused = w.server.block(page.http.post(url).header(COOKIE, &page.cookie).json(&huge).send());
+    if let Ok(refused) = refused {
+        assert_eq!(refused.status(), 413);
+        assert!(w.server.block(refused.json::<Value>()).unwrap()["error"].as_str().unwrap().contains("1 MB"));
+    }
 }
 
 /// 页面上管看板：建、看、审核、删除，别处的变化推得到。

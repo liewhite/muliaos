@@ -551,7 +551,7 @@ fn same(tx: &Transaction, name: &str, sealed: &PasskeyBox) -> Result<()> {
     match find(tx, name)?.map(|entry| entry.stored) {
         Some(Stored::Passkey(now)) if now == *sealed => Ok(()),
         Some(Stored::Passkey(_) | Stored::Server(_) | Stored::Plain(_)) | None => {
-            refuse!("secret {name} 已经换过，解开的是旧的：刷新页面再看")
+            refuse!("secret {name} 已经换过值，解开的是旧的。在卡上解的话，给 agent 发一句话让它重新来")
         }
     }
 }

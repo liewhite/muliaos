@@ -219,7 +219,7 @@ impl Roster {
         };
         let moved = if workspace != before.workspace {
             sessions::require_idle(tx, id)?;
-            self.triggers.relocate(tx, id)?
+            self.triggers.relocate(tx, id, workspace.client != before.workspace.client)?
         } else {
             After::default()
         };

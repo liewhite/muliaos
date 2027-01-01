@@ -167,10 +167,7 @@ fn vault_set(vault: Vault) -> Tool {
                             }
                         },
                     };
-                    let usage = match (kept, usage) {
-                        (Usage::Sign, Some(_)) => refuse!("{key} 只能签名，不能改 usage"),
-                        (kept, usage) => usage.map_or(kept, Usage::from),
-                    };
+                    let usage = usage.map_or(kept, Usage::from);
                     let owner = Some(context.agent);
                     vault.save(tx, Secret { name: key.clone(), owner, description, usage, value })?;
                     Ok(Output::ok(format!("{} secret {key}。", if new { "已新建" } else { "已更新" })))

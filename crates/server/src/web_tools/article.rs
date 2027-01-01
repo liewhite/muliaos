@@ -18,6 +18,8 @@ use tokio::time::timeout;
 
 /// 最多套多少层，和浏览器一样。
 const MAX_DEPTH: usize = 512;
+/// 引用和列表最多套多少层。转成 Markdown 时里面的每一行都带着全部前缀，套得深的小网页能撑成几百 MB。
+const MAX_QUOTED: usize = 32;
 /// [`MAX_DEPTH`] 层实际用不到 1 MB。
 const STACK: usize = 16 << 20;
 /// 一次交给解析器多少字节：两次之间才看层数和时间。
@@ -90,24 +92,38 @@ fn parse(html: &str) -> Result<Document, String> {
     }
     let document = parser.finish();
     // 一段之内开了又关的，上面看不到
-    if depth(&document) > MAX_DEPTH { too_deep() } else { Ok(document) }
+    if depth(&document, |_| true) > MAX_DEPTH {
+        return too_deep();
+    }
+    let quotes = |node: &NodeRef| node.node_name().is_some_and(|name| matches!(&*name, "blockquote" | "ul" | "ol"));
+    if depth(&document, quotes) > MAX_QUOTED {
+        return Err(format!("页面的引用或列表套了超过 {MAX_QUOTED} 层，不解析"));
+    }
+    Ok(document)
 }
 
-/// 最深的一路有几层。
-fn depth(document: &Document) -> usize {
-    let (mut at, mut depth, mut deepest) = (document.root(), 1, 1);
+/// 最深的一路上，`counts` 的有几层。
+fn depth(document: &Document, counts: impl Fn(&NodeRef) -> bool) -> usize {
+    let count = |node: &NodeRef| usize::from(counts(node));
+    let mut at = document.root();
+    let mut depth = count(&at);
+    let mut deepest = depth;
     loop {
         if let Some(child) = at.first_child() {
-            (at, depth) = (child, depth + 1);
+            depth += count(&child);
+            at = child;
             deepest = deepest.max(depth);
             continue;
         }
         at = loop {
+            depth -= count(&at);
             if let Some(next) = at.next_sibling() {
+                depth += count(&next);
+                deepest = deepest.max(depth);
                 break next;
             }
             let Some(parent) = at.parent() else { return deepest };
-            (at, depth) = (parent, depth - 1);
+            at = parent;
         };
     }
 }
@@ -131,14 +147,9 @@ mod tests {
     #[tokio::test]
     async fn deep_nesting_is_refused_and_never_overflows() {
         // 各种元素一层会变成几层：<table> 里会补上 <tbody>
-        for (start, end, each) in [
-            ("<div>", "</div>", 1),
-            ("<blockquote>", "", 1),
-            ("<b>", "", 1),
-            ("<ul><li>", "", 2),
-            ("<table><tr><td>", "", 4),
-            ("<table><td>", "</table>", 4),
-        ] {
+        for (start, end, each) in
+            [("<div>", "</div>", 1), ("<b>", "", 1), ("<table><tr><td>", "", 4), ("<table><td>", "</table>", 4)]
+        {
             let fits = (MAX_DEPTH - 10) / each;
             let text = read(page(start, fits, end)).await.unwrap();
             assert!(text.contains("这一段正文"), "{start}");
@@ -146,6 +157,11 @@ mod tests {
                 let why = read(page(start, times, end)).await.unwrap_err();
                 assert!(why.contains("512 层"), "{start} {times}: {why}");
             }
+        }
+        for start in ["<blockquote>", "<ul><li>"] {
+            assert!(read(page(start, MAX_QUOTED - 1, "")).await.unwrap().contains("这一段正文"), "{start}");
+            assert!(read(page(start, MAX_QUOTED + 1, "")).await.unwrap_err().contains("32 层"), "{start}");
+            assert!(read(page(start, 200_000, "")).await.unwrap_err().contains("512 层"), "{start}");
         }
         // 一段之内就关上的
         let shut = format!("{}{}", "<i>".repeat(600), "</i>".repeat(400));

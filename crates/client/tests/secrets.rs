@@ -149,10 +149,11 @@ fn the_user_fills_in_and_unlocks_secrets() {
     other["iv"] = json!("CCCC");
     page.post(
         "secrets/LOCKED",
-        json!({ "kind": "set", "usage": "shell", "value": { "kind": "passkey", "sealed": boxed() } }),
+        json!({ "kind": "set", "usage": "shell", "value": { "kind": "passkey", "sealed": other } }),
     )
     .unwrap();
     assert!(issue(&w).is_err());
+    page.refused("secrets/LOCKED", lend, "已经换过");
 }
 
 #[test]
@@ -292,8 +293,10 @@ fn a_card_is_answered_as_it_was_seen() {
     reply(&w, &page, id, json!({ "kind": "declined", "reason": "" })).unwrap();
     // 用途和锁沿用原来的
     w.rest(id);
-    let agent = json!({ "kind": "edit", "allow": ["use:secret:TOKEN", "write:secret:TOKEN"] });
-    page.post(&format!("agents/{}", w.agent), agent).unwrap();
+    let me = format!("agents/{}", w.agent);
+    let allow = json!({ "allow": ["use:secret:TOKEN", "write:secret:TOKEN"] });
+    let version = page.get(&me)["version"].clone();
+    page.post(&me, json!({ "kind": "edit", "version": version, "change": allow })).unwrap();
     w.send(id, "再来");
     let (asked, ..) = card(&w, &page, id);
     assert_eq!(
