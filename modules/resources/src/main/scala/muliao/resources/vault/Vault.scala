@@ -1,6 +1,6 @@
 package muliao.resources.vault
 
-import muliao.contract.{AgentId, AgentName, AskPurpose, AssetKind, RevealScope, SecretContent, SecretShape, SecretValue, SignContent, Signing}
+import muliao.contract.{AgentId, AgentName, AskPurpose, AssetKind, RevealScope, SecretContent, SecretLock, SecretShape, SecretValue, SignContent, Signing}
 import muliao.platform.AppError
 import muliao.resources.VaultSettings
 import muliao.resources.access.{Action, Decision, Permissions}
@@ -43,9 +43,9 @@ trait Vault:
   def set(key: String, input: SecretInput, description: Option[String]): IO[AppError, Boolean]
 
   /** agent 能不能请用户填这个 secret（`request_secret`，#2803）：名字合法；已有的要它有改它的权限（同 [[set]]）、是口令（密钥对由用户在 Secret 页设）。
-    * 返回已有的明文范围；没有同名的是 None。
+    * 返回已有的明文范围与保存方式；没有同名的是 None。
     */
-  def requestable(agent: AgentId, key: String): IO[AppError, Option[RevealScope]]
+  def requestable(agent: AgentId, key: String): IO[AppError, Option[(scope: RevealScope, lock: SecretLock)]]
 
   /** 解出某 agent 能用的一组 secret。不能用的、只能签名的、只给脚本却要注入自写命令的、解不开的都报错并点名是哪个 key。
     * 其中 passkey 加密的没有生效的授权时，等用户授权（几个同时等），被拒绝报错；`purpose` 给用户看拿去做什么、在哪个会话里批。
@@ -106,20 +106,25 @@ object Vault:
         ZIO.fail(AppError.conflict(s"${owners.map(_.label).mkString("、")} 已有名为 $key 的 secret 文件（没加载：见资源问题），先处理它"))
       ).unit
 
-    def requestable(agent: AgentId, key: String): IO[AppError, Option[RevealScope]] =
+    def requestable(agent: AgentId, key: String): IO[AppError, Option[(scope: RevealScope, lock: SecretLock)]] =
       for
         _     <- validKey(key)
         perms <- permissions(agent)
         snap  <- store.snapshot
-        scope <- snap.secret(key) match
+        found <- snap.secret(key) match
                    case None => unoccupied(snap, key).as(None)
                    case Some(doc) =>
-                     writable(perms, doc) *> (doc.content.body.content match
-                       case SecretContent.Opaque(s) => ZIO.some(s)
+                     val body = doc.content.body
+                     val lock = body match
+                       case _: SecretBody.Server  => SecretLock.Server
+                       case _: SecretBody.Passkey => SecretLock.Passkey
+                       case _: SecretBody.Plain   => SecretLock.Plain
+                     writable(perms, doc) *> (body.content match
+                       case SecretContent.Opaque(s) => ZIO.some((scope = s, lock = lock))
                        case _: SecretContent.KeyPair =>
                          ZIO.fail(AppError.invalid(s"secret $key 是密钥对：要由用户在界面 Secret 页设值（填写卡只填口令、token 这类）"))
                      )
-      yield scope
+      yield found
 
     def set(key: String, input: SecretInput, description: Option[String]): IO[AppError, Boolean] =
       lock.withPermit {

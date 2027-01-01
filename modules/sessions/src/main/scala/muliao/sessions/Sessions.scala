@@ -81,7 +81,7 @@ trait Sessions:
 trait SessionConsole:
   def list(agent: Option[AgentId], q: Option[String], before: Option[Long], limit: Int): IO[AppError, SessionPage]
   def detail(id: SessionId): IO[AppError, SessionDetail]
-  /** 所有会话里在等用户的调用（提问与批准），先等的在前。 */
+  /** 所有会话里在等用户的调用（提问、批准与填写 secret），先等的在前。 */
   def awaiting: IO[AppError, List[AwaitingCall]]
   def retry(id: SessionId): IO[AppError, Unit]
   def answer(id: SessionId, call: CallKey, a: AnswerIn): IO[AppError, Unit]

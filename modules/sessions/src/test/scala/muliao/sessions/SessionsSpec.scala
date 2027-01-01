@@ -223,30 +223,33 @@ object SessionsSpec extends ZIOSpecDefault:
           d1     <- eventually("等填写")(console.flatMap(_.detail(id)))(_.pending.nonEmpty)
           s       = d1.pending.head
           w1     <- console.flatMap(_.awaiting)
-          // 种类不对、范围不对的都不收，调用照旧在等
+          // 种类不对的不收，调用照旧在等
           bad1   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Answers(List("x")))).either
-          bad2   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Server(value, SecretShape.Opaque(RevealScope.Shell))))).either
-          bad3   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Plain(value, RevealScope.Scripts)))).either
-          _      <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Server(value, SecretShape.Opaque(RevealScope.Scripts)))))
+          _      <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretFill.Server(value))))
           d2     <- eventually("等第二张卡")(console.flatMap(_.detail(id)))(_.pending.exists(_.call != s.call))
           o       = d2.pending.head
           _      <- console.flatMap(_.answer(id, CallKey(o.entry, o.call), AnswerIn.Decision(approved = false, always = false)))
+          // 已结掉的卡再填：拒绝，不存
+          again  <- console.flatMap(_.answer(id, CallKey(o.entry, o.call), AnswerIn.Secret(SecretFill.Server("late")))).either
           _      <- eventually("回答完")(timeline(id))(_.exists(_.parts.exists(_.text.contains("都好了"))))
           _      <- idle(id)
           got    <- ZIO.serviceWithZIO[muliao.resources.vault.Vault](
                       _.reveal(alice, List("API_TOKEN"), muliao.resources.vault.SecretUse.Script, AskPurpose(AskOrigin.Background, "测试"))
                     )
           other  <- ZIO.serviceWithZIO[muliao.resources.vault.Vault](_.requestable(alice, "OTHER_TOKEN"))
+          mine   <- ZIO.serviceWithZIO[muliao.resources.vault.Vault](_.requestable(alice, "API_TOKEN"))
           tl     <- timeline(id)
           reqs   <- m.requests
           evs    <- events.get
           results = tl.flatMap(_.parts.flatMap(_.call)).flatMap(_.result.map(_.text))
         yield assertTrue(
-          s.pending == PendingView.User(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, false)),
-          w1.map(_.ask) == List(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, false)),
-          bad1.isLeft, bad2.isLeft, bad3.isLeft,
+          s.pending == PendingView.User(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, None)),
+          w1.map(_.ask) == List(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, None)),
+          bad1.isLeft,
+          again.isLeft,
           got == Map("API_TOKEN" -> value),
           other.isEmpty,
+          mine == Some((scope = RevealScope.Scripts, lock = SecretLock.Server)),
           results.exists(_.contains("已存进 vault 的 secret API_TOKEN")),
           results.exists(_.contains("不提供 secret OTHER_TOKEN")),
           results.exists(_.contains("不合法")),

@@ -104,14 +104,19 @@ object CallAsks:
     */
   private def secret(c: CallView, s: UserAsk.Secret, since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
     val text  = Var("")
-    val lock  = Var[Lock](Lock.Server)
+    // 替换已有的 passkey secret 时默认仍用 passkey，免得顺手一点就降成服务端加密
+    val lock  = Var[Lock](if s.existing.contains(SecretLock.Passkey) && Passkey.available then Lock.Passkey else Lock.Server)
     val creds = Var(List.empty[PasskeyCredential])
-    val shape = SecretShape.Opaque(s.scope)
     def save(): Future[Unit] =
-      val value = lock.now() match
-        case Lock.Server  => Future.successful(SecretValue.Server(text.now(), shape))
-        case Lock.Passkey => Passkey.sealFor(s.key, shape, text.now(), creds.now()).map(SecretValue.Passkey(_, _))
-      value.flatMap(v => answer(AnswerIn.Secret(v)))
+      val fill = lock.now() match
+        case Lock.Server  => Future.successful(SecretFill.Server(text.now()))
+        case Lock.Passkey => Passkey.sealFor(s.key, SecretShape.Opaque(s.scope), text.now(), creds.now()).map((box, _) => SecretFill.Passkey(box))
+      fill.flatMap(f => answer(AnswerIn.Secret(f)))
+    val replacing = s.existing.map {
+      case SecretLock.Passkey => " 已有同名的 secret（passkey 加密），保存就替换它的值；选服务端加密会不再受 passkey 保护。"
+      case SecretLock.Plain   => " 已有同名的 secret（明文保存），保存就替换它的值并改成加密保存。"
+      case SecretLock.Server  => " 已有同名的 secret，保存就替换它的值。"
+    }
     val scope = s.scope match
       case RevealScope.Shell   => "能注入任意命令（run_shell 等）"
       case RevealScope.Scripts => "只能经 skill 脚本（skill_run）和 MCP 配置用"
@@ -128,7 +133,7 @@ object CallAsks:
         div(
           cls := "text-xs text-muted",
           s"值直接存进 vault（新建的归这个 agent），不进聊天记录、不发给模型；$scope。",
-          Option.when(s.replaces)(span(cls := "text-warning", " 已有同名的 secret，保存就替换它的值。"))
+          replacing.map(span(cls := "text-warning", _))
         )
       ),
       List(

@@ -226,7 +226,7 @@ private[sessions] final class Driver(
       case Some(r) => failRun(id, r.id, message)
       case None    => ZIO.logWarning(s"会话 ${id.value}：$message"))
 
-  /** 来了新信，没答复的提问与批准当作没答复。来信可能是用户、评论、触发器或委派回报，文字不归到用户（#1428）。 */
+  /** 来了新信，没答复的提问、批准与填写卡当作没答复。来信可能是用户、评论、触发器或委派回报，文字不归到用户（#1428）。 */
   private def decline(id: SessionId, cs: List[Call]): IO[AppError, Unit] =
     for
       t <- now

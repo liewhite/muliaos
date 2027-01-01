@@ -171,7 +171,9 @@ private[sessions] object SessionTools:
       for
         _    <- ZIO.when(in.description.isBlank)(ZIO.fail(reject("description 不能为空：写清要什么、去哪里拿、拿来做什么。")))
         have <- vault.requestable(ctx.agent, key).mapError(fail)
-      yield ToolOutcome.Suspended(Pause.Secret(key, in.description.trim, in.usage.orElse(have).getOrElse(RevealScope.Shell), have.nonEmpty))
+      yield ToolOutcome.Suspended(
+        Pause.Secret(key, in.description.trim, in.usage.orElse(have.map(_.scope)).getOrElse(RevealScope.Shell), have.map(_.lock))
+      )
     }
 
     val delegateTask = DelegateTaskDef { (in, ctx) =>

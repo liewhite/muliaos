@@ -165,6 +165,35 @@ object SecretValue:
     given sttp.tapir.generic.Configuration = sttp.tapir.generic.Configuration.default.withDiscriminator("kind")
     Schema.derived
 
+/** 一个 secret 怎么保存的（不含值与内容）。 */
+enum SecretLock(val label: String) extends Labeled:
+  case Server  extends SecretLock("server")
+  case Passkey extends SecretLock("passkey")
+  case Plain   extends SecretLock("plain")
+
+object SecretLock extends Labels[SecretLock]("保存方式", SecretLock.values)
+
+/** 填写卡（`request_secret`，#2803）交回的值：只能是加密保存的口令——交明文由服务端加密，或浏览器里用 passkey 加密好的密文
+  * （口令的附加数据只是 secret 名，见 [[SecretContent.aad]]）。明文范围由请求定，存时配上；明文保存、密钥对在类型上写不出。JSON 里 `kind` 是分支名。
+  */
+@jsonDiscriminator("kind")
+enum SecretFill derives JsonCodec:
+  case Server(text: String)
+  case Passkey(box: PasskeyBox)
+
+  def value(scope: RevealScope): SecretValue = this match
+    case Server(t)  => SecretValue.Server(t, SecretShape.Opaque(scope))
+    case Passkey(b) => SecretValue.Passkey(b, SecretContent.Opaque(scope))
+
+  override def toString: String = this match
+    case Server(_)  => "SecretFill.Server(***)"
+    case Passkey(b) => s"SecretFill.Passkey($b)"
+
+object SecretFill:
+  given Schema[SecretFill] =
+    given sttp.tapir.generic.Configuration = sttp.tapir.generic.Configuration.default.withDiscriminator("kind")
+    Schema.derived
+
 /** 谁在等 secret：会话里的某次工具调用（会话页据此把那次调用显示成「等你授权」，而不是「运行中」，#2593）、会话本身（运行开头新连 MCP），
   * 或没有会话的后台（定时与常驻流的触发器、界面上的立即运行；会话里 trigger_run 的算那次调用）。调用编号只在当前运行里用来对上调用。JSON 里 `kind` 是分支名。
   */

@@ -148,7 +148,7 @@ private[sessions] final case class Control(
   def answer(id: SessionId, key: CallKey, a: AnswerIn): IO[AppError, Unit] =
     for
       _ <- a match
-             case AnswerIn.Secret(v) => store(id, key, v)
+             case AnswerIn.Secret(f) => store(id, key, f)
              case _                  => ZIO.unit
       t <- now
       _ <- db.write(
@@ -167,6 +167,7 @@ private[sessions] final case class Control(
                       case (CallStatus.Suspended(p: Pause.Secret, _), AnswerIn.Decision(false, _)) =>
                         CallTx.finish(c, CallResult.error(s"[用户选择不提供 secret ${p.key}，没有存值。]"), t)
                       case (CallStatus.Suspended(_, _), _) => ZIO.fail(AppError.invalid("答复的种类和这个调用在等的不一致"))
+                      case (_, AnswerIn.Secret(_))         => ZIO.fail(AppError.conflict("值已存进 vault，但这张填写卡刚被取消（会话来了新消息或被停止）"))
                       case _                               => ZIO.fail(AppError.conflict("这个调用已经不在等答复了"))
                _ <- touched(id, t)
              yield ()
@@ -182,23 +183,19 @@ private[sessions] final case class Control(
       _   <- ZIO.when(row.sessionId != id)(ZIO.fail(AppError.notFound("没有这个调用")))
     yield c
 
-  /** 把用户填的值存进 vault：调用要正在等填写这个 secret，值要是它要的那种（口令、要的明文范围；不收明文保存）。
+  /** 把用户填的值配上请求的明文范围存进 vault（文件只能在事务外写，所以先核对调用还在等填写这个 secret，不给已取消的存值）。
     * 新建的归发起的 agent，已有的归属与说明不变。存好之后调用已不在等（期间被停止、来了新信），值照样留在 vault 里，答复报冲突。
     */
-  private def store(id: SessionId, key: CallKey, v: SecretValue): IO[AppError, Unit] =
+  private def store(id: SessionId, key: CallKey, fill: SecretFill): IO[AppError, Unit] =
     for
       c <- db.read(waitingCall(id, key))
       p <- c.status match
              case CallStatus.Suspended(p: Pause.Secret, _) => ZIO.succeed(p)
              case CallStatus.Suspended(_, _)               => ZIO.fail(AppError.invalid("答复的种类和这个调用在等的不一致"))
              case _                                        => ZIO.fail(AppError.conflict("这个调用已经不在等答复了"))
-      _ <- v match
-             case SecretValue.Server(_, SecretShape.Opaque(s)) if s == p.scope     => ZIO.unit
-             case SecretValue.Passkey(_, SecretContent.Opaque(s)) if s == p.scope  => ZIO.unit
-             case _ => ZIO.fail(AppError.invalid(s"填写卡只收加密保存的口令（明文范围 ${p.scope.label}）"))
       i     <- info(id)
       agent <- agents.get(i.agent)
-      _     <- vault.set(p.key, SecretInput.ByUser(v, Owner.Agent(agent.name)), Option.unless(p.replaces)(p.description))
+      _     <- vault.set(p.key, SecretInput.ByUser(fill.value(p.scope), Owner.Agent(agent.name)), Option.when(p.existing.isEmpty)(p.description))
     yield ()
 
   private def stored(p: Pause.Secret): String =

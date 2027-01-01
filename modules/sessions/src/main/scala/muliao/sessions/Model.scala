@@ -92,7 +92,7 @@ final case class QuestionOption(label: String, description: String) derives Json
 
 /** 工具调用挂起时在等什么。只有这几种：本领域的工具是 `Tool[RunContext, Pause]`，挂起时交出其中之一。 */
 sealed trait Pause derives JsonCodec:
-  /** 在等用户（提问与批准）：通知页「待你处理」列出它们，会话来了新信（不论谁发的）时当作没答复；等别的 agent 回答的不算。 */
+  /** 在等用户（提问、批准与填写 secret）：通知页「待你处理」列出它们，会话来了新信（不论谁发的）时当作没答复；等别的 agent 回答的不算。 */
   def waitsForUser: Boolean = this match
     case _: Pause.AskUser | _: Pause.Approval | _: Pause.Secret => true
     case _: Pause.AwaitThread                                  => false
@@ -104,8 +104,8 @@ object Pause:
   /** 等用户批准；批准后由发起调用的工具（[[Approvable]]）接着执行，`payload` 是它要的数据。 */
   final case class Approval(summary: String, payload: Json) extends Pause
 
-  /** 等用户填写一个 secret（`request_secret`，#2803）：值由答复直接存进 vault，这里只记要什么。`replaces`：发起时已有同名的。 */
-  final case class Secret(key: String, description: String, scope: RevealScope, replaces: Boolean) extends Pause
+  /** 等用户填写一个 secret（`request_secret`，#2803）：值由答复直接存进 vault，这里只记要什么。`existing`：发起时已有同名的怎么保存的。 */
+  final case class Secret(key: String, description: String, scope: RevealScope, existing: Option[SecretLock]) extends Pause
 
   /** 等委派的 thread 回答（`ask_agent`）。 */
   final case class AwaitThread(delegation: DelegationId, thread: ThreadName, agent: AgentName) extends Pause

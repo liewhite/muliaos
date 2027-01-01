@@ -169,10 +169,10 @@ enum UserAsk derives JsonCodec:
   case Question(questions: List[QuestionView])
   /** 批准 */
   case Approval(summary: String)
-  /** 填写一个 secret 的值（`request_secret`，#2803）：`key` 与 agent 写的 `description`，明文能交给谁 `scope`，`replaces`：已有同名的，填了就替换它的值。
-    * 值经答复接口直接存进 vault，不进会话记录。
+  /** 填写一个 secret 的值（`request_secret`，#2803）：`key` 与 agent 写的 `description`，明文能交给谁 `scope`，
+    * `existing`：已有同名的怎么保存的（填了就替换它的值）。值经答复接口直接存进 vault，不进会话记录。
     */
-  case Secret(key: String, description: String, scope: RevealScope, replaces: Boolean)
+  case Secret(key: String, description: String, scope: RevealScope, existing: Option[SecretLock])
 
 object UserAsk:
   given Schema[UserAsk] =
@@ -388,8 +388,8 @@ enum AnswerIn derives JsonCodec:
   case Answers(answers: List[String])
   /** 批准与否；`always`：以后同样的调用不再问。对填写 secret 的请求，不批准就是不提供 */
   case Decision(approved: Boolean, always: Boolean)
-  /** 填好的 secret：服务端加密的交明文，passkey 的在浏览器里加密好（#2803） */
-  case Secret(value: SecretValue)
+  /** 填好的 secret（#2803） */
+  case Secret(fill: SecretFill)
 
 object AnswerIn:
   given Schema[AnswerIn] =
