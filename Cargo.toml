@@ -29,3 +29,7 @@ unused_must_use = "deny"
 [workspace.lints.clippy]
 await_holding_lock = "deny"
 wildcard_enum_match_arm = "deny"
+
+# 调试信息只留行号：够看 panic 在哪，构建目录小一大半
+[profile.dev]
+debug = "line-tables-only"
