@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -45,8 +45,10 @@ impl FakeModel {
             log.push(body);
             std::future::ready(respond(n, answer))
         };
-        let router =
-            Router::new().route("/v1/messages", post(handle)).layer(axum::extract::DefaultBodyLimit::disable());
+        let router = Router::new()
+            .route("/v1/messages", post(handle))
+            .route("/v1/models", get(async || Json(json!({ "data": [{ "id": "model" }, { "id": "model-2" }] }))))
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
         runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });

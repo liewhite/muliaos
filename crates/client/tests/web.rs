@@ -104,7 +104,7 @@ fn nothing_is_given_away_without_a_login() {
     let w = World::new(|_, _| Answer::Say("好"));
     let id = w.open("秘密");
     let stranger = Page { w: &w, http: Http::new(), cookie: "muliao_login=guess".into() };
-    let paths = ["overview", "events", "issues", "issues/1", "triggers", &format!("events?session={id}")];
+    let paths = ["overview", "events", "issues", "issues/1", "triggers", "models", &format!("events?session={id}")];
     for path in paths {
         assert_eq!(stranger.status(Method::GET, path, None), 401, "{path}");
     }
@@ -302,4 +302,33 @@ fn triggers_are_run_from_the_page() {
     assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "delete" }))), 200);
     assert_eq!(page.get("triggers"), json!([]));
     assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "run" }))), 400);
+}
+
+#[test]
+fn a_session_can_use_another_model_that_exists() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let models = json!({
+        "default": "fake:model",
+        "providers": [{ "name": "fake", "models": ["fake:model", "fake:model-2"], "error": null }],
+    });
+    assert_eq!(page.get("models"), models);
+
+    let create = |model: &str| {
+        page.ask(
+            Method::POST,
+            "sessions",
+            Some(json!({ "agent": w.agent.to_string(), "text": "干活", "model": model })),
+        )
+    };
+    let refused = create("fake:modle-2");
+    assert_eq!(refused.status(), 400);
+    let refused: Value = w.server.block(refused.json()).unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("没有模型 modle-2"), "{refused}");
+
+    let created: Value = w.server.block(create("fake:model-2").json()).unwrap();
+    w.rest(created["id"].as_str().unwrap().parse().unwrap());
+    let asked = w.model.requests();
+    assert_eq!(asked.len(), 1, "the refused one never started");
+    assert_eq!(asked[0]["model"], "model-2");
 }

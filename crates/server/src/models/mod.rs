@@ -3,6 +3,7 @@
 //! 直接发 HTTP 而不用官方 SDK：要同时接两种协议和兼容它们的中转站，而且回复里不认识的块要原样存下、原样传回。
 
 mod anthropic;
+mod catalog;
 mod openai;
 mod sse;
 
@@ -19,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+
+pub use catalog::Catalog;
 
 /// `<服务商>:<模型名>`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +309,8 @@ impl ModelError {
 /// 一种协议怎么写请求、怎么读流。纯逻辑，收发在 [`Models::request`]。
 trait Wire: Send + Sync {
     fn url(&self, base: &str) -> String;
+    /// 在哪里列出它的模型。
+    fn models_url(&self, base: &str) -> String;
     fn headers(&self, key: &str) -> Vec<(&'static str, String)>;
     /// `messages` 是这次能传的消息，代替请求里的。
     fn body(&self, model: &str, request: &Request, messages: &[Message], max_output_tokens: Option<u32>) -> Value;
@@ -342,6 +347,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 struct Endpoint {
     provider: Provider,
     permits: Semaphore,
+    catalog: catalog::Cache,
 }
 
 #[derive(Clone)]
@@ -369,7 +375,11 @@ impl Models {
         if let Some(proxy) = proxy {
             http = http.proxy(reqwest::Proxy::all(&proxy).context("models.proxy")?);
         }
-        let endpoint = |p: Provider| Endpoint { permits: Semaphore::new(p.max_concurrency), provider: p };
+        let endpoint = |p: Provider| Endpoint {
+            permits: Semaphore::new(p.max_concurrency),
+            provider: p,
+            catalog: catalog::Cache::default(),
+        };
         Ok(Self(Arc::new(Inner {
             default,
             idle: Duration::from_secs(idle_seconds),
@@ -382,14 +392,6 @@ impl Models {
         &self.0.default
     }
 
-    pub fn has_provider(&self, model: &ModelRef) -> bool {
-        self.0.endpoints.contains_key(&model.provider)
-    }
-
-    pub fn providers(&self) -> impl Iterator<Item = &str> {
-        self.0.endpoints.keys().map(String::as_str)
-    }
-
     /// 请求一次。`on_update` 随流调用，应当很快。丢弃这个 future 就断开。
     pub async fn request(
         &self,
@@ -398,7 +400,7 @@ impl Models {
         mut on_update: impl FnMut(Update) + Send,
     ) -> Result<Reply, ModelError> {
         let name = &model.provider;
-        let Some(Endpoint { provider, permits }) = self.0.endpoints.get(name) else {
+        let Some(Endpoint { provider, permits, .. }) = self.0.endpoints.get(name) else {
             return Err(ModelError::Permanent(format!("没有配置服务商 {name}")));
         };
         let _permit = permits.acquire().await.expect("the semaphore is never closed");

@@ -20,7 +20,11 @@ agent_name: string, title: string, state: State,
  */
 at: number, };
 export type State = { "kind": "idle" } | { "kind": "running" } | { "kind": "failed", error: string, };
-export type NewSession = { agent: string, text: string, };
+export type NewSession = { agent: string, text: string, 
+/**
+ * `<服务商>:<模型名>`；不给就用 agent 的
+ */
+model?: string, };
 export type Created = { id: string, };
 export type Say = { text: string, };
 export type Event = { "kind": "overview" } | { "kind": "saved", saved: Saved, live: Live | null, } | { "kind": "live", live: Live, } | { "kind": "outputs", outputs: Array<Running>, } | { "kind": "gone" } | { "kind": "broken", error: string, };
@@ -191,3 +195,17 @@ session: string | null,
  * 立即运行了却没开会话，为什么
  */
 quiet: string | null, };
+export type Models = { 
+/**
+ * 没指定模型的 agent 用哪个
+ */
+default: string, providers: Array<ModelProvider>, };
+export type ModelProvider = { name: string, 
+/**
+ * 完整写法 `<服务商>:<模型名>`
+ */
+models: Array<string>, 
+/**
+ * 为什么查不到它的列表；这时名字写什么都收
+ */
+error: string | null, };

@@ -141,7 +141,10 @@ impl Server {
     /// 其余字段见 [`NewAgent`]。
     pub fn add_agent(&self, client: ClientId, new: serde_json::Value) -> AgentId {
         let (roster, new): (_, NewAgent) = (self.platform.roster.clone(), serde_json::from_value(new).unwrap());
-        self.block(self.db.write(move |tx| Ok(roster.create(tx, new, Some(client))?.id))).unwrap()
+        self.block(async {
+            let new = roster.vet(new).await.unwrap();
+            self.db.write(move |tx| Ok(roster.create(tx, new, Some(client))?.id)).await.unwrap()
+        })
     }
 
     pub fn submit<P: Primitive>(&self, client: ClientId, cwd: &Path, operation: P) -> Call<P> {

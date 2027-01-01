@@ -62,6 +62,9 @@ pub fn who(agent: AgentId, name: String) -> Who {
 pub struct NewSession {
     pub agent: String,
     pub text: String,
+    /// `<服务商>:<模型名>`；不给就用 agent 的
+    #[ts(optional)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -273,7 +276,7 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{issues::*, triggers::*};
+    use super::super::{issues::*, models::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
@@ -328,6 +331,8 @@ mod tests {
             TriggerAction,
             TriggerEdit,
             TriggerDone,
+            Models,
+            ModelProvider,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

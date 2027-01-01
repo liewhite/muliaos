@@ -4,6 +4,7 @@ import type {
   IssueCreated,
   IssueDetail,
   Issues,
+  Models,
   NewIssue,
   NewSession,
   NewTrigger,
@@ -64,5 +65,6 @@ export const actOnIssue = (id: number, action: IssueAction) => ask('POST', `issu
 export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
 export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
 export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
+export const models = () => json<Models>(ask('GET', 'models'))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

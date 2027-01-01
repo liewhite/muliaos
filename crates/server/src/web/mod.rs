@@ -3,6 +3,7 @@
 mod feed;
 mod issues;
 mod login;
+mod models;
 mod triggers;
 mod view;
 
@@ -29,6 +30,7 @@ use crate::Platform;
 use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::models::Models;
 use crate::refused::Refused;
 use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
 use crate::triggers::Triggers;
@@ -63,6 +65,7 @@ struct Inner {
     sessions: Sessions,
     board: Board,
     triggers: Triggers,
+    models: Models,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -82,10 +85,11 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, .. } = platform;
-        let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
+        let Platform { sessions, board, triggers, models, .. } = platform;
+        let (sessions, board) = (sessions.clone(), board.clone());
+        let (triggers, models) = (triggers.clone(), models.clone());
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, models, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -97,6 +101,7 @@ impl Web {
             .route("/sessions/{id}/retry", post(retry))
             .merge(issues::routes())
             .merge(triggers::routes())
+            .merge(models::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -227,9 +232,14 @@ fn mail(text: String) -> Result<Mail, ApiError> {
 
 async fn create(
     State(web): State<Web>,
-    Body(NewSession { agent, text }): Body<NewSession>,
+    Body(NewSession { agent, text, model }): Body<NewSession>,
 ) -> Result<Json<Created>, ApiError> {
-    let id = web.0.sessions.create(agent_id(&agent)?, None, mail(text)?).await?;
+    let (agent, mail) = (agent_id(&agent)?, mail(text)?);
+    let model = match model {
+        Some(model) => Some(web.0.models.check(&model).await.map_err(anyhow::Error::new)?),
+        None => None,
+    };
+    let id = web.0.sessions.create(agent, model, mail).await?;
     Ok(Json(Created { id: id.to_string() }))
 }
 

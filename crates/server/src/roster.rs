@@ -108,6 +108,29 @@ struct RoleName {
 #[serde(deny_unknown_fields)]
 struct Nothing {}
 
+/// 里面可能写了模型。空的表示用默认模型。
+pub trait NamesModel {
+    fn model(&self) -> Option<&str>;
+}
+
+impl NamesModel for NewAgent {
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
+impl NamesModel for AgentPatch {
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
+/// 写下的模型核对过了，只有 [`Roster::vet`] 给得出。
+pub struct Vetted<T> {
+    asked: T,
+    model: Option<ModelRef>,
+}
+
 /// 在 `others` 之外加上管理 agent 的工具。
 pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Roster, Vec<Tool>) {
     let build = |roster: &Roster| {
@@ -130,9 +153,19 @@ pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Ros
 }
 
 impl Roster {
+    /// 核对写下的模型。会等网络，所以在写库之前。
+    pub async fn vet<T: NamesModel>(&self, asked: T) -> Result<Vetted<T>> {
+        let model = match asked.model().filter(|m| !m.is_empty()) {
+            Some(text) => Some(self.models.check(text).await?),
+            None => None,
+        };
+        Ok(Vetted { asked, model })
+    }
+
     /// `near`：没写客户端时用哪个。
-    pub fn create(&self, tx: &Transaction, new: NewAgent, near: Option<ClientId>) -> Result<Agent> {
-        let NewAgent { name, description, model, team, client, workspace, roles, allow, deny } = new;
+    pub fn create(&self, tx: &Transaction, new: Vetted<NewAgent>, near: Option<ClientId>) -> Result<Agent> {
+        let Vetted { asked, model } = new;
+        let NewAgent { name, description, model: _, team, client, workspace, roles, allow, deny } = asked;
         let id = AgentId::new();
         let client = match (client, near) {
             (Some(name), _) => {
@@ -150,7 +183,7 @@ impl Roster {
         let config = Config {
             name,
             description,
-            model: model.map(|m| self.model(&m)).transpose()?,
+            model,
             team,
             workspace: Workspace { client, path },
             roles,
@@ -159,8 +192,9 @@ impl Roster {
         agents::create(tx, id, config)
     }
 
-    fn update(&self, tx: &Transaction, patch: AgentPatch) -> Result<Agent> {
-        let AgentPatch { agent, name, description, model, team, roles, allow, deny, archived } = patch;
+    fn update(&self, tx: &Transaction, patch: Vetted<AgentPatch>) -> Result<Agent> {
+        let Vetted { asked, model } = patch;
+        let AgentPatch { agent, name, description, model: changed, team, roles, allow, deny, archived } = asked;
         let Agent { id, config: before, .. } = agents::named(tx, &agent)?;
         let texts = |rules: &[Rule]| rules.iter().map(|r| r.text().to_string()).collect();
         let (allow, deny) =
@@ -169,11 +203,7 @@ impl Roster {
             rules: self.rules(tx, &allow, &deny, &before.rules)?,
             name: name.unwrap_or(before.name),
             description: description.unwrap_or(before.description),
-            model: match model.as_deref() {
-                None => before.model,
-                Some("") => None,
-                Some(model) => Some(self.model(model)?),
-            },
+            model: if changed.is_some() { model } else { before.model },
             team: team.or(before.team).filter(|t| !t.is_empty()),
             workspace: before.workspace,
             roles: roles.unwrap_or(before.roles),
@@ -186,17 +216,6 @@ impl Roster {
             agents::set_archived(tx, id, archived)?;
         }
         agents::get(tx, id)
-    }
-
-    fn model(&self, text: &str) -> Result<ModelRef> {
-        let model: ModelRef = match text.parse() {
-            Ok(model) => model,
-            Err(why) => refuse!("model 写得不对：{why}"),
-        };
-        if !self.models.has_provider(&model) {
-            refuse!("没有配置 {text} 的服务商。现有：{}", self.models.providers().collect::<Vec<_>>().join("、"));
-        }
-        Ok(model)
     }
 
     /// 新加的规则要指得到已有的工具或资源，免得写错了名字却以为生效；原来就有的不再查。
@@ -311,6 +330,7 @@ fn create_agent(roster: Roster) -> Tool {
         move |new: NewAgent, context| {
             let roster = roster.clone();
             async move {
+                let new = roster.vet(new).await?;
                 Ok(Plan::commit(move |tx| {
                     let agent = roster.create(tx, new, Some(context.workspace.client))?;
                     Ok(Output::ok(pretty(&roster.view(tx, agent)?)?))
@@ -329,6 +349,7 @@ fn update_agent(roster: Roster) -> Tool {
         move |patch: AgentPatch, _| {
             let roster = roster.clone();
             async move {
+                let patch = roster.vet(patch).await?;
                 Ok(Plan::commit(move |tx| {
                     let agent = roster.update(tx, patch)?;
                     Ok(Output::ok(pretty(&roster.view(tx, agent)?)?))

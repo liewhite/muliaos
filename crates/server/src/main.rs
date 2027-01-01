@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
             let (db, _lock) = open(&config)?;
             let vault = Vault::open(db.clone(), config.vault).await?;
             let Platform { roster, .. } = Platform::new(&db, &vault, config.models, config.sessions, config.timezone)?;
+            let new = roster.vet(new).await?;
             let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
             println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
             Ok(())
