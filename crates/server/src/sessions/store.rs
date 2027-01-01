@@ -8,6 +8,7 @@ use crate::agents::AgentId;
 use crate::db::{json, now};
 use crate::mcp::Offer;
 use crate::models::{ModelRef, Usage};
+use crate::tools::Output;
 use crate::usage;
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema {
@@ -360,6 +361,31 @@ pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) 
         )?;
     }
     touch(tx, id)
+}
+
+/// 从旧系统搬来的一条，编号和时间照旧；里面的工具调用都做完了。
+pub fn restore(
+    tx: &Transaction,
+    entry: i64,
+    session: SessionId,
+    at: i64,
+    body: &Body,
+    outputs: Vec<Output>,
+) -> Result<()> {
+    tx.prepare_cached("INSERT INTO entry (id, session_id, body, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        .execute((
+            entry,
+            session.to_string(),
+            serde_json::to_string(body)?,
+            matches!(body, Body::Summary { .. }),
+            at,
+        ))?;
+    for (position, output) in outputs.into_iter().enumerate() {
+        let done = Progress::Done { output };
+        tx.prepare_cached("INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, ?4)")?
+            .execute((entry, position, serde_json::to_string(&done)?, done.open()))?;
+    }
+    Ok(())
 }
 
 /// 最近一次有动静，Unix 毫秒。

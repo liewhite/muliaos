@@ -7,7 +7,7 @@ use muliao_server::execution::{self, Execution};
 use muliao_server::roster::NewAgent;
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
-use muliao_server::{Config, DataLock, Platform, agents, db::Db};
+use muliao_server::{Config, DataLock, Platform, agents, db::Db, import};
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
@@ -15,7 +15,9 @@ const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 5
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
-       muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin";
+       muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin
+       muliao-server import <config.toml> <old home> --client <client id>            moves the old system's data into an empty data_dir
+       muliao-server import --check <config.toml>             checks the moved data, sends nothing";
 
 /// 留最近几份备份。
 const BACKUPS: usize = 5;
@@ -70,6 +72,21 @@ async fn main() -> Result<()> {
             let secret =
                 Secret { name: name.to_string(), owner: None, description: description.to_string(), usage, value };
             Vault::open(db, config.vault).await?.put(secret).await
+        }
+        ["import", "--check", config] => {
+            print!("{}", import::check(Path::new(config)).await?);
+            Ok(())
+        }
+        ["import", config, home, "--client", client] => {
+            let config = load(config)?;
+            let import::Done { report, token } = import::import(&config, Path::new(home), client.parse()?)?;
+            print!("{report}");
+            let beside = config.data_dir.parent().context("data_dir is the root")?.join("import-report.md");
+            std::fs::write(&beside, report).with_context(|| format!("write {}", beside.display()))?;
+            if let Some(token) = token {
+                println!("\nclient {client}\ntoken = \"{token}\"");
+            }
+            Ok(())
         }
         _ => bail!(USAGE),
     }

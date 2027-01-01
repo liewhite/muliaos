@@ -243,6 +243,19 @@ fn save(tx: &Transaction, spot: &Spot, content: &[u8], owner: Option<AgentId>) -
     }
 }
 
+/// 整个加一个 skill，它还不存在。
+pub fn add_skill(tx: &Transaction, name: &str, owner: Option<AgentId>, files: &[(String, Vec<u8>)]) -> Result<()> {
+    if !is_slug(name) {
+        refuse!("skill 名 {name} 不合法");
+    }
+    tx.execute("INSERT INTO skill (name) VALUES (?1)", [name])?;
+    give_skill(tx, name, owner)?;
+    for (path, content) in files {
+        tx.execute("INSERT INTO skill_file (skill, path, content) VALUES (?1, ?2, ?3)", (name, path, content))?;
+    }
+    check_skill(tx, name)
+}
+
 /// 转给别的 agent；没有就是平台。
 pub fn give_skill(tx: &Transaction, name: &str, owner: Option<AgentId>) -> Result<()> {
     if let Some(owner) = owner {

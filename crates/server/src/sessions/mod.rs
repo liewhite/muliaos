@@ -4,6 +4,7 @@
 
 pub mod activity;
 mod driver;
+pub mod import;
 mod prompt;
 mod search;
 mod store;

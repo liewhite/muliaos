@@ -20,7 +20,8 @@ use crate::execution::{Reveal, RevealError, SecretRef, SecretSource};
 use crate::refuse;
 use crate::refused::{self, Refused};
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "vault", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "vault", steps: &[include_str!("schema.sql"), include_str!("2-locks.sql")] };
 
 /// 配置文件的 `[vault]`。
 #[derive(Clone, Deserialize)]

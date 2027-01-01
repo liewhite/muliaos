@@ -84,7 +84,7 @@ pub fn entries(tx: &Transaction, id: SessionId) -> Result<Vec<Entry>> {
 
 /// 按编号或它唯一的开头找。
 pub fn find(tx: &Transaction, prefix: &str) -> Result<SessionId> {
-    let prefix = prefix.trim().to_lowercase();
+    let prefix = dashed(&prefix.trim().to_lowercase());
     if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         refuse!("session 要写会话编号，或它的开头（至少 4 位）");
     }
@@ -95,5 +95,37 @@ pub fn find(tx: &Transaction, prefix: &str) -> Result<SessionId> {
         [] => refuse!("没有编号以 {prefix} 开头的会话，可能已经删除"),
         [one] => Ok(one.parse()?),
         [..] => refuse!("编号以 {prefix} 开头的会话不止一个，多写几位"),
+    }
+}
+
+/// 旧系统的编号没有横线，别处的文字里还这样写；照现在的写法补上。
+fn dashed(prefix: &str) -> String {
+    if prefix.len() <= 8 || prefix.contains('-') || !prefix.is_ascii() {
+        return prefix.into();
+    }
+    let (mut text, mut rest) = (String::new(), prefix);
+    for size in [8, 4, 4, 4] {
+        let (group, after) = rest.split_at(size.min(rest.len()));
+        text += group;
+        rest = after;
+        if rest.is_empty() {
+            return text;
+        }
+        text.push('-');
+    }
+    text + rest
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_id_may_be_written_without_dashes() {
+        let whole = "0007bdb17d4002b100000000000000ff";
+        assert_eq!(super::dashed(whole), "0007bdb1-7d40-02b1-0000-0000000000ff");
+        for (prefix, dashed) in
+            [("0007", "0007"), ("0007bdb17d4002b1", "0007bdb1-7d40-02b1"), ("0007bdb1-7d", "0007bdb1-7d")]
+        {
+            assert_eq!(super::dashed(prefix), dashed);
+        }
     }
 }

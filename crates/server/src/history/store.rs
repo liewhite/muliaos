@@ -14,19 +14,37 @@ use crate::sessions::SessionId;
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "history", steps: &[include_str!("schema.sql")] };
 
 pub fn append(tx: &Transaction, agent: AgentId, session: SessionId, new: &New) -> Result<i64> {
+    insert(tx, None, agent, Some(session), new, now())
+}
+
+/// 从旧系统搬来的，编号照旧。
+pub fn restore(tx: &Transaction, Entry { id, agent, new, session, at }: &Entry) -> Result<()> {
+    insert(tx, Some(*id), *agent, *session, new, *at).map(drop)
+}
+
+/// `id` 不给就取下一个。
+fn insert(
+    tx: &Transaction,
+    id: Option<i64>,
+    agent: AgentId,
+    session: Option<SessionId>,
+    new: &New,
+    at: i64,
+) -> Result<i64> {
     let New { day, title, summary, refs, importance } = new;
     tx.execute(
-        "INSERT INTO history (agent, day, title, summary, refs, importance, session, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO history (id, agent, day, title, summary, refs, importance, session, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
+            id,
             agent.to_string(),
             day.to_string(),
             title,
             summary,
             serde_json::to_string(refs)?,
             importance.level(),
-            session.to_string(),
-            now()
+            session.map(|id| id.to_string()),
+            at
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -93,10 +111,10 @@ pub fn agents(tx: &Transaction) -> Result<Vec<AgentId>> {
     stmt.query_map([], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
 }
 
-pub fn add_failure(tx: &Transaction, agent: AgentId, session: SessionId, error: &str) -> Result<()> {
+pub fn add_failure(tx: &Transaction, Failure { agent, session, error, at }: &Failure) -> Result<()> {
     tx.execute(
         "INSERT INTO failure (agent, session, error, at) VALUES (?1, ?2, ?3, ?4)",
-        (agent.to_string(), session.to_string(), error, now()),
+        (agent.to_string(), session.to_string(), error, at),
     )?;
     Ok(())
 }

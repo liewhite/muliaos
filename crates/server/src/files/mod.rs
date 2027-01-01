@@ -112,12 +112,16 @@ impl Files {
 
     /// 网页说的附件：在不在、是什么类型由这里核对，不听它的。
     pub async fn find(&self, hash: Sha256, name: &str) -> Result<File> {
-        let Ok(mut file) = tokio::fs::File::open(self.path(hash)).await else {
-            refuse!("附件 {name} 没有上传好")
-        };
-        let mut head = vec![0; SNIFF];
-        let n = tokio::io::AsyncReadExt::read(&mut file, &mut head).await?;
-        let size = file.metadata().await?.len();
+        let (me, name) = (self.clone(), name.to_string());
+        tokio::task::spawn_blocking(move || me.look(hash, &name)).await?
+    }
+
+    /// 同 [`Self::find`]，在当前线程上读。
+    pub fn look(&self, hash: Sha256, name: &str) -> Result<File> {
+        let Ok(mut file) = std::fs::File::open(self.path(hash)) else { refuse!("附件 {name} 没有上传好") };
+        let mut head = [0; SNIFF];
+        let n = std::io::Read::read(&mut file, &mut head)?;
+        let size = file.metadata()?.len();
         Ok(File { hash, name: clean(name), mime: mime(name, &head[..n]).into(), size })
     }
 

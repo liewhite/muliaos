@@ -115,7 +115,7 @@ pub fn all(board: &Board) -> Vec<Tool> {
 }
 
 fn actor(context: &Context) -> Actor {
-    Actor::Agent { agent: context.agent, session: context.session }
+    Actor::Agent { agent: context.agent, session: Some(context.session) }
 }
 
 fn agent(tx: &Transaction, name: &str) -> Result<AgentId> {

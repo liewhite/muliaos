@@ -235,6 +235,40 @@ impl Part {
 #[serde(transparent)]
 pub struct Seal(Value);
 
+// ---- 从旧系统搬来的 ----
+
+impl Turn {
+    /// 旧系统里说过的一条。思考只留下来看：固定说明和工具都换了，它不能再传回。
+    pub fn imported(mut parts: Vec<Part>) -> Self {
+        parts.retain(|part| !matches!(part, Part::Text { text, .. } if text.trim().is_empty()));
+        let sealed = parts.iter().any(|part| matches!(part, Part::Opaque { .. }));
+        Self { parts, sealed: sealed.then(|| Prefix(Sha256::of(b"imported"))) }
+    }
+}
+
+impl Part {
+    /// 旧系统存的一块思考，去掉只有服务商读得懂的部分；剩下的没有字就是 None。
+    pub fn imported_thought(mut block: Value) -> Option<Self> {
+        let fields = block.as_object_mut()?;
+        for sealed in ["signature", "encrypted_content", "data"] {
+            fields.remove(sealed);
+        }
+        let said = |value: &Value| match value {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Array(all) => all.iter().any(|one| !text(one, "text").trim().is_empty()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+        };
+        let readable = ["thinking", "summary", "content"].iter().any(|key| said(&block[*key]));
+        readable.then_some(Self::Opaque { seal: Seal(block) })
+    }
+}
+
+/// 照这个协议会发出去的请求，不发。
+pub fn written(protocol: Protocol, model: &ModelRef, request: &Request) -> Value {
+    let messages = without_stale_seals(&request.messages, Prefix::of(model, protocol, request));
+    wire(protocol).body(&model.model, request, &messages, None)
+}
+
 /// 收好各段：去掉空的文字，和末尾后面没有内容的思考（想到一半被截断）。后者传回会被拒绝，而历史只往后加，
 /// 留下它这个会话就再也请求不成了。
 fn tidy(mut parts: Vec<Part>) -> Vec<Part> {

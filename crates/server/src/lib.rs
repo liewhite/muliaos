@@ -7,6 +7,7 @@ pub mod db;
 pub mod execution;
 pub mod files;
 pub mod history;
+pub mod import;
 pub mod library;
 pub mod mcp;
 pub mod models;
