@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{self, AgentId};
 use crate::db::{After, Db};
+use crate::files::File;
 use crate::notices::{self, Notice, Notices, Target};
 use crate::refuse;
 use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, State, Watcher};
@@ -169,6 +170,8 @@ pub enum Activity {
     Created,
     Commented {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<File>,
     },
     /// 交给用户，要他做什么
     HandedOver {
@@ -224,6 +227,13 @@ pub enum Activity {
         agent: AgentId,
         why: String,
     },
+}
+
+impl Activity {
+    /// 随它附上的文件。
+    pub fn files(&self) -> &[File] {
+        if let Self::Commented { files, .. } = self { files } else { &[] }
+    }
 }
 
 /// 要新建的。一批里可以互相依赖。
@@ -485,11 +495,21 @@ impl Board {
         self.change(tx, actor, id, None, patch, said)
     }
 
-    pub fn comment(&self, tx: &Transaction, actor: &Actor, id: IssueId, text: String) -> Result<(Outcome, After)> {
-        if text.trim().is_empty() {
+    pub fn comment(
+        &self,
+        tx: &Transaction,
+        actor: &Actor,
+        id: IssueId,
+        text: String,
+        files: Vec<File>,
+    ) -> Result<(Outcome, After)> {
+        if text.trim().is_empty() && files.is_empty() {
             refuse!("评论不能为空");
         }
-        self.change(tx, actor, id, None, Patch::default(), Some(text))
+        let issue = store::get(tx, id)?;
+        let new = vec![store::append(tx, id, actor, Activity::Commented { text, files })?];
+        let (reach, after) = self.dispatch(tx, &issue, actor, new)?;
+        Ok((Outcome { reach, downstream: vec![] }, after))
     }
 
     /// 用户审核通过。
@@ -644,7 +664,10 @@ impl Board {
         let to = rules::recipients(&handling, issue, &by, &what, &history(tx, issue.id)?);
         let (mut sent, mut after) = (Vec::new(), self.tell_user(tx, issue, &what)?);
         if !to.is_empty() {
+            let label = format!("issue {}", issue.id);
             let letter = self.render(tx)?.letter(issue, &handling, &new);
+            let attachments = what.iter().flat_map(Activity::files).cloned().collect();
+            let letter = Mail { attachments, ..Mail::other(label, letter) };
             for agent in to {
                 match self.deliver(tx, issue.id, agent, letter.clone())? {
                     Ok(wake) => {
@@ -690,8 +713,7 @@ impl Board {
     }
 
     /// 投进这个 agent 处理这个 issue 的会话，没有就开一个。
-    fn deliver(&self, tx: &Transaction, id: IssueId, agent: AgentId, text: String) -> Result<Result<After, String>> {
-        let mail = Mail::other(format!("issue {id}"), text);
+    fn deliver(&self, tx: &Transaction, id: IssueId, agent: AgentId, mail: Mail) -> Result<Result<After, String>> {
         let posted = match store::current(tx, id, agent)? {
             Some(session) => {
                 store::set_nudged(tx, session, false)?;

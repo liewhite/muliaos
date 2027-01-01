@@ -159,6 +159,7 @@ fn keys_sign_without_leaving() {
         0 => Answer::Call(vec![
             sign("HOT"),
             sign("SSH_CA"),
+            ("vault_list", json!({})),
             ("ssh_certificate", json!({ "logins": ["root@box"], "minutes": 5 })),
             ("ssh_certificate", json!({ "logins": ["root"] })),
         ]),
@@ -203,9 +204,13 @@ fn keys_sign_without_leaving() {
 
     let out = outputs(&w.rest(id));
     let signature = v["personalText"]["sig"].as_str().unwrap();
-    assert!(out[0].text.contains(signature) && out[4].text.contains(signature), "{out:?}");
-    assert!(out[1].is_error && out[3].is_error && out[3].text.contains("账户@主机"), "{out:?}");
-    for done in [&out[2], &out[5]] {
+    assert!(
+        out[2].text.contains(v["openssh"]["address"].as_str().unwrap()) && !out[2].text.contains("PRIVATE"),
+        "{out:?}"
+    );
+    assert!(out[0].text.contains(signature) && out[5].text.contains(signature), "{out:?}");
+    assert!(out[1].is_error && out[4].is_error && out[4].text.contains("账户@主机"), "{out:?}");
+    for done in [&out[3], &out[6]] {
         assert!(!done.is_error && done.text.contains("证书已签好"), "{done:?}");
         let path = done.text.split("钥匙：").nth(1).unwrap().split('（').next().unwrap();
         let seen = std::process::Command::new("ssh-keygen").args(["-L", "-f", &format!("{path}-cert.pub")]).output();

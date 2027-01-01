@@ -7,6 +7,7 @@ use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::files::attachments;
 use super::view::{self, Who};
 use super::{ApiError, Body, Web, agent_id, session_id};
 use crate::board::{
@@ -92,6 +93,7 @@ pub struct IssueEvent {
     pub what: String,
     /// 评论、错误等的正文
     pub body: Option<String>,
+    pub files: Vec<view::File>,
     /// 说的话，而不是改动
     pub said: bool,
     /// 在哪个会话里做的
@@ -140,6 +142,8 @@ pub struct IssueCreated {
 pub enum IssueAction {
     Comment {
         text: String,
+        #[serde(default)]
+        files: Vec<view::Attached>,
     },
     Edit(IssueEdit),
     Approve,
@@ -245,6 +249,7 @@ async fn detail(State(web): State<Web>, Path(id): Path<i64>) -> Result<Json<Issu
                 who: render.actor(&event.actor),
                 what,
                 body,
+                files: event.what.files().iter().cloned().map(Into::into).collect(),
                 said: matches!(event.what, Activity::Commented { .. } | Activity::HandedOver { .. }),
                 session: match event.actor {
                     Actor::Agent { session, .. } => Some(session.to_string()),
@@ -316,8 +321,9 @@ async fn act(
     let id = IssueId::from(id);
     let after = |(_, after)| after;
     match action {
-        IssueAction::Comment { text } => {
-            web.change(move |board, tx| board.comment(tx, &Actor::User, id, text).map(after)).await
+        IssueAction::Comment { text, files } => {
+            let files = attachments(&web, files).await?;
+            web.change(move |board, tx| board.comment(tx, &Actor::User, id, text, files).map(after)).await
         }
         IssueAction::Edit(edit) => {
             let patch = Patch {

@@ -108,8 +108,8 @@ export function time(at: number): string {
   return Date.now() - at < 300 * DAY ? `${date.getMonth() + 1}/${date.getDate()} ${clock}` : date.toLocaleDateString('zh-CN')
 }
 
-/** 写消息。`attach`：可以粘贴、拖入或选附件。发成功了才清空。`children`：按钮左边放什么。 */
-export function Composer({ submit, attach = true, hint = '发消息…', children }: { submit: (say: Say) => Promise<unknown>; attach?: boolean; hint?: string; children?: ReactNode }) {
+/** 写消息。可以粘贴、拖入或选附件。发成功了才清空。`children`：按钮左边放什么。 */
+export function Composer({ submit, hint = '发消息…', children }: { submit: (say: Say) => Promise<unknown>; hint?: string; children?: ReactNode }) {
   const [text, setText] = useState('')
   const [files, setFiles] = useState<Stored[]>([])
   const { busy, error, run } = useAction()
@@ -140,7 +140,7 @@ export function Composer({ submit, attach = true, hint = '发消息…', childre
     })
   }
   const add = (all: FileList | null) => {
-    const picked = attach ? [...(all ?? [])] : []
+    const picked = [...(all ?? [])]
     if (picked.length === 0) return
     void run(async () => {
       for (const file of picked) {
@@ -188,7 +188,7 @@ export function Composer({ submit, attach = true, hint = '发消息…', childre
         onChange={(e) => setText(e.target.value)}
         onKeyDown={key}
         onPaste={(e) => {
-          if (!attach || e.clipboardData.files.length === 0) return
+          if (e.clipboardData.files.length === 0) return
           e.preventDefault()
           add(e.clipboardData.files)
         }}
@@ -207,11 +207,9 @@ export function Composer({ submit, attach = true, hint = '发消息…', childre
             e.target.value = ''
           }}
         />
-        {attach && (
-          <button type="button" disabled={busy} onClick={() => picker.current?.click()} className="button button--ghost button--sm mr-auto">
-            {busy ? <Spinner /> : '附件'}
-          </button>
-        )}
+        <button type="button" disabled={busy} onClick={() => picker.current?.click()} className="button button--ghost button--sm mr-auto">
+          {busy ? <Spinner /> : '附件'}
+        </button>
         <Voice onText={(said) => setText((was) => (was === '' ? said : `${was} ${said}`))} />
         {children}
         <button type="submit" disabled={busy || empty} className="button button--primary button--sm">

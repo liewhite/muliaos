@@ -241,7 +241,7 @@ at: number, who: string, what: string,
 /**
  * 评论、错误等的正文
  */
-body: string | null, 
+body: string | null, files: Array<File>, 
 /**
  * 说的话，而不是改动
  */
@@ -258,7 +258,7 @@ current: boolean, state: State, };
 export type NewIssue = { title: string, description: string, status: Status, priority: Priority, owner: string, assignee: AssignTo, upstream: Array<number>, };
 export type AssignTo = { "kind": "nobody" } | { "kind": "user" } | { "kind": "agent", id: string, };
 export type IssueCreated = { id: number, };
-export type IssueAction = { "kind": "comment", text: string, } | { "kind": "edit" } & IssueEdit | { "kind": "approve" } | { "kind": "send_back", reason: string, } | { "kind": "start" } | { "kind": "stop", status: Status, message: string | null, } | { "kind": "replace_session", session: string, } | { "kind": "delete" };
+export type IssueAction = { "kind": "comment", text: string, files: Array<Attached>, } | { "kind": "edit" } & IssueEdit | { "kind": "approve" } | { "kind": "send_back", reason: string, } | { "kind": "start" } | { "kind": "stop", status: Status, message: string | null, } | { "kind": "replace_session", session: string, } | { "kind": "delete" };
 export type IssueEdit = { title?: string, description?: string, status?: Status, priority?: Priority, owner?: string, assignee?: AssignTo, upstream: Array<number>, };
 export type Trigger = { id: string, name: string, agent: Who, prompt: string, how: How, phase: Phase, 
 /**

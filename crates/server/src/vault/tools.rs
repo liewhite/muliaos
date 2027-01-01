@@ -6,9 +6,10 @@ use std::num::NonZeroU64;
 use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 use uuid::Uuid;
 
-use super::{Secret, Signing, Stored, Ticket, Usage, Value, Vault, injectable, may_set};
+use super::{About, Action, Lock, Secret, Signing, Stored, Ticket, Usage, Value, Vault, injectable, may_set};
 use crate::agents;
 use crate::db::Db;
 use crate::execution::SecretRef;
@@ -19,7 +20,43 @@ use crate::tools::{Answer, Card, CardReply, Context, Order, Output, Plan, Proble
 use crate::workspace;
 
 pub fn all(db: &Db, vault: &Vault) -> Vec<Tool> {
-    vec![request_secret(vault.clone()), vault_set(vault.clone()), sign(vault.clone()), ssh_certificate(db, vault)]
+    vec![
+        vault_list(),
+        request_secret(vault.clone()),
+        vault_set(vault.clone()),
+        sign(vault.clone()),
+        ssh_certificate(db, vault),
+    ]
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+fn vault_list() -> Tool {
+    Tool::new(
+        "vault_list",
+        "列出你能用的 secret：名字、是什么、能用在哪里（shell：命令和脚本；scripts：只有 skill 脚本和 MCP server；\
+         sign：只能用 sign、ssh_certificate 签名）、密钥对的地址。看不到值。locked 的用的时候会请用户解开。",
+        Order::InTurn,
+        |Nothing {}, context| async move {
+            Ok(Plan::commit(move |tx| {
+                let me = agents::permissions(tx, context.agent)?;
+                let usable = super::list(tx)?.into_iter().filter(|s| me.may(Action::Use, &s.asset.item()));
+                let line = |s: About| {
+                    json!({
+                        "name": s.asset.name,
+                        "description": s.description,
+                        "usage": s.usage.label(),
+                        "locked": matches!(s.lock, Lock::Passkey { .. }),
+                        "address": s.identity.map(|i| i.address),
+                    })
+                };
+                let lines: Vec<_> = usable.map(line).collect();
+                Ok(Output::ok(serde_json::to_string_pretty(&lines)?))
+            }))
+        },
+    )
 }
 
 /// 值能注入到哪里。

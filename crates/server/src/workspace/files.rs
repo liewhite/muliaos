@@ -140,16 +140,25 @@ pub fn share_file() -> Tool {
          用户看不到你的工作目录，做出来要给他看的文件用它发。",
         Order::InTurn,
         |ShareArgs { paths }, context| async move {
-            if !(1..=20).contains(&paths.len()) {
+            if paths.is_empty() {
                 return Err(rejected("paths 要 1–20 个"));
             }
-            let mut shared = Vec::new();
-            for path in &paths {
-                shared.push(context.files.put(path, Box::pin(content(&context, path))).await?);
-            }
+            let shared = keep(&context, &paths).await?;
             Ok(Plan::Done(Output { shared, ..Output::ok(format!("已发给用户：{}", paths.join("、"))) }))
         },
     )
+}
+
+/// 把工作目录里的文件存成附件，存的是现在的内容。
+pub async fn keep(context: &Context, paths: &[String]) -> Result<Vec<files::File>, Problem> {
+    if paths.len() > 20 {
+        return Err(rejected("一次最多 20 个文件"));
+    }
+    let mut kept = Vec::new();
+    for path in paths {
+        kept.push(context.files.put(path, Box::pin(content(context, path))).await?);
+    }
+    Ok(kept)
 }
 
 /// 一段一段地读。
