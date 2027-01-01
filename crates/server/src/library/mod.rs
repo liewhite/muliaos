@@ -421,6 +421,8 @@ pub fn knowledge(tx: &Transaction, me: &Permissions) -> Result<String> {
         text += &index;
     }
     text += "\n\n## 自我改进\n你学到的东西只靠记忆和 skill 留到以后：记忆放每次运行都要守的事实与偏好，skill 放可复用的做法。\
-             被纠正、走了弯路、摸清了一个会再用的流程时，当场改对应的那份。";
+             被纠正、走了弯路、摸清了一个会再用的流程时，当场改对应的那份。\n\
+             记忆、skill、secret、agent 配置都存在平台里，不是这台机器上的文件，只能用工具看和改。\
+             资料里叫你去改 assets 目录下文件的，说的是旧平台，改了没有用。";
     Ok(text)
 }
