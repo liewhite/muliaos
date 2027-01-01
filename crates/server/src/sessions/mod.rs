@@ -485,6 +485,40 @@ pub fn state(tx: &Transaction, id: SessionId) -> Result<Option<State>> {
     Ok(Some(if working(&state, queued) { State::Running } else { state }))
 }
 
+/// 最近一次运行，说给用户听要用的。
+pub struct LastRun {
+    pub agent: AgentId,
+    /// 会话收到的第一条消息
+    pub first: String,
+    /// 收下过用户亲手发的消息，所以他在等回答
+    pub asked_by_user: bool,
+    /// 最后一条回复里的文字
+    pub answer: String,
+}
+
+pub fn last_run(tx: &Transaction, id: SessionId) -> Result<LastRun> {
+    let answer = match store::last_reply(tx, id)? {
+        Some(Body::Reply(reply)) => driver::said(&reply.turn.parts),
+        Some(Body::Context { .. } | Body::Mail(_) | Body::Summary { .. } | Body::Notice { .. }) | None => String::new(),
+    };
+    Ok(LastRun {
+        agent: store::agent(tx, id)?,
+        first: store::first_mail(tx, id)?,
+        asked_by_user: store::asked_by_user(tx, id)?,
+        answer,
+    })
+}
+
+/// 最近一次存下东西是什么时候，Unix 毫秒。
+pub fn last_active(tx: &Transaction, id: SessionId) -> Result<i64> {
+    store::last_active(tx, id)
+}
+
+/// 它的全部会话。
+pub fn of_agent(tx: &Transaction, agent: AgentId) -> Result<Vec<SessionId>> {
+    store::of_agent(tx, agent)
+}
+
 // ---- 随 agent 一起改的 ----
 
 /// 有会话还有事没做完就拒绝。

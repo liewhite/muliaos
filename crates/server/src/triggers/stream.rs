@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
 use super::runner::Next;
-use super::{How, Trigger, TriggerId, Triggers, blocked, store};
+use super::{How, Trigger, TriggerId, Triggers, Way, blocked, store};
 use crate::agents::Workspace;
 use crate::db::After;
 use crate::execution::{self, Call, ClientId, Execution, Settled, SubmitError, WhyUnknown};
@@ -111,7 +111,7 @@ impl Triggers {
     }
 
     async fn advance(&self, id: TriggerId, revision: i64, watch: &mut Watch) -> Result<Next> {
-        let Some((trigger, agent, blocked)) = self.current(id, revision).await? else { return Ok(Next::Over) };
+        let Some((trigger, agent, way)) = self.current(id, revision).await? else { return Ok(Next::Over) };
         let How::Stream { debounce_seconds, .. } = trigger.how else { return Ok(Next::Over) };
         if agent.archived {
             self.change(&trigger, |me, tx, trigger| trigger.stream.end(tx, me.execution())).await?;
@@ -124,7 +124,11 @@ impl Triggers {
             watch.since = None;
         } else {
             let waited = watch.since.get_or_insert_with(Instant::now).elapsed();
-            if !blocked && waited >= Duration::from_secs(debounce_seconds.into()) {
+            if way == Way::Stuck {
+                self.change(&trigger, |me, tx, trigger| me.warn(tx, trigger)).await?;
+                return Ok(Next::Go);
+            }
+            if way == Way::Clear && waited >= Duration::from_secs(debounce_seconds.into()) {
                 self.change(&trigger, |me, tx, trigger| me.fire(tx, trigger)).await?;
                 return Ok(Next::Go);
             }
@@ -333,7 +337,7 @@ impl Triggers {
     }
 
     /// 改它并存好。`seen` 之后被别人改过就不做：有了新的任务照看它。
-    async fn change(
+    pub(super) async fn change(
         &self,
         seen: &Trigger,
         work: impl FnOnce(&Self, &Transaction, &mut Trigger) -> Result<After> + Send + 'static,

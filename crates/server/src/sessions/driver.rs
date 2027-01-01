@@ -466,7 +466,7 @@ fn panicked() -> Trouble {
 }
 
 /// 说出来的文字。
-fn said(parts: &[Part]) -> String {
+pub(super) fn said(parts: &[Part]) -> String {
     let text = |part: &Part| match part {
         Part::Text { text, .. } => Some(text.clone()),
         Part::ToolCall(_) | Part::Opaque { .. } => None,

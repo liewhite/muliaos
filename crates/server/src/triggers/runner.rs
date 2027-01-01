@@ -6,11 +6,11 @@ use std::time::Duration;
 use anyhow::Result;
 use rusqlite::Transaction;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
-use super::{ARCHIVED, How, Occasion, Phase, Trigger, TriggerId, Triggers, blocked, store};
+use super::{ARCHIVED, How, Occasion, Phase, Trigger, TriggerId, Triggers, Way, store, way};
 use crate::agents::{self, Agent};
-use crate::db::now;
+use crate::db::{After, now};
 use crate::refused;
 
 /// 一次最多睡多久：机器休眠、改了时间之后，到期时刻要重新对。
@@ -76,20 +76,20 @@ impl Triggers {
     }
 
     /// 现在的样子，连同它的 agent；被改过、停用或删掉了就是 None。
-    pub(super) async fn current(&self, id: TriggerId, revision: i64) -> Result<Option<(Trigger, Agent, bool)>> {
+    pub(super) async fn current(&self, id: TriggerId, revision: i64) -> Result<Option<(Trigger, Agent, Way)>> {
         let look = move |tx: &Transaction| {
             let Some(trigger) = store::find(tx, id)?.filter(|t| t.revision == revision) else { return Ok(None) };
             if !matches!(trigger.phase, Phase::On { .. }) {
                 return Ok(None);
             }
-            let (agent, blocked) = (agents::get(tx, trigger.agent)?, blocked(tx, &trigger)?.is_some());
-            Ok(Some((trigger, agent, blocked)))
+            let (agent, way) = (agents::get(tx, trigger.agent)?, way(tx, &trigger)?);
+            Ok(Some((trigger, agent, way)))
         };
         self.0.db.read(look).await
     }
 
     async fn step(&self, id: TriggerId, revision: i64) -> Result<Next> {
-        let Some((trigger, agent, blocked)) = self.current(id, revision).await? else { return Ok(Next::Over) };
+        let Some((trigger, agent, way)) = self.current(id, revision).await? else { return Ok(Next::Over) };
         let Phase::On { next: Some(due) } = trigger.phase else { return Ok(Next::Over) };
         if let Ok(left @ 1..) = u64::try_from(due - now()) {
             sleep(Duration::from_millis(left).min(NAP)).await;
@@ -97,18 +97,27 @@ impl Triggers {
         }
         if agent.archived {
             self.pass(id, revision, due, Some(ARCHIVED)).await?;
-        } else if blocked {
-            match (&trigger.how, trigger.last_session) {
-                (How::Once { .. }, Some(last)) => self.0.sessions.rested(last).await?,
+            return Ok(Next::Go);
+        }
+        match way {
+            Way::Stuck => self.change(&trigger, |me, tx, trigger| me.warn(tx, trigger)).await?,
+            Way::Blocked => match (&trigger.how, trigger.last_session) {
+                // 隔一会儿也醒一次，看它是不是停在那里不动了
+                (How::Once { .. }, Some(last)) => {
+                    if let Ok(rested) = timeout(NAP, self.0.sessions.rested(last)).await {
+                        rested?;
+                    }
+                }
                 (How::Once { .. } | How::Schedule { .. } | How::Stream { .. }, _) => {
                     self.pass(id, revision, due, None).await?;
                 }
+            },
+            Way::Clear => {
+                let verdict = self.verdict(&trigger, &agent).await?;
+                let me = self.clone();
+                let conclude = move |tx: &Transaction| me.conclude(tx, &trigger, Occasion::Due, verdict);
+                refused::sort(self.0.db.write_after(conclude).await)??;
             }
-        } else {
-            let verdict = self.verdict(&trigger, &agent).await?;
-            let me = self.clone();
-            let conclude = move |tx: &Transaction| me.conclude(tx, &trigger, Occasion::Due, verdict);
-            refused::sort(self.0.db.write_after(conclude).await)??;
         }
         Ok(Next::Go)
     }
@@ -118,13 +127,20 @@ impl Triggers {
         let me = self.clone();
         let pass = move |tx: &Transaction| {
             let unchanged = |t: &Trigger| t.revision == revision && t.phase == Phase::On { next: Some(due) };
-            let Some(mut trigger) = store::find(tx, id)?.filter(unchanged) else { return Ok(()) };
+            let Some(mut trigger) = store::find(tx, id)?.filter(unchanged) else {
+                return Ok(((), After::default()));
+            };
             trigger.phase = me.advanced(&trigger.how, missed.map(Into::into))?;
-            if missed.is_none() {
-                trigger.skipped += 1;
-            }
-            store::save(tx, &trigger)
+            let after = match missed {
+                Some(why) => me.missed(tx, &trigger, why)?,
+                None => {
+                    trigger.skipped += 1;
+                    After::default()
+                }
+            };
+            store::save(tx, &trigger)?;
+            Ok(((), after))
         };
-        self.0.db.write(pass).await
+        self.0.db.write_after(pass).await
     }
 }

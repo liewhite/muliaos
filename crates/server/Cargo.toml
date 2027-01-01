@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 cronexpr = "2"
 axum = { version = "0.8", features = ["ws"] }
 fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
@@ -33,6 +34,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ts-rs = { version = "12.0.1", features = ["no-serde-warnings"] }
 uuid.workspace = true
+web-push-native = { version = "0.6.0", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

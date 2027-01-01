@@ -6,6 +6,7 @@ pub mod db;
 pub mod execution;
 pub mod library;
 pub mod models;
+pub mod notices;
 pub mod refused;
 pub mod roster;
 pub mod sessions;
@@ -37,6 +38,8 @@ pub struct Config {
     pub web: web::Settings,
     #[serde(default)]
     pub sessions: sessions::Settings,
+    /// 不给就不往设备上推，通知只在页面上看得到
+    pub push: Option<notices::Settings>,
     /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
     #[serde(default)]
     pub timezone: Timezone,
@@ -100,12 +103,13 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 8] = [
+const SCHEMAS: [db::Schema; 9] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
     vault::SCHEMA,
     sessions::SCHEMA,
+    notices::SCHEMA,
     board::SCHEMA,
     triggers::SCHEMA,
     web::SCHEMA,
@@ -114,6 +118,7 @@ const SCHEMAS: [db::Schema; 8] = [
 /// 装配好的各领域。[`Self::start`] 之前什么都不会自己动。
 pub struct Platform {
     pub sessions: sessions::Sessions,
+    pub notices: notices::Notices,
     pub board: board::Board,
     pub triggers: triggers::Triggers,
     pub roster: roster::Roster,
@@ -128,32 +133,37 @@ impl Platform {
         vault: &vault::Vault,
         models: models::Settings,
         settings: sessions::Settings,
+        push: Option<notices::Settings>,
         Timezone(timezone): Timezone,
     ) -> Result<Self> {
         // cron 的库按名字认时区
         ensure!(timezone.iana_name().is_some(), "this machine's time zone has no name; set `timezone` in the config");
         let models = models::Models::new(models)?;
         let sessions = sessions::Sessions::new(db.clone(), settings, timezone.clone());
-        let board = board::Board::new(db.clone(), sessions.clone(), timezone.clone());
-        let triggers = triggers::Triggers::new(db.clone(), sessions.clone(), vault.clone(), timezone);
+        // 在等用户的事（批准、提问）还没有，有了在这里数
+        let notices = notices::Notices::new(db.clone(), push, models.http().clone(), |_| Ok(0));
+        let board = board::Board::new(db.clone(), sessions.clone(), notices.clone(), timezone.clone());
+        let triggers = triggers::Triggers::new(db.clone(), sessions.clone(), notices.clone(), vault.clone(), timezone);
         let tools = workspace::tools(vault)
             .into_iter()
             .chain(library::tools::all(db, vault))
             .chain(board::tools::all(&board))
-            .chain(triggers::tools::all(&triggers));
+            .chain(triggers::tools::all(&triggers))
+            .chain([notices::notify_user(&notices)]);
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, board, triggers, roster, models, tools })
+        Ok(Self { sessions, notices, board, triggers, roster, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
     pub async fn start(&mut self, execution: &execution::Execution) -> Result<()> {
+        self.notices.start();
         // 会话一跑起来就可能用到触发器的工具，所以触发器先开始
         self.triggers.start(execution.clone())?;
         let engine = sessions::Engine {
             execution: execution.clone(),
             models: self.models.clone(),
             tools: std::mem::take(&mut self.tools),
-            watchers: vec![Box::new(self.board.clone())],
+            watchers: vec![Box::new(self.board.clone()), Box::new(self.notices.clone())],
         };
         self.sessions.start(engine).await
     }

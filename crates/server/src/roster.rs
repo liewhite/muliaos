@@ -12,6 +12,7 @@ use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
 use crate::db::After;
 use crate::execution::{self, ClientId};
 use crate::models::{ModelRef, Models};
+use crate::notices::{self, Target};
 use crate::refuse;
 use crate::tools::{Order, Output, Plan, Tool};
 use crate::triggers::Triggers;
@@ -225,6 +226,9 @@ impl Roster {
         sessions::require_idle(tx, id)?;
         let after = self.triggers.release_agent(tx, id)?;
         board::release_agent(tx, id)?;
+        for session in sessions::of_agent(tx, id)? {
+            notices::forget(tx, &Target::Session(session))?;
+        }
         sessions::release_agent(tx, id)?;
         let others = agents::permissions_of_others(tx, id)?;
         library::release_agent(tx, id, &others)?;

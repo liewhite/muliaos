@@ -5,7 +5,8 @@ import { type Fetched, useFetched } from './feed'
 import { layout } from './graph'
 import { IssueForm } from './issue-form'
 import { Markdown } from './markdown'
-import { go, type Route } from './route'
+import { Dot, isUnread } from './notices'
+import { go, type Route, url } from './route'
 import { Alert, Composer, Field, Link, Missing, Nothing, Panes, Select, Spinner, time, useAction } from './ui'
 
 export const STATUS: Record<Status, string> = {
@@ -41,9 +42,9 @@ export function Board({ route, overview, changes }: { route: Route; overview: Ov
   const issues = list.value?.issues ?? []
   const shown = route.page === 'issue' ? route.id : null
   return (
-    <Panes label="看板" list={<List list={list} shown={shown} />} open={route.page !== 'issues'}>
+    <Panes label="看板" list={<List list={list} shown={shown} overview={overview} />} open={route.page !== 'issues'}>
       {route.page === 'issue' ? (
-        <Detail key={route.id} id={route.id} issues={issues} overview={overview} changes={changes} />
+        <Detail key={url(route)} id={route.id} sendBack={route.sendBack === true} issues={issues} overview={overview} changes={changes} />
       ) : route.page === 'newIssue' ? (
         <IssueForm agents={overview.agents} before={null} done={(id) => go({ page: 'issue', id }, 'replace')} cancel={() => go({ page: 'issues' })} />
       ) : (
@@ -53,7 +54,7 @@ export function Board({ route, overview, changes }: { route: Route; overview: Ov
   )
 }
 
-function List({ list: { value, error }, shown }: { list: Fetched<Issues>; shown: number | null }) {
+function List({ list: { value, error }, shown, overview }: { list: Fetched<Issues>; shown: number | null; overview: Overview }) {
   const [wanted, want] = useState('')
   const has = ({ id, title, owner, assignee }: Issue) =>
     [`#${id}`, title, owner?.name, assignee?.name].some((text) => text?.toLowerCase().includes(wanted.trim().toLowerCase()))
@@ -84,7 +85,7 @@ function List({ list: { value, error }, shown }: { list: Fetched<Issues>; shown:
               <ul>
                 {group.map((issue) => (
                   <li key={issue.id}>
-                    <Row issue={issue} active={issue.id === shown} />
+                    <Row issue={issue} active={issue.id === shown} unread={isUnread(overview, { kind: 'issue', id: issue.id })} />
                   </li>
                 ))}
               </ul>
@@ -97,11 +98,12 @@ function List({ list: { value, error }, shown }: { list: Fetched<Issues>; shown:
   )
 }
 
-function Row({ issue, active }: { issue: Issue; active: boolean }) {
+function Row({ issue, active, unread }: { issue: Issue; active: boolean; unread: boolean }) {
   const urgent = issue.priority === 'high' || issue.priority === 'urgent'
   return (
     <Link to={{ page: 'issue', id: issue.id }} className={`block rounded-xl px-2.5 py-2 ${active ? 'bg-accent/10' : 'hover:bg-surface-hover'}`}>
       <span className="flex items-baseline gap-2">
+        {unread && <Dot />}
         <span className="truncate text-sm font-medium">{issue.title}</span>
         <span className="ml-auto shrink-0 text-xs text-muted">{time(issue.at)}</span>
       </span>
@@ -172,15 +174,15 @@ function Graph({ issues }: { issues: Issue[] }) {
 
 // ---- 一个 issue ----
 
-function Detail({ id, issues, overview, changes }: { id: number; issues: Issue[]; overview: Overview; changes: number }) {
+function Detail({ id, sendBack, issues, overview, changes }: { id: number; sendBack: boolean; issues: Issue[]; overview: Overview; changes: number }) {
   const { value, error } = useFetched(`issue ${id}`, changes, () => api.issue(id))
   const [editing, edit] = useState(false)
   if (value === null) return <Missing error={error} />
   if (editing) return <IssueForm agents={overview.agents} before={value} done={() => edit(false)} cancel={() => edit(false)} />
-  return <Shown detail={value} trouble={error} issues={issues} edit={() => edit(true)} />
+  return <Shown detail={value} sendBack={sendBack} trouble={error} issues={issues} edit={() => edit(true)} />
 }
 
-function Shown({ detail, trouble, issues, edit }: { detail: IssueDetail; trouble: string | null; issues: Issue[]; edit: () => void }) {
+function Shown({ detail, sendBack, trouble, issues, edit }: { detail: IssueDetail; sendBack: boolean; trouble: string | null; issues: Issue[]; edit: () => void }) {
   const { issue, description, handling, events, workers } = detail
   const act = (action: IssueAction) => api.actOnIssue(issue.id, action)
   return (
@@ -205,7 +207,7 @@ function Shown({ detail, trouble, issues, edit }: { detail: IssueDetail; trouble
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
           {trouble !== null && <Alert>没有更新：{trouble}</Alert>}
-          <Actions issue={issue} running={detail.workers.find((w) => w.current && w.state.kind === 'running')?.session ?? null} act={act} />
+          <Actions issue={issue} sendBack={sendBack} running={detail.workers.find((w) => w.current && w.state.kind === 'running')?.session ?? null} act={act} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dt]:text-muted">
             <dt>状态</dt>
             <dd>{STATUS[issue.status]}</dd>
@@ -332,9 +334,9 @@ function Workers({ workers, act }: { workers: IssueDetail['workers']; act: (acti
 type Asking = 'send_back' | 'stop'
 type StopTo = 'backlog' | 'blocked' | 'cancelled' | 'in_progress'
 
-function Actions({ issue, running, act }: { issue: Issue; running: string | null; act: (action: IssueAction) => Promise<unknown> }) {
+function Actions({ issue, sendBack, running, act }: { issue: Issue; sendBack: boolean; running: string | null; act: (action: IssueAction) => Promise<unknown> }) {
   const { busy, error, run } = useAction()
-  const [asking, ask] = useState<Asking | null>(null)
+  const [asking, ask] = useState<Asking | null>(sendBack && issue.standing === 'with_user' ? 'send_back' : null)
   const [text, setText] = useState('')
   const [status, setStatus] = useState<StopTo>('cancelled')
   const open = (what: Asking) => {

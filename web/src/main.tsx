@@ -1,12 +1,16 @@
-import { type FormEvent, StrictMode, useState } from 'react'
+import { type FormEvent, type ReactNode, StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as api from './api/client'
-import type { Line } from './api/types'
+import type { Line, Overview } from './api/types'
+import { followNotifications } from './arrivals'
 import { Board } from './board'
+import { sync } from './device'
 import { useFeed } from './feed'
 import { New } from './new'
+import { Dot, isUnread, Notices, useSeen } from './notices'
 import { type Route, useRoute } from './route'
 import { Session } from './session'
+import { Settings } from './settings'
 import './styles.css'
 import { Triggers } from './triggers'
 import { Alert, Avatar, Link, Nothing, Panes, Spinner, time, useAction } from './ui'
@@ -52,12 +56,11 @@ function Main({ signedOut }: { signedOut: () => void }) {
   const tab = TABS[route.page]
   const session = route.page === 'session' ? route.id : null
   const { overview, changes, conversation, connected, error: trouble } = useFeed(session, signedOut)
-  const { error, run } = useAction()
-  const leave = () =>
-    void run(async () => {
-      await api.logout()
-      signedOut()
-    })
+  useSeen(route, overview)
+  const ready = overview !== null
+  useEffect(() => {
+    if (ready) void sync().catch((e: unknown) => console.error('could not keep the push subscription up to date', e))
+  }, [ready])
   if (overview === null) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-sm text-muted">
@@ -80,13 +83,16 @@ function Main({ signedOut }: { signedOut: () => void }) {
         <Tab to={{ page: 'triggers' }} active={tab === 'triggers'}>
           触发器
         </Tab>
-        <button type="button" onClick={leave} className="button button--ghost button--sm ml-auto">
-          退出登录
-        </button>
+        <Tab to={{ page: 'notices' }} active={tab === 'notices'}>
+          通知
+          {overview.badge > 0 && <span className="rounded-full bg-accent px-1.5 text-xs text-accent-foreground">{overview.badge > 99 ? '99+' : overview.badge}</span>}
+        </Tab>
+        <Tab to={{ page: 'settings' }} active={tab === 'settings'}>
+          设置
+        </Tab>
       </nav>
-      {error !== null && <Alert>{error}</Alert>}
       {tab === 'sessions' && (
-        <Panes label="会话" list={<Lines lines={overview.sessions} shown={session} />} open={route.page !== 'home'}>
+        <Panes label="会话" list={<Lines overview={overview} shown={session} />} open={route.page !== 'home'}>
           {route.page === 'home' && <Nothing>选一个会话，或新建一个</Nothing>}
           {route.page === 'new' && <New agents={overview.agents} />}
           {route.page === 'session' && <Session key={route.id} id={route.id} conversation={conversation} overview={overview} />}
@@ -94,11 +100,13 @@ function Main({ signedOut }: { signedOut: () => void }) {
       )}
       {tab === 'board' && <Board route={route} overview={overview} changes={changes} />}
       {tab === 'triggers' && <Triggers route={route} overview={overview} changes={changes} />}
+      {tab === 'notices' && <Notices changes={changes} />}
+      {tab === 'settings' && <Settings signedOut={signedOut} />}
     </div>
   )
 }
 
-const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
+const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' | 'settings'> = {
   home: 'sessions',
   new: 'sessions',
   session: 'sessions',
@@ -109,9 +117,11 @@ const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
   triggers: 'triggers',
   newTrigger: 'triggers',
   trigger: 'triggers',
+  notices: 'notices',
+  settings: 'settings',
 }
 
-function Tab({ to, active, children }: { to: Route; active: boolean; children: string }) {
+function Tab({ to, active, children }: { to: Route; active: boolean; children: ReactNode }) {
   return (
     <Link to={to} current={active} className={`button button--sm ${active ? 'button--secondary' : 'button--ghost'}`}>
       {children}
@@ -119,7 +129,8 @@ function Tab({ to, active, children }: { to: Route; active: boolean; children: s
   )
 }
 
-function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
+function Lines({ overview, shown }: { overview: Overview; shown: string | null }) {
+  const lines = overview.sessions
   return (
     <>
       <div className="flex justify-end px-4 py-3">
@@ -130,7 +141,7 @@ function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
       <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
         {lines.map((line) => (
           <li key={line.id}>
-            <Row line={line} active={line.id === shown} />
+            <Row line={line} active={line.id === shown} unread={isUnread(overview, { kind: 'session', id: line.id })} />
           </li>
         ))}
         {lines.length === 0 && <li className="p-4 text-center text-sm text-muted">还没有会话</li>}
@@ -139,7 +150,7 @@ function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
   )
 }
 
-function Row({ line, active }: { line: Line; active: boolean }) {
+function Row({ line, active, unread }: { line: Line; active: boolean; unread: boolean }) {
   return (
     <Link
       to={{ page: 'session', id: line.id }}
@@ -148,6 +159,7 @@ function Row({ line, active }: { line: Line; active: boolean }) {
       <Avatar name={line.agent_name} />
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-2">
+          {unread && <Dot />}
           <span className="truncate text-sm font-medium">{line.title}</span>
           <span className="ml-auto shrink-0 text-xs text-muted">{time(line.at)}</span>
         </span>
@@ -160,6 +172,8 @@ function Row({ line, active }: { line: Line; active: boolean }) {
     </Link>
   )
 }
+
+followNotifications()
 
 const root = document.getElementById('app')
 if (root === null) throw new Error('index.html has no #app')

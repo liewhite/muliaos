@@ -1,7 +1,7 @@
 //! 会话领域的表，只有本领域读写。
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 
 use super::{Body, Entry, Line, Mail, Progress, SessionId, Snapshot, State};
 use crate::agents::AgentId;
@@ -88,6 +88,43 @@ pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
         Ok(Line { id, agent, state, first, at })
     })
     .collect()
+}
+
+/// 它收到的第一条消息；还没有就是空的。
+pub fn first_mail(tx: &Transaction, id: SessionId) -> Result<String> {
+    let first = "SELECT coalesce(
+        (SELECT body ->> '$.text' FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
+        (SELECT mail ->> '$.text' FROM mail WHERE session_id = ?1 ORDER BY id LIMIT 1), '')";
+    Ok(tx.query_row(first, [id.to_string()], |r| r.get(0))?)
+}
+
+/// 最近一次运行里收下过用户亲手发的消息。
+pub fn asked_by_user(tx: &Transaction, id: SessionId) -> Result<bool> {
+    let asked = "SELECT EXISTS (
+        SELECT 1 FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' AND body ->> '$.source.kind' = 'user'
+          AND id > (SELECT id FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'context' ORDER BY id DESC LIMIT 1))";
+    Ok(tx.query_row(asked, [id.to_string()], |r| r.get(0))?)
+}
+
+/// 最近的一条回复。
+pub fn last_reply(tx: &Transaction, id: SessionId) -> Result<Option<Body>> {
+    let last = "SELECT body FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'reply' ORDER BY id DESC LIMIT 1";
+    let body = tx.query_row(last, [id.to_string()], |r| r.get::<_, String>(0)).optional()?;
+    body.map(|body| json(&body)).transpose()
+}
+
+/// 最近一次存下东西，Unix 毫秒。
+pub fn last_active(tx: &Transaction, id: SessionId) -> Result<i64> {
+    let last = "SELECT max(created_at,
+        coalesce((SELECT created_at FROM entry WHERE session_id = ?1 ORDER BY id DESC LIMIT 1), 0),
+        coalesce((SELECT created_at FROM mail WHERE session_id = ?1 ORDER BY id DESC LIMIT 1), 0))
+      FROM session WHERE id = ?1";
+    Ok(tx.query_row(last, [id.to_string()], |r| r.get(0))?)
+}
+
+pub fn of_agent(tx: &Transaction, agent: AgentId) -> Result<Vec<SessionId>> {
+    let mut stmt = tx.prepare("SELECT id FROM session WHERE agent = ?1")?;
+    stmt.query_map([agent.to_string()], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
 }
 
 /// 有会话还有事要做，或者有命令没收尾。

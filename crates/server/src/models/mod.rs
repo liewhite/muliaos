@@ -378,6 +378,11 @@ impl Models {
         })))
     }
 
+    /// 照 [`Settings::proxy`] 出站的连接，别的领域要出站也用它。
+    pub fn http(&self) -> &reqwest::Client {
+        &self.0.http
+    }
+
     pub fn default_model(&self) -> &ModelRef {
         &self.0.default
     }

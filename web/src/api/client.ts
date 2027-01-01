@@ -1,5 +1,6 @@
 import type {
   Created,
+  Device,
   IssueAction,
   IssueCreated,
   IssueDetail,
@@ -7,7 +8,10 @@ import type {
   NewIssue,
   NewSession,
   NewTrigger,
+  Notice,
   Overview,
+  PushKey,
+  ReadNotices,
   Say,
   Trigger,
   TriggerAction,
@@ -23,8 +27,11 @@ export class ApiError extends Error {
   }
 }
 
+/** 浏览器这边做不成，message 是给人看的。 */
+export class Unable extends Error {}
+
 /** 给人看的原因。 */
-export const reason = (e: unknown) => (e instanceof ApiError ? e.message : '连不上服务端')
+export const reason = (e: unknown) => (e instanceof ApiError || e instanceof Unable ? e.message : '连不上服务端')
 
 async function ask(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
   const response = await fetch(`/api/${path}`, {
@@ -64,5 +71,10 @@ export const actOnIssue = (id: number, action: IssueAction) => ask('POST', `issu
 export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
 export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
 export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
+export const notices = () => json<Notice[]>(ask('GET', 'notices'))
+export const readNotices = (which: ReadNotices) => ask('POST', 'notices/read', which)
+export const pushKey = () => json<PushKey>(ask('GET', 'push/key'))
+export const registerDevice = (device: Device) => ask('POST', 'push/devices', device)
+export const testPush = () => ask('POST', 'push/test')
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

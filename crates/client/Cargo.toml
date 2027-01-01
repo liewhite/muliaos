@@ -25,12 +25,14 @@ uuid.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+base64.workspace = true
 jiff = "1"
 axum = "0.8"
 muliao-server = { path = "../server" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { workspace = true, features = ["io-util"] }
+web-push-native = { version = "0.6.0", default-features = false }
 
 [lints]
 workspace = true
