@@ -141,6 +141,11 @@ pub fn path_of(path: &Path) -> Result<String> {
     Ok(path.to_str().with_context(|| format!("{} is not UTF-8", path.display()))?.into())
 }
 
+/// 原来记忆、skill 就是文件，禁了这个工具也就改不了它们；新系统里有专门的工具，要一起禁，不然权限就变宽了。
+const WRITES: &str = "use:tool:write_file";
+const ALSO_WRITE: [&str; 4] =
+    ["use:tool:resource_write", "use:tool:resource_edit", "use:tool:resource_delete", "use:tool:save_attachment"];
+
 /// 两边的写法和工具名都一样，只是新系统没有 `path` 这一种：改文件的权限不再归平台管。
 fn rules(grants: &Grants, whose: &str, report: &mut Report) -> Result<Rules> {
     let mut convert = |kind: &str, rules: &[String]| -> Result<Vec<Rule>> {
@@ -154,7 +159,11 @@ fn rules(grants: &Grants, whose: &str, report: &mut Report) -> Result<Rules> {
         }
         Ok(kept)
     };
-    Ok(Rules { allow: convert("允许", &grants.allow)?, deny: convert("禁止", &grants.deny)? })
+    let mut deny = grants.deny.clone();
+    if deny.iter().any(|rule| rule == WRITES) {
+        deny.extend(ALSO_WRITE.map(String::from));
+    }
+    Ok(Rules { allow: convert("允许", &grants.allow)?, deny: convert("禁止", &deny)? })
 }
 
 // ---- 资源 ----

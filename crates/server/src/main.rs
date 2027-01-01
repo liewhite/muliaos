@@ -86,12 +86,13 @@ async fn main() -> Result<()> {
             let config = load(config)?;
             let import::Done { report, token } =
                 import::import(&config, Path::new(home), client.parse()?, &renamed(providers)?)?;
+            // 只在这时看得到，先说
+            if let Some(token) = token {
+                println!("client {client}\ntoken = \"{token}\"\n");
+            }
             print!("{report}");
             let beside = config.data_dir.parent().context("data_dir is the root")?.join("import-report.md");
             std::fs::write(&beside, report).with_context(|| format!("write {}", beside.display()))?;
-            if let Some(token) = token {
-                println!("\nclient {client}\ntoken = \"{token}\"");
-            }
             Ok(())
         }
         _ => bail!(USAGE),

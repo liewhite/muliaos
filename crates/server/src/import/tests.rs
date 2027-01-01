@@ -73,7 +73,7 @@ fn old_home(home: &Path) {
     write(&home.join("config.toml"), "[general]\ndata_dir = \"/old/data\"\n[other]\nx = 1\n");
     let assets = home.join("assets");
     let access = "[roles.r]\ndescription = \"d\"\nallow = [\"use:skill:s\", \"write:path:~/x\"]\n
-        [agents.aaaaaaaaaaaa]\nroles = [\"r\"]\ndeny = [\"use:tool:trigger_*\"]\n";
+        [agents.aaaaaaaaaaaa]\nroles = [\"r\"]\ndeny = [\"use:tool:trigger_*\", \"use:tool:write_file\"]\n";
     write(&assets.join("platform/access.toml"), access);
     write(&assets.join("platform/memory/global.md"), "大家都知道\n");
     write(&assets.join("platform/skills/s/SKILL.md"), "---\ndescription: 干活\napproval: [run.sh]\n---\n");
@@ -132,7 +132,7 @@ async fn moves_everything_and_starts_nothing() {
         let agent = agents::get(tx, a)?;
         assert_eq!(agents::default_agent(tx)?, Some(a));
         assert_eq!(agent.config.workspace.path, "/old/data/workspaces/aaaaaaaaaaaa");
-        assert_eq!((agent.config.roles.len(), agent.config.rules.deny.len()), (1, 1));
+        assert_eq!((agent.config.roles.len(), agent.config.rules.deny.len()), (1, 6));
         assert!(agents::all(tx)?[1].archived);
         assert_eq!(agent.config.model, None, "its provider is gone: uses the default");
         let models = rows(tx, "SELECT model FROM session ORDER BY id", |r| r.get::<_, Option<String>>(0))?;
