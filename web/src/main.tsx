@@ -4,6 +4,8 @@ import * as api from './api/client'
 import type { Line } from './api/types'
 import { Board } from './board'
 import { useFeed } from './feed'
+import { Manage } from './manage'
+import { Menu } from './manage/menu'
 import { New } from './new'
 import { type Route, useRoute } from './route'
 import { Session } from './session'
@@ -77,9 +79,7 @@ function Main({ signedOut }: { signedOut: () => void }) {
         <Tab to={{ page: 'issues' }} active={tab === 'board'}>
           看板
         </Tab>
-        <Tab to={{ page: 'triggers' }} active={tab === 'triggers'}>
-          触发器
-        </Tab>
+        <Menu active={tab === 'triggers' || tab === 'manage'} />
         <button type="button" onClick={leave} className="button button--ghost button--sm ml-auto">
           退出登录
         </button>
@@ -94,11 +94,12 @@ function Main({ signedOut }: { signedOut: () => void }) {
       )}
       {tab === 'board' && <Board route={route} overview={overview} changes={changes} />}
       {tab === 'triggers' && <Triggers route={route} overview={overview} changes={changes} />}
+      {route.page === 'manage' && <Manage at={route.at} overview={overview} changes={changes} />}
     </div>
   )
 }
 
-const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
+const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'manage'> = {
   home: 'sessions',
   new: 'sessions',
   session: 'sessions',
@@ -109,6 +110,7 @@ const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
   triggers: 'triggers',
   newTrigger: 'triggers',
   trigger: 'triggers',
+  manage: 'manage',
 }
 
 function Tab({ to, active, children }: { to: Route; active: boolean; children: string }) {

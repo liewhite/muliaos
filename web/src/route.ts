@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from 'react'
+import * as manage from './manage/place'
 
 export type Route =
   | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' }
   | { page: 'session' | 'trigger'; id: string }
   | { page: 'issue'; id: number }
+  | { page: 'manage'; at: manage.Place }
 
 const PLAIN = {
   home: '/',
@@ -17,6 +19,7 @@ const PLAIN = {
 
 export function parse(path: string): Route {
   for (const page of Object.keys(PLAIN) as (keyof typeof PLAIN)[]) if (PLAIN[page] === path) return { page }
+  if (path.startsWith('/manage/')) return { page: 'manage', at: manage.parse(path.slice('/manage/'.length)) }
   const [, kind, id] = /^\/(s|triggers)\/([0-9a-f-]{36})$/.exec(path) ?? []
   if (id !== undefined) return { page: kind === 's' ? 'session' : 'trigger', id }
   const issue = /^\/issues\/(\d{1,15})$/.exec(path)?.[1]
@@ -31,6 +34,8 @@ export function url(route: Route): string {
       return `/issues/${route.id}`
     case 'trigger':
       return `/triggers/${route.id}`
+    case 'manage':
+      return `/manage/${manage.path(route.at)}`
     default:
       return PLAIN[route.page]
   }
