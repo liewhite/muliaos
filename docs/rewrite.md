@@ -174,6 +174,7 @@ muliao-server key                                                   # 生成 [va
 muliao-server client add config.toml <客户端名>
 muliao-server agent add config.toml agent.toml                      # name、description、client、workspace、roles = ["admin"] 等
 muliao-server secret set config.toml NAME <shell|scripts> <说明>     # 值从标准输入读
+muliao-server session add config.toml <agent> <要它做的事>             # 服务端下次启动时开始做，部署后验收用
 ```
 
 ### secret 怎么锁、怎么用
@@ -244,7 +245,7 @@ muliao-server secret set config.toml NAME <shell|scripts> <说明>     # 值从�
 - agent 交给用户（指派给用户且没结束）必须写明要他做什么。通过、打回、开始、换会话、删除只有用户能做。
 - 删除 agent：它名下的 issue 没了 owner 和指派，时间线留着，名字后面标「已删除」。
 
-还没做：issue 上的图片和附件；搜索；会话里显示它在做哪个 issue。
+还没做：搜索；会话里显示它在做哪个 issue。
 
 ## 触发器
 
@@ -393,7 +394,7 @@ muliao-server import --check <新的 config.toml>
 
 - 新的 `data_dir` 里不能已有 agent；整个库是一个事务，失败了把 `data_dir` 删掉重来。上传的文件复制并核对 sha256，工作目录里的文件不搬。
 - 新配置的 `[vault] key` 必须是旧的 `vault.key`：密文原样搬。
-- 库里没有 `--client` 这个客户端时会建一个，新 token 打印在最后，要写进那台机器的 `~/.muliao-client/config.toml`。
+- 库里没有 `--client` 这个客户端时会建一个，新 token 打印在最前面，要写进那台机器的 `~/.muliao-client/config.toml`。
 - 报告写在 `data_dir` 旁边的 `import-report.md`：每种东西搬前搬后的数目、没搬的和原因、不再指定的模型、原来启用着的触发器。
 - `--provider` 给服务商换名，只换以后还要用的（agent 和会话的模型），回复和用量照原名记；换了名还不在配置里的就不再指定，agent 用默认的，会话用 agent 的。
 - `--check` 读出每个会话、照新代码生成一次模型请求并核对格式，再用主密钥解开每个 secret；不联网。
@@ -402,6 +403,7 @@ muliao-server import --check <新的 config.toml>
 - 旧的思考只留有文字的，签名不留（签名认的是旧系统发的请求）；压缩点挪到它留着的第一条之前，与新系统的写法一致。
 - 新建 issue 时带的附件，另记成一条没有文字的评论；「打回」「审核通过」「开始」记成用户的评论。
 - 不搬的：推送设备（要重新登录订阅）、脚本的长期批准（指纹算法换了）、委派和后台任务的记录（结果都在时间线里）、`write:path:` 规则（新系统没有对应的）。
+- 禁了 `write_file` 的，`resource_write`、`resource_edit`、`resource_delete`、`save_attachment` 也一起禁：原来记忆和 skill 就是文件，不补上权限会变宽。
 
 ## 代码约定
 
