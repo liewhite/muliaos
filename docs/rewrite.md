@@ -424,4 +424,5 @@ muliao-server import --check <新的 config.toml>
 - [x] 对外接口和对话页（其余页面随各块功能做）
 - [x] 管理页面：agent、角色、AI 资源、工作目录、agent 的页面、客户端
 - [x] 数据迁移的程序
-- [ ] 上线、打包；删除 Scala 版
+- [x] 上线（单机 k3s + MacBook 客户端），旧数据已搬
+- [ ] 删除 Scala 版和搬数据的代码
