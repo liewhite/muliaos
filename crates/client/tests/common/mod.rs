@@ -96,7 +96,8 @@ impl Server {
             let db = config.migrate_db(&lock).unwrap();
             let vault = Vault::open(db.clone(), config.vault).await.unwrap();
             let execution = Execution::start(db.clone(), secrets(&vault)).await.unwrap();
-            let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone).unwrap();
+            let mut platform =
+                Platform::new(&db, &vault, config.models, config.sessions, config.timezone, config.web_tools).unwrap();
             platform.start(&execution).await.unwrap();
             let web = Web::new(db.clone(), &platform, config.web).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -202,6 +203,9 @@ fn config(data: &Path, listen: SocketAddr, models: SocketAddr) -> Config {
         protocol = "anthropic"
         base_url = "http://{models}"
         api_key = "key"
+        [web_tools]
+        api_key = "web key"
+        base_url = "http://{models}/web"
         "#,
         data.display()
     );

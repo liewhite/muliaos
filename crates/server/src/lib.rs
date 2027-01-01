@@ -14,6 +14,7 @@ pub mod tools;
 pub mod triggers;
 pub mod vault;
 pub mod web;
+pub mod web_tools;
 mod workspace;
 
 use std::fs::{self, File, TryLockError};
@@ -37,6 +38,8 @@ pub struct Config {
     pub web: web::Settings,
     #[serde(default)]
     pub sessions: sessions::Settings,
+    /// 有它才有网页搜索和抓取
+    pub web_tools: Option<web_tools::Settings>,
     /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
     #[serde(default)]
     pub timezone: Timezone,
@@ -129,6 +132,7 @@ impl Platform {
         models: models::Settings,
         settings: sessions::Settings,
         Timezone(timezone): Timezone,
+        web_tools: Option<web_tools::Settings>,
     ) -> Result<Self> {
         // cron 的库按名字认时区
         ensure!(timezone.iana_name().is_some(), "this machine's time zone has no name; set `timezone` in the config");
@@ -140,7 +144,8 @@ impl Platform {
             .into_iter()
             .chain(library::tools::all(db, vault))
             .chain(board::tools::all(&board))
-            .chain(triggers::tools::all(&triggers));
+            .chain(triggers::tools::all(&triggers))
+            .chain(web_tools.map(web_tools::all).transpose()?.unwrap_or_default());
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
         Ok(Self { sessions, board, triggers, roster, models, tools })
     }
