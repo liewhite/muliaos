@@ -246,7 +246,7 @@ fn what_makes_no_sense_is_refused_and_changes_nothing() {
     let (agent, session) = (w.agent, w.open("闲着"));
     let hand = move |board: &Board, tx: &Transaction| {
         let patch = Patch { status: Some(Status::InReview), ..Patch::default() };
-        board.update(tx, &Actor::Agent { agent, session }, a, patch, None)
+        board.update(tx, &Actor::Agent { agent, session: Some(session) }, a, patch, None)
     };
     assert!(w.board(hand).unwrap_err().contains("写明"));
 }
@@ -295,7 +295,7 @@ fn the_owner_answers_for_a_departed_agent() {
     until("it is asked", || w.mails(session).len() == 2);
     w.rest(session);
     let patch = Patch { status: Some(Status::InReview), assignee: Some(Some(Assignee::User)), ..Patch::default() };
-    let hander = Actor::Agent { agent: temp, session };
+    let hander = Actor::Agent { agent: temp, session: Some(session) };
     w.board(move |board, tx| board.update(tx, &hander, id, patch, Some("请看".into()))).unwrap();
     w.rest(w.open_with(w.add("管家", json!({ "roles": ["admin"] })), "删掉它"));
     w.comment(id, "不错");

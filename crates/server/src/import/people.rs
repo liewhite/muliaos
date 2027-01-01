@@ -14,6 +14,7 @@ use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
 use crate::execution::ClientId;
 use crate::library::{self, Spot};
 use crate::mcp::{self, Server, Transport};
+use crate::signing::Identity;
 
 /// 旧系统里的一个 agent，从名册读出来的。
 struct Row {
@@ -78,7 +79,10 @@ pub fn import(old: &Old, tx: &Transaction, client: ClientId, models: &Models, re
         let grants = access.agents.get(&row.id).unwrap_or(&none);
         let config = Config {
             description,
-            model: model.map(|m| models.used(&m, &format!("agent {}", row.name), report)).transpose()?,
+            model: match model {
+                Some(m) => models.usable(&m, &format!("agent {}", row.name), report)?,
+                None => None,
+            },
             team: group.filter(|g| !g.trim().is_empty()),
             workspace: Workspace { client, path: path_of(&old.workspaces.join(&row.id))? },
             roles: grants.roles.clone(),
@@ -229,6 +233,10 @@ fn secret(tx: &Transaction, name: &str, owner: Option<AgentId>, file: SecretFile
         (None, None, Some(value)) => ("plain", value),
         _ => bail!("secret {name} must be stored in exactly one way"),
     };
+    if let (Some(algorithm), Some(address)) = (&keypair, &address) {
+        let parsed = algorithm.parse().and_then(|algorithm| Identity::parse(algorithm, address));
+        parsed.map_err(|why| anyhow!("secret {name}: {why}"))?;
+    }
     tx.execute(
         "INSERT INTO secret (name, owner, description, usage, lock, sealed, algorithm, address)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

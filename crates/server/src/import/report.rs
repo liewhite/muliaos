@@ -22,7 +22,7 @@ impl Section {
             Self::Skipped => "没有搬",
             Self::Changed => "换了写法",
             Self::Rules => "没有对应写法、去掉的权限规则",
-            Self::Models => "新配置里没有它的服务商的模型（照原名留着，用到时会报错；补上服务商或改 agent 的模型）",
+            Self::Models => "新配置里没有它的服务商、不再指定的模型（agent 改用默认的，会话改用 agent 的）",
             Self::Enabled => "原来启用着、现在停用的触发器",
             Self::Stopped => "搬的时候还没做完、停在原处的会话",
         }

@@ -176,7 +176,7 @@ pub fn set_stopping(tx: &Transaction, id: SessionId, stopping: bool) -> Result<(
 pub fn asks(tx: &Transaction, id: Option<SessionId>) -> Result<Vec<Asked>> {
     let mut stmt = tx.prepare(
         "SELECT entry.session_id, entry_id, position, progress, entry.created_at, agent
-         FROM tool_call JOIN entry ON entry.id = entry_id JOIN session ON session.id = entry.session_id
+         FROM tool_call CROSS JOIN entry ON entry.id = entry_id JOIN session ON session.id = entry.session_id
          WHERE open = 2 AND (?1 IS NULL OR entry.session_id = ?1) ORDER BY entry_id, position",
     )?;
     let rows = stmt.query_map([id.map(|id| id.to_string())], |r| {
@@ -235,7 +235,7 @@ pub fn first_mail(tx: &Transaction, id: SessionId) -> Result<String> {
 const BUSY: &str = "(stopping OR state = 'running'
    OR (state = 'idle' AND (compact OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)))
    OR EXISTS (SELECT 1 FROM wait WHERE session_id = session.id)
-   OR EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open))";
+   OR EXISTS (SELECT 1 FROM tool_call CROSS JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open))";
 
 pub fn is_busy(tx: &Transaction, id: SessionId) -> Result<bool> {
     let busy = format!("SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1 AND {BUSY})");
@@ -284,10 +284,10 @@ pub struct Situation {
 
 pub fn situation(tx: &Transaction, id: SessionId) -> Result<Situation> {
     let (_, _, state) = head(tx, id)?;
-    // 没做完的调用只会有几个，从它们找起
+    // 没做完的调用只会有几个，从它们找起：CROSS JOIN 就是让 SQLite 照写的先后查，不从会话的全部条目找起
     Ok(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE open AND open = 1 AND session_id = ?1),
-                EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE open = 2 AND session_id = ?1),
+        "SELECT EXISTS (SELECT 1 FROM tool_call CROSS JOIN entry ON entry.id = entry_id WHERE open AND open = 1 AND session_id = ?1),
+                EXISTS (SELECT 1 FROM tool_call CROSS JOIN entry ON entry.id = entry_id WHERE open = 2 AND session_id = ?1),
                 EXISTS (SELECT 1 FROM mail WHERE session_id = ?1),
                 compact, stopping
          FROM session WHERE id = ?1",

@@ -328,20 +328,10 @@ pub struct SecretFile {
     pub description: String,
     pub usage: Option<String>,
     pub ciphertext: Option<String>,
-    pub passkey: Option<PasskeyBox>,
+    pub passkey: Option<crate::vault::PasskeyBox>,
     pub value: Option<String>,
     pub keypair: Option<String>,
     pub address: Option<String>,
-}
-
-/// 用户的 passkey 锁着的值；新系统存成同样的 JSON。
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PasskeyBox {
-    pub rp: String,
-    pub credential: String,
-    pub iv: String,
-    pub ciphertext: String,
 }
 
 #[derive(Deserialize)]

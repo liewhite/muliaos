@@ -16,7 +16,7 @@ const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
        muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin
-       muliao-server import <config.toml> <old home> --client <client id>            moves the old system's data into an empty data_dir
+       muliao-server import <config.toml> <old home> --client <client id> [--provider <old>=<new>]...   moves the old system's data into an empty data_dir
        muliao-server import --check <config.toml>             checks the moved data, sends nothing";
 
 /// 留最近几份备份。
@@ -82,9 +82,10 @@ async fn main() -> Result<()> {
             print!("{}", import::check(Path::new(config)).await?);
             Ok(())
         }
-        ["import", config, home, "--client", client] => {
+        ["import", config, home, "--client", client, providers @ ..] => {
             let config = load(config)?;
-            let import::Done { report, token } = import::import(&config, Path::new(home), client.parse()?)?;
+            let import::Done { report, token } =
+                import::import(&config, Path::new(home), client.parse()?, &renamed(providers)?)?;
             print!("{report}");
             let beside = config.data_dir.parent().context("data_dir is the root")?.join("import-report.md");
             std::fs::write(&beside, report).with_context(|| format!("write {}", beside.display()))?;
@@ -95,6 +96,15 @@ async fn main() -> Result<()> {
         }
         _ => bail!(USAGE),
     }
+}
+
+/// `--provider 旧名=新名`，可以有几个。
+fn renamed(args: &[&str]) -> Result<Vec<import::Renamed>> {
+    let pairs = args.chunks(2).map(|pair| match pair {
+        ["--provider", renamed] => renamed.parse(),
+        _ => bail!(USAGE),
+    });
+    pairs.collect()
 }
 
 fn load(path: &str) -> Result<Config> {

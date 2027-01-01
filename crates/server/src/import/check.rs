@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Transaction;
 use serde_json::Value;
 
-use crate::models::{Protocol, written};
+use crate::models::{ModelRef, Protocol, written};
 use crate::sessions::import as sessions;
 use crate::tools::Tool;
 use crate::{Config, Platform, vault};
@@ -26,10 +26,15 @@ pub async fn check(path: &Path) -> Result<String> {
             move |tx| unlock(tx, &key)
         })
         .await?;
+    let providers: HashSet<String> = config.models.providers.into_keys().collect();
     let report = db.read(move |tx| {
         sound(tx)?;
         still(tx)?;
-        Ok(format!("the database is sound; nothing is running\n{}", rehearse(tx, &tools)?))
+        reachable(tx, &providers)?;
+        Ok(format!(
+            "the database is sound; nothing is running; every agent and session has a configured model\n{}",
+            rehearse(tx, &tools)?
+        ))
     });
     Ok(format!("{}{opened}", report.await?))
 }
@@ -53,6 +58,17 @@ fn still(tx: &Transaction) -> Result<()> {
         ("undelivered pushes", "SELECT 1 FROM push_delivery"),
     ] {
         ensure!(!tx.prepare(query)?.exists([])?, "there are {what}");
+    }
+    Ok(())
+}
+
+/// 以后要拿来发请求的模型，服务商都在配置里。历史里的（回复、用量）照原名，不看。
+fn reachable(tx: &Transaction, providers: &HashSet<String>) -> Result<()> {
+    let query =
+        "SELECT model FROM agent WHERE model IS NOT NULL UNION SELECT model FROM session WHERE model IS NOT NULL";
+    for name in super::rows(tx, query, |r| r.get::<_, String>(0))? {
+        let model: ModelRef = name.parse().map_err(anyhow::Error::msg)?;
+        ensure!(providers.contains(&model.provider), "the provider of {model} is not in the config");
     }
     Ok(())
 }
@@ -126,7 +142,7 @@ fn openai(body: &Value) -> Result<(), String> {
             _ => match &item["content"] {
                 Value::String(text) => !text.is_empty(),
                 Value::Array(parts) => !parts.is_empty(),
-                _ => false,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
             },
         };
         if !fine {
@@ -144,8 +160,44 @@ fn key(path: &Path) -> Result<fernet::Fernet> {
 }
 
 fn unlock(tx: &Transaction, key: &fernet::Fernet) -> Result<String> {
+    // 每一个都读得出来，包括 passkey 锁着的
+    let all = vault::list(tx)?.len();
     let sealed = super::rows(tx, "SELECT sealed FROM secret WHERE lock = 'server'", |r| r.get::<_, String>(0))?;
     let opened = sealed.iter().filter(|sealed| key.decrypt(sealed).is_ok()).count();
     ensure!(opened == sealed.len(), "vault.key opens only {opened} of {} secrets", sealed.len());
-    Ok(format!("vault.key opens all {opened} secrets locked by the server\n"))
+    Ok(format!("vault.key opens all {opened} secrets locked by the server, {all} in total\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn sees_what_a_provider_would_refuse() {
+        let user = |content: Value| json!({ "role": "user", "content": content });
+        let call = |id: &str| json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": "x", "input": {} }] });
+        let result = |id: &str| user(json!([{ "type": "tool_result", "tool_use_id": id, "content": "" }]));
+        let hello = || user(json!([{ "type": "text", "text": "x" }]));
+        let check = |messages: Vec<Value>| anthropic(&json!({ "messages": messages }));
+        assert_eq!(check(vec![hello(), call("a"), result("a")]), Ok(()));
+        for wrong in [
+            vec![call("a"), result("a")],
+            vec![hello(), call("a")],
+            vec![hello(), call("a"), result("b")],
+            vec![hello(), call("a"), hello()],
+            vec![hello(), call("a"), result("a"), call("a"), result("a")],
+            vec![hello(), call("a:b"), result("a:b")],
+            vec![user(json!([]))],
+            vec![user(json!([{ "type": "text", "text": " " }]))],
+        ] {
+            assert!(check(wrong.clone()).is_err(), "{wrong:?}");
+        }
+        let call = json!({ "type": "function_call", "call_id": "a", "name": "x" });
+        let output = json!({ "type": "function_call_output", "call_id": "a" });
+        assert_eq!(openai(&json!({ "input": [call, output] })), Ok(()));
+        assert!(openai(&json!({ "input": [output, call] })).is_err());
+        assert!(openai(&json!({ "input": [call] })).is_err());
+    }
 }

@@ -59,9 +59,13 @@ fn sessions(old: &Old, tx: &Transaction, present: &Present, models: &Models, rep
     let mut sessions = Sessions::new();
     for (id, agent, _, _, _, model, created_at, active_at) in &all {
         let agent = *present.get(agent).with_context(|| format!("session {id} has no agent"))?;
-        let model = model.as_ref().map(|m| models.used(m, "会话", report)).transpose()?;
+        // 以前的回复是哪个写的照原名记
+        let spoken = model.as_ref().map_or_else(|| Ok(models.default.clone()), |m| models.named(m))?;
+        let model = match model {
+            Some(m) => models.usable(m, "会话", report)?,
+            None => None,
+        };
         let new: SessionId = uuid(id)?.parse()?;
-        let spoken = model.clone().unwrap_or_else(|| models.default.clone());
         sessions::session(tx, &Past { id: new, agent, model, created_at: *created_at, active_at: *active_at })?;
         sessions.insert(id.clone(), (new, spoken));
     }
@@ -229,7 +233,13 @@ impl Converter<'_> {
         }
         let text = texts.join("\n");
         let shared = match tool {
-            "share_file" if !is_error => self.uploads.shared(&text).into_iter().collect(),
+            "share_file" if !is_error => {
+                let file = self.uploads.shared(&text);
+                if file.is_none() {
+                    self.report.note(Section::Skipped, "share_file 发出的文件：结果里没写是哪个，或已经没有记录");
+                }
+                file.into_iter().collect()
+            }
             _ => Vec::new(),
         };
         Ok(Output { text, is_error, pictures, shared })

@@ -11,6 +11,7 @@ use super::report::{Report, Section};
 use super::{Uploads, rows};
 use crate::agents::AgentId;
 use crate::board::{self, Activity, Actor, Assignee, Event, Issue, IssueId, Worker};
+use crate::files::File;
 use crate::sessions::SessionId;
 
 pub fn import(old: &Old, tx: &Transaction, present: &Present, uploads: &Uploads, report: &mut Report) -> Result<()> {
@@ -20,14 +21,6 @@ pub fn import(old: &Old, tx: &Transaction, present: &Present, uploads: &Uploads,
     for (issue, up) in rows(&old.db, links, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
         upstream.entry(issue).or_default().push(up.into());
     }
-    // 建的时候带的附件算描述的
-    let mut attached = HashMap::<i64, Vec<String>>::new();
-    for OldEvent { issue, what, .. } in &events {
-        if let old::Activity::Created { files } = what {
-            attached.entry(*issue).or_default().extend(files.iter().cloned());
-        }
-    }
-
     type Row = (i64, String, String, String, String, Option<String>, Option<String>, i64, i64);
     let query = "SELECT id, title, description, status, priority, owner_id, assignee, created_at, updated_at
                  FROM issue ORDER BY id";
@@ -36,8 +29,6 @@ pub fn import(old: &Old, tx: &Transaction, present: &Present, uploads: &Uploads,
         Ok((id, title, description, status, priority, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
     })?;
     for (id, title, description, status, priority, owner, assignee, created_at, updated_at) in all {
-        let files = attached.remove(&id).unwrap_or_default();
-        let description = with_files(description, &files, uploads, report);
         // 删掉了的 agent 不再负责什么，和在新系统里删它一样
         let mut here = |agent: &str, what: &str| {
             let found = present.get(agent).copied();
@@ -70,10 +61,14 @@ pub fn import(old: &Old, tx: &Transaction, present: &Present, uploads: &Uploads,
     board::restore_last_id(tx, last)?;
 
     let workers = session_agents(old)?;
+    // 时间线按编号排，中间多出几条，所以重新编
+    let mut id = 0;
     for event in events {
-        let (id, issue) = (event.id, event.issue);
-        let new = convert(event, &workers, uploads, report).with_context(|| format!("issue event {id}"))?;
-        board::restore_event(tx, issue.into(), &new)?;
+        let (was, issue) = (event.id, event.issue);
+        for new in convert(event, &workers, uploads, report).with_context(|| format!("issue event {was}"))? {
+            id += 1;
+            board::restore_event(tx, issue.into(), &Event { id, ..new })?;
+        }
     }
     handlers(old, tx, report)
 }
@@ -111,27 +106,36 @@ fn agent_id(id: &str) -> Result<AgentId> {
     Ok(uuid(id)?.parse()?)
 }
 
+/// 新建时带了附件的变成两条：新系统只有评论能带。
 fn convert(
     OldEvent { id, at, actor, session, what, .. }: OldEvent,
     workers: &HashMap<String, AgentId>,
     uploads: &Uploads,
     report: &mut Report,
-) -> Result<Event> {
+) -> Result<Vec<Event>> {
+    let comment = |text: String| Activity::Commented { text, files: Vec::new() };
+    let mut attached = None;
     let assignee = |who: Option<String>| -> Result<Option<Assignee>> {
         who.map(|who| if who == USER { Ok(Assignee::User) } else { agent_id(&who).map(Assignee::Agent) }).transpose()
     };
     let agent = |id: Option<String>| id.map(|id| agent_id(&id)).transpose();
     let ids = |ids: Vec<i64>| ids.into_iter().map(IssueId::from).collect();
     let what = match what {
-        old::Activity::Created { .. } => Activity::Created,
+        old::Activity::Created { files } => {
+            if !files.is_empty() {
+                let files = attachments(&files, uploads, report);
+                attached = Some(Activity::Commented { text: String::new(), files });
+            }
+            Activity::Created
+        }
         old::Activity::Commented { text, files } => {
-            Activity::Commented { text: with_files(text, &files, uploads, report) }
+            Activity::Commented { text, files: attachments(&files, uploads, report) }
         }
         old::Activity::HandedOver { note } => Activity::HandedOver { text: note },
         // 新系统不另记这三件事，写成评论；改了什么后面照样有
-        old::Activity::SentBack { reason } => Activity::Commented { text: format!("打回：{reason}") },
-        old::Activity::Approved {} => Activity::Commented { text: "审核通过".into() },
-        old::Activity::Started {} => Activity::Commented { text: "点了开始".into() },
+        old::Activity::SentBack { reason } => comment(format!("打回：{reason}")),
+        old::Activity::Approved {} => comment("审核通过".into()),
+        old::Activity::Started {} => comment("点了开始".into()),
         old::Activity::Stopped {} => Activity::Stopped,
         old::Activity::TitleChanged { from, to } => Activity::Retitled { from, to },
         old::Activity::DescriptionChanged {} => Activity::Redescribed,
@@ -147,7 +151,7 @@ fn convert(
         old::Activity::SessionFailed { error } => {
             match session.as_ref().and_then(|s| workers.get(s).copied()).or_else(|| agent_id(&actor).ok()) {
                 Some(agent) => Activity::SessionFailed { agent, error },
-                None => Activity::Commented { text: format!("处理它的会话失败停下了：{error}") },
+                None => comment(format!("处理它的会话失败停下了：{error}")),
             }
         }
         old::Activity::SessionReplaced { agent, replaced } => {
@@ -165,26 +169,15 @@ fn convert(
             Actor::Agent { agent: agent_id(agent)?, session }
         }
     };
-    Ok(Event { id, at, actor, what })
+    Ok([Some(what), attached].into_iter().flatten().map(|what| Event { id, at, actor: actor.clone(), what }).collect())
 }
 
-/// 新系统的描述和评论没有附件：在末尾写上链接。
-fn with_files(mut text: String, files: &[String], uploads: &Uploads, report: &mut Report) -> String {
-    let links: Vec<_> = files
-        .iter()
-        .filter_map(|id| {
-            let file = uploads.get(id);
-            match file {
-                Some(_) => report.note(Section::Changed, "issue 描述和评论的附件：写成末尾的链接"),
-                None => report.note(Section::Skipped, "issue 描述和评论的附件：旧系统里已经没有记录"),
-            }
-            file.map(|file| format!("[{}]({})", file.name.replace(['[', ']'], " "), super::address(&file)))
-        })
-        .collect();
-    if !links.is_empty() {
-        text = format!("{}\n\n附件：{}", text.trim_end(), links.join("、"));
+fn attachments(files: &[String], uploads: &Uploads, report: &mut Report) -> Vec<File> {
+    let found: Vec<_> = files.iter().filter_map(|id| uploads.get(id)).collect();
+    for _ in found.len()..files.len() {
+        report.note(Section::Skipped, "issue 动态的附件：旧系统里已经没有记录");
     }
-    text
+    found
 }
 
 /// 哪个会话处理哪个 issue，包括换下的。

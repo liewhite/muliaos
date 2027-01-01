@@ -14,6 +14,7 @@ mod work;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
 use muliao_protocol::Sha256;
@@ -38,14 +39,32 @@ pub struct Done {
     pub token: Option<String>,
 }
 
+/// 旧系统的服务商在新配置里叫什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    old: String,
+    new: String,
+}
+
+impl FromStr for Renamed {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        match text.split_once('=') {
+            Some((old, new)) if !old.is_empty() && !new.is_empty() => Ok(Self { old: old.into(), new: new.into() }),
+            _ => bail!("write a provider as <old name>=<new name>, not {text}"),
+        }
+    }
+}
+
 /// `home`：旧系统的目录。`client`：那些工作目录所在的客户端。新的数据目录里不能已经有 agent。
-pub fn import(config: &Config, home: &Path, client: ClientId) -> Result<Done> {
+pub fn import(config: &Config, home: &Path, client: ClientId, providers: &[Renamed]) -> Result<Done> {
+    let models = Models::new(config, providers)?;
     let Some(_lock) = config.lock()? else { bail!("a muliao-server is using {}", config.data_dir.display()) };
     let old = Old::open(home)?;
     let (files, mut report) = (config.open_files()?, Report::default());
     copy_files(&home.join("data/files"), &files)?;
     let uploads = Uploads::read(&old, files)?;
-    let models = Models::new(config);
     let Timezone(timezone) = &config.timezone;
     let token = db::fill(&config.db_path(), &SCHEMAS, |tx| {
         ensure!(agents::all(tx)?.is_empty(), "{} already has agents", config.data_dir.display());
@@ -100,7 +119,7 @@ const COUNTS: [(&str, &str, &str); 27] = [
     ("失败的运行", "SELECT count(*) FROM run WHERE state = 'failed'", "SELECT count(*) FROM failure"),
     ("委派记录（新系统不另存，在会话里看）", "SELECT count(*) FROM delegation", "SELECT 0"),
     ("后台任务记录（新系统不另存，在会话里看）", "SELECT count(*) FROM job", "SELECT 0"),
-    ("脚本的长期批准（新系统还没有）", "SELECT count(*) FROM script_grant", "SELECT 0"),
+    ("脚本的长期批准", "SELECT count(*) FROM script_grant", "SELECT count(*) FROM script_grant"),
     ("issue", "SELECT count(*) FROM issue", "SELECT count(*) FROM issue"),
     ("issue 的依赖", "SELECT count(*) FROM issue_dep", "SELECT count(*) FROM upstream"),
     ("issue 的动态", "SELECT count(*) FROM issue_event", "SELECT count(*) FROM activity"),
@@ -150,7 +169,7 @@ fn count(old: &Old, new: &Connection, uploads: &Uploads, report: &mut Report) ->
         ("上传记录（新系统记在引用它的消息里）", old.count("SELECT count(*) FROM upload")?, uploads.by_id.len() as i64),
     ]);
     for _ in 0..old.count("SELECT count(*) FROM script_grant")? {
-        report.note(Section::Skipped, "脚本的长期批准：下次运行时重新批准");
+        report.note(Section::Skipped, "脚本的长期批准：认 skill 内容的指纹换了算法，旧的对不上；下次运行时会重新问");
     }
     Ok(())
 }
@@ -160,12 +179,19 @@ fn count(old: &Old, new: &Connection, uploads: &Uploads, report: &mut Report) ->
 struct Models {
     default: ModelRef,
     providers: Vec<String>,
+    /// 旧名 → 新名
+    renamed: HashMap<String, String>,
 }
 
 impl Models {
-    fn new(config: &Config) -> Self {
-        let models = &config.models;
-        Self { default: models.default.clone(), providers: models.providers.keys().cloned().collect() }
+    fn new(config: &Config, renamed: &[Renamed]) -> Result<Self> {
+        let providers: Vec<_> = config.models.providers.keys().cloned().collect();
+        let mut names = HashMap::new();
+        for Renamed { old, new } in renamed {
+            ensure!(providers.contains(new), "provider {new} is not in the config");
+            ensure!(names.insert(old.clone(), new.clone()).is_none(), "provider {old} is renamed twice");
+        }
+        Ok(Self { default: config.models.default.clone(), providers, renamed: names })
     }
 
     /// 记录里写的模型。早先不写服务商，那时每家的模型只有一个来处。
@@ -180,13 +206,22 @@ impl Models {
         Ok(ModelRef { provider: provider.into(), model: name.into() })
     }
 
-    /// 以后还要用的；新配置里没有它的服务商就记下是谁要用。
-    fn used(&self, name: &str, whose: &str, report: &mut Report) -> Result<ModelRef> {
-        let model = self.named(name)?;
-        if !self.providers.contains(&model.provider) {
-            report.note(Section::Models, format!("{model}：{whose}"));
+    /// 以后还要拿来发请求的，换成新配置里的名字；新配置里没有它的服务商就是 None，不再指定，跟着上一级用。
+    fn usable(&self, name: &str, whose: &str, report: &mut Report) -> Result<Option<ModelRef>> {
+        let ModelRef { provider, model } = self.named(name)?;
+        let provider = match self.renamed.get(&provider) {
+            Some(new) => {
+                report.note(Section::Changed, format!("agent、会话的模型改用的服务商：{provider} → {new}"));
+                new.clone()
+            }
+            None => provider,
+        };
+        let found = ModelRef { provider, model };
+        if self.providers.contains(&found.provider) {
+            return Ok(Some(found));
         }
-        Ok(model)
+        report.note(Section::Models, format!("{found}：{whose}"));
+        Ok(None)
     }
 }
 
@@ -258,14 +293,6 @@ impl Uploads {
     fn shared(&self, text: &str) -> Option<File> {
         self.get(&talk::shared_id(text)?)
     }
-}
-
-/// 在页面上打开它的地址。
-fn address(File { hash, name, .. }: &File) -> String {
-    let mut url = reqwest::Url::parse("http://x/").expect("it is a URL");
-    url.set_path(&format!("/api/files/{hash}"));
-    url.query_pairs_mut().append_pair("name", name);
-    format!("{}?{}", url.path(), url.query().unwrap_or_default())
 }
 
 #[cfg(test)]
