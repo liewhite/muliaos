@@ -211,3 +211,31 @@ models: Array<string>,
 error: string | null, };
 export type Voice = { available: boolean, };
 export type Speech = { text: string, };
+export type McpServer = { name: string, 
+/**
+ * 没有就是平台的，按规则给谁用
+ */
+owner: Who | null, enabled: boolean, transport: McpTransport, };
+export type NewMcpServer = { name: string, 
+/**
+ * agent 编号；null 是平台的
+ */
+owner: string | null, enabled: boolean, transport: McpTransport, };
+export type McpAction = { "kind": "edit" } & McpEdit | { "kind": "delete" };
+export type McpEdit = { 
+/**
+ * agent 编号；空的是平台的
+ */
+owner?: string, enabled?: boolean, transport?: McpTransport, };
+export type McpTransport = { "kind": "stdio", command: string, args: Array<string>, env: { [key in string]: string }, } | { "kind": "http", url: string, headers: { [key in string]: string }, };
+export type McpTry = { 
+/**
+ * 以哪个 agent 的身份：用它的工作目录和它能用的 secret
+ */
+agent: string, };
+export type McpFound = { tools: Array<McpToolLine>, 
+/**
+ * 哪些工具用不了、为什么
+ */
+problems: Array<string>, };
+export type McpToolLine = { name: string, description: string, };

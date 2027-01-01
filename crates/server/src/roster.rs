@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::agents::access::{Action, Asset, Item, Rule, Rules};
 use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
@@ -15,7 +16,7 @@ use crate::models::{ModelRef, Models};
 use crate::refuse;
 use crate::tools::{Order, Output, Plan, Tool};
 use crate::triggers::Triggers;
-use crate::{board, library, sessions, vault};
+use crate::{board, library, mcp, sessions, vault};
 
 /// 建和改 agent 时要对照的：有哪些工具、哪些模型能用。
 #[derive(Clone)]
@@ -23,7 +24,7 @@ pub struct Roster {
     models: Models,
     triggers: Triggers,
     /// 名字，是不是管理类的
-    tools: Vec<(&'static str, bool)>,
+    tools: Vec<(Cow<'static, str>, bool)>,
 }
 
 /// 新 agent 的资料。
@@ -144,7 +145,7 @@ pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Ros
             delete_role(),
         ]
     };
-    let names = |tools: &[Tool]| tools.iter().map(|t| (t.name, t.admin)).collect::<Vec<_>>();
+    let names = |tools: &[Tool]| tools.iter().map(|t| (t.name.clone(), t.admin)).collect::<Vec<_>>();
     // 规则也能指着这几个工具自己，所以先建一遍取名字
     let mut roster = Roster { models, triggers, tools: Vec::new() };
     roster.tools = [names(&others), names(&build(&roster))].concat();
@@ -228,7 +229,10 @@ impl Roster {
                     Ok(rule) => rule,
                     Err(why) => refuse!("{why}"),
                 };
-                let found = || tools().chain(assets.iter().map(Asset::item)).any(|item| rule.names(&item));
+                let found = || {
+                    tools().chain(assets.iter().map(Asset::item)).any(|item| rule.names(&item))
+                        || assets.iter().any(|asset| mcp::is_tool_rule(&rule, asset))
+                };
                 if !before.contains(&rule) && !found() {
                     refuse!("规则 `{text}` 现在指不到任何东西：名字写错就改正，还没建的先建好再加规则");
                 }
@@ -248,6 +252,7 @@ impl Roster {
         let others = agents::permissions_of_others(tx, id)?;
         library::release_agent(tx, id, &others)?;
         vault::release_agent(tx, id, &others)?;
+        mcp::release_agent(tx, id, &others)?;
         agents::remove(tx, id)?;
         Ok(after)
     }
@@ -281,7 +286,7 @@ impl Roster {
 
 /// 权限管的全部资源。
 fn assets(tx: &Transaction) -> Result<Vec<Asset>> {
-    Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?].concat())
+    Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?, mcp::assets(tx)?].concat())
 }
 
 fn pretty(value: &Value) -> Result<String> {
@@ -363,7 +368,7 @@ fn update_agent(roster: Roster) -> Tool {
 fn delete_agent(roster: Roster) -> Tool {
     Tool::new(
         "delete_agent",
-        "删除另一个 agent，连同它的会话、触发器、记忆、别人没在用的 skill 和 secret（有规则让别人用的转给平台），不可撤销。\
+        "删除另一个 agent，连同它的会话、触发器、记忆、别人没在用的 skill、secret 和 MCP server（有规则让别人用的转给平台），不可撤销。\
          它忙时拒绝。工作目录里的文件不动。",
         Order::InTurn,
         move |AgentName { agent }, context| {

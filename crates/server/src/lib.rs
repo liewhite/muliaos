@@ -5,6 +5,7 @@ pub mod board;
 pub mod db;
 pub mod execution;
 pub mod library;
+pub mod mcp;
 pub mod models;
 pub mod refused;
 pub mod roster;
@@ -106,7 +107,7 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 8] = [
+const SCHEMAS: [db::Schema; 9] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
@@ -114,6 +115,7 @@ const SCHEMAS: [db::Schema; 8] = [
     sessions::SCHEMA,
     board::SCHEMA,
     triggers::SCHEMA,
+    mcp::SCHEMA,
     web::SCHEMA,
 ];
 
@@ -123,6 +125,7 @@ pub struct Platform {
     pub board: board::Board,
     pub triggers: triggers::Triggers,
     pub roster: roster::Roster,
+    mcp: mcp::Mcp,
     models: models::Models,
     tools: Vec<tools::Tool>,
 }
@@ -150,7 +153,8 @@ impl Platform {
             .chain(triggers::tools::all(&triggers))
             .chain(web_tools.map(web_tools::all).transpose()?.unwrap_or_default());
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, board, triggers, roster, models, tools })
+        let mcp = mcp::Mcp::new(db.clone(), vault.clone());
+        Ok(Self { sessions, board, triggers, roster, mcp, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
@@ -161,6 +165,7 @@ impl Platform {
             execution: execution.clone(),
             models: self.models.clone(),
             tools: std::mem::take(&mut self.tools),
+            mcp: self.mcp.clone(),
             watchers: vec![Box::new(self.board.clone())],
         };
         self.sessions.start(engine).await

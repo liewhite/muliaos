@@ -23,7 +23,8 @@ const BACKUPS: usize = 5;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        // rmcp 的日志会带上地址和对方说的话，里面可能有密钥；出了什么错我们自己会说
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info,rmcp=off"))
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,7 +96,7 @@ async fn serve(config: Config) -> Result<()> {
     let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone, config.web_tools)?;
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
     platform.start(&execution).await?;
-    let web = Web::new(db, &platform, config.web, config.transcription)?;
+    let web = Web::new(db, &platform, &execution, config.web, config.transcription)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端。作为容器里的 1 号进程，不自己接信号就收不到

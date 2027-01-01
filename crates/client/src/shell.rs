@@ -19,10 +19,10 @@ use crate::output::{Capture, Masker};
 const DRAIN: Duration = Duration::from_secs(2);
 
 /// TERM 之后多久 KILL。
-const GRACE: Duration = Duration::from_secs(3);
+pub const GRACE: Duration = Duration::from_secs(3);
 
 /// 命令环境里工作目录的路径：先 cd 到别处的命令也找得到它。
-const WORKSPACE: &str = "MULIAO_WORKSPACE";
+pub const WORKSPACE: &str = "MULIAO_WORKSPACE";
 
 /// 为什么要提前结束。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +166,7 @@ async fn output(chunks: &mut mpsc::Receiver<Chunk>) -> Chunk {
     }
 }
 
-async fn stopped(stop: &mut watch::Receiver<Option<Stop>>) -> Stop {
+pub async fn stopped(stop: &mut watch::Receiver<Option<Stop>>) -> Stop {
     let why = stop.wait_for(Option::is_some).await.ok().and_then(|why| *why);
     match why {
         Some(why) => why,
@@ -292,7 +292,7 @@ fn spawn(op: &Shell, cwd: &Path, secrets: &Secrets) -> Result<(tokio::process::C
     Ok((command.spawn().context("start the command")?, rx))
 }
 
-enum Signal {
+pub enum Signal {
     Terminate,
     Kill,
 }
@@ -306,7 +306,7 @@ fn shell_command(script: &str) -> Command {
 
 /// 发给整组。组已经空了会失败，正是想要的结果。
 #[cfg(unix)]
-fn signal(group: u32, signal: Signal) {
+pub fn signal(group: u32, signal: Signal) {
     let signal = match signal {
         Signal::Terminate => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,

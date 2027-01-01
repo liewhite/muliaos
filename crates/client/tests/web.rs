@@ -112,6 +112,7 @@ fn nothing_is_given_away_without_a_login() {
         "triggers",
         "models",
         "transcribe",
+        "mcp",
         &format!("events?session={id}"),
     ];
     for path in paths {
@@ -370,4 +371,33 @@ fn speech_becomes_text() {
 fn heard(bytes: usize) -> String {
     let data = "data:audio/webm;base64,".len() + bytes.div_ceil(3) * 4;
     format!(r#""listens" {{"format":"webm","language_hints":["zh"]}} {data}字节"#)
+}
+
+#[test]
+fn mcp_servers_are_managed_and_tried() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let agent = w.agent.to_string();
+    let transport = |script: &str| json!({ "kind": "stdio", "command": "bash", "args": ["-c", script], "env": {} });
+    let new = |name: &str, transport: Value| json!({ "name": name, "owner": agent, "enabled": false, "transport": transport });
+    let create = |new: Value| page.status(Method::POST, "mcp", Some(new));
+    assert_eq!(create(new("demo", transport("echo 起不来 >&2; exit 1"))), 204);
+    assert_eq!(create(new("demo", transport("x"))), 400, "the name is taken");
+    assert_eq!(create(new("Bad_Name", transport("x"))), 400);
+    assert_eq!(create(new("other", transport("${vault:X"))), 400);
+
+    let try_out = page.ask(Method::POST, "mcp/demo/try", Some(json!({ "agent": agent })));
+    assert_eq!(try_out.status(), 400);
+    let why = w.server.block(try_out.text()).unwrap();
+    assert!(why.contains("起不来"), "{why}");
+
+    let edit = json!({ "kind": "edit", "enabled": true, "owner": "" });
+    assert_eq!(page.status(Method::POST, "mcp/demo", Some(edit)), 204);
+    let all = page.get("mcp");
+    assert!(
+        all[0]["enabled"] == true && all[0]["owner"].is_null() && all[0]["transport"]["command"] == "bash",
+        "{all}"
+    );
+    assert_eq!(page.status(Method::POST, "mcp/demo", Some(json!({ "kind": "delete" }))), 204);
+    assert_eq!(page.get("mcp"), json!([]));
 }

@@ -45,7 +45,7 @@ pub fn new_key() -> String {
 pub enum Usage {
     /// 任意命令
     Shell,
-    /// 只给 skill 脚本，不能注入 agent 自己写的命令
+    /// 只给 skill 脚本和 MCP server，不能注入 agent 自己写的命令
     Scripts,
 }
 
@@ -77,6 +77,8 @@ pub enum Purpose {
     Command,
     /// skill 里的脚本
     Script,
+    /// 连 MCP server
+    Mcp,
 }
 
 /// 要存的一个 secret。
@@ -213,9 +215,10 @@ fn sealed(tx: &Transaction, me: &Permissions, name: &str, purpose: Purpose) -> R
     }
     match (usage.parse().map_err(anyhow::Error::msg)?, purpose) {
         (Usage::Scripts, Purpose::Command) => {
-            refuse!("secret {name} 只给 skill 脚本用（skill_run），不能注入自己写的命令")
+            refuse!("secret {name} 只给 skill 脚本（skill_run）和 MCP server 用，不能注入自己写的命令")
         }
-        (Usage::Scripts, Purpose::Script) | (Usage::Shell, Purpose::Command | Purpose::Script) => Ok(sealed),
+        (Usage::Scripts, Purpose::Script | Purpose::Mcp)
+        | (Usage::Shell, Purpose::Command | Purpose::Script | Purpose::Mcp) => Ok(sealed),
     }
 }
 

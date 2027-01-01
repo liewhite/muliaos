@@ -29,8 +29,11 @@ muliao 是用户自己的个人多 agent 平台：用户在网页上和多个 ag
 }
 
 pub fn request<'a>(id: SessionId, system: String, tools: impl Iterator<Item = &'a Tool>, visible: &[Entry]) -> Request {
-    let tool =
-        |t: &Tool| ToolDef { name: t.name.into(), description: t.description.into(), parameters: t.parameters.clone() };
+    let tool = |t: &Tool| ToolDef {
+        name: t.name.to_string(),
+        description: t.description.to_string(),
+        parameters: t.parameters.clone(),
+    };
     Request {
         system,
         tools: tools.map(tool).collect(),
@@ -39,9 +42,10 @@ pub fn request<'a>(id: SessionId, system: String, tools: impl Iterator<Item = &'
     }
 }
 
-/// 每次运行变化的信息，不放进固定说明。
-pub fn context(now: &ZonedDateTime) -> String {
-    format!("[本次运行上下文]\n- 当前时间：{}", now.strftime("%Y-%m-%dT%H:%M%:z（%Q）"))
+/// 每次运行变化的信息，不放进固定说明。`problems`：这次有什么用不了。
+pub fn context(now: &ZonedDateTime, problems: &[String]) -> String {
+    let problems: String = problems.iter().map(|p| format!("\n- {p}")).collect();
+    format!("[本次运行上下文]\n- 当前时间：{}{problems}", now.strftime("%Y-%m-%dT%H:%M%:z（%Q）"))
 }
 
 // ---- 压缩 ----
@@ -123,6 +127,6 @@ mod tests {
     #[test]
     fn tells_the_time_with_its_zone() {
         let at: ZonedDateTime = "2026-01-02T03:04:05+08:00[Asia/Shanghai]".parse().unwrap();
-        assert!(context(&at).ends_with("2026-01-02T03:04+08:00（Asia/Shanghai）"), "{}", context(&at));
+        assert!(context(&at, &[]).ends_with("2026-01-02T03:04+08:00（Asia/Shanghai）"), "{}", context(&at, &[]));
     }
 }

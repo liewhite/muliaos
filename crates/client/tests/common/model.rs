@@ -27,7 +27,7 @@ pub enum Answer {
 }
 
 pub struct FakeModel {
-    _runtime: Runtime,
+    runtime: Runtime,
     pub address: SocketAddr,
     requests: Arc<Mutex<Vec<Value>>>,
 }
@@ -55,7 +55,12 @@ impl FakeModel {
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
         runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self { _runtime: runtime, address, requests }
+        Self { runtime, address, requests }
+    }
+
+    /// 另起一个服务，服务端重启时它也还在。
+    pub fn spawn(&self, service: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(service);
     }
 
     pub fn requests(&self) -> Vec<Value> {

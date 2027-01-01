@@ -3,6 +3,7 @@
 mod feed;
 mod issues;
 mod login;
+mod mcp;
 mod models;
 mod transcribe;
 mod triggers;
@@ -31,6 +32,8 @@ use crate::Platform;
 use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::execution::Execution;
+use crate::mcp::Mcp;
 use crate::models::Models;
 use crate::refused::Refused;
 use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
@@ -68,6 +71,8 @@ struct Inner {
     board: Board,
     triggers: Triggers,
     models: Models,
+    mcp: Mcp,
+    execution: Execution,
     transcriber: Option<Transcriber>,
     logins: login::Logins,
     dir: Option<PathBuf>,
@@ -86,6 +91,7 @@ impl Web {
     pub fn new(
         db: Db,
         platform: &Platform,
+        execution: &Execution,
         Settings { password, dir, proxies }: Settings,
         transcription: Option<speech::Settings>,
     ) -> Result<Self> {
@@ -93,12 +99,13 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, models, .. } = platform;
+        let Platform { sessions, board, triggers, models, mcp, .. } = platform;
         let (sessions, board) = (sessions.clone(), board.clone());
         let (triggers, models) = (triggers.clone(), models.clone());
+        let (mcp, execution) = (mcp.clone(), execution.clone());
         let transcriber = transcription.map(Transcriber::new).transpose()?;
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, models, transcriber, logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, models, mcp, execution, transcriber, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -111,6 +118,7 @@ impl Web {
             .merge(issues::routes())
             .merge(triggers::routes())
             .merge(models::routes())
+            .merge(mcp::routes())
             .merge(transcribe::routes(self.0.transcriber.as_ref().map_or(0, Transcriber::max_bytes)))
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))

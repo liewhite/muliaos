@@ -4,6 +4,7 @@ mod disk;
 mod files;
 mod journal;
 mod link;
+mod mcp;
 mod output;
 mod runner;
 mod shell;

@@ -4,8 +4,13 @@ import type {
   IssueCreated,
   IssueDetail,
   Issues,
+  McpAction,
+  McpFound,
+  McpServer,
+  McpTry,
   Models,
   NewIssue,
+  NewMcpServer,
   NewSession,
   NewTrigger,
   Overview,
@@ -68,6 +73,10 @@ export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
 export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
 export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
 export const models = () => json<Models>(ask('GET', 'models'))
+export const mcpServers = () => json<McpServer[]>(ask('GET', 'mcp'))
+export const createMcp = (body: NewMcpServer) => ask('POST', 'mcp', body)
+export const actOnMcp = (name: string, action: McpAction) => ask('POST', `mcp/${name}`, action)
+export const tryMcp = (name: string, body: McpTry) => json<McpFound>(ask('POST', `mcp/${name}/try`, body))
 export const voice = () => json<Voice>(ask('GET', 'transcribe'))
 /** 录音自己带着 content-type。 */
 export const transcribe = (audio: Blob) => json<Speech>(request('transcribe', { method: 'POST', body: audio }))
