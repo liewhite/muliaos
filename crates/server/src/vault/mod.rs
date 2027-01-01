@@ -30,7 +30,7 @@ use crate::refuse;
 use crate::refused::{self, Refused};
 use crate::sessions::Asked;
 use crate::signing::{Algorithm, Identity, Key, Signable, ssh};
-use crate::tools::{Answer, Ask, Card, CardReply, Plan, Problem, rejected};
+use crate::tools::{Answer, Ask, Card, CardReply, Plan, Problem, Replaced, rejected};
 
 pub const SCHEMA: crate::db::Schema =
     crate::db::Schema { domain: "vault", steps: &[include_str!("schema.sql"), include_str!("2-locks.sql")] };
@@ -463,34 +463,70 @@ impl Vault {
 
     /// 填了 `request_secret` 要的值。
     pub fn fill(&self, tx: &Transaction, asked: &Asked, value: Value) -> Result<CardReply> {
-        let Ask::User { card: Card::Secret { name, description, usage, .. } } = &asked.ask else { return mismatch() };
+        let Ask::User { card: Card::Secret { name, description, usage, replaces } } = &asked.ask else {
+            return mismatch();
+        };
         match &value {
             Value::Server { algorithm: None, .. } | Value::Passkey { identity: None, .. } => {}
             Value::Server { .. } | Value::Passkey { .. } | Value::Plain { .. } => return mismatch(),
         }
-        may_set(tx, &agents::permissions(tx, asked.agent)?, name)?;
+        // 出卡以后这个名字可能又建了、换了：用户看着原来的样子答的，就只能换掉原来的样子
+        if fillable(may_set(tx, &agents::permissions(tx, asked.agent)?, name)?.as_ref())? != *replaces {
+            refuse!("{name} 在这张卡出来以后变过了：不要提供，让它重新问一次");
+        }
         let (name, description, usage) = (name.clone(), description.clone(), *usage);
         self.save(tx, Secret { name, owner: Some(asked.agent), description, usage, value })?;
         Ok(CardReply::Filled)
     }
 
     /// 解开了要的那几个。`minutes`：这段时间里这个 agent 再用不用问。
-    pub fn unlock(&self, asked: &Asked, values: BTreeMap<String, String>, minutes: Option<u32>) -> Result<CardReply> {
+    pub fn unlock(
+        &self,
+        tx: &Transaction,
+        asked: &Asked,
+        values: BTreeMap<String, String>,
+        minutes: Option<u32>,
+    ) -> Result<CardReply> {
         let Ask::User { card: Card::Unlock { secrets, .. } } = &asked.ask else { return mismatch() };
         if values.len() != secrets.len() || !secrets.iter().all(|s| values.contains_key(&s.name)) {
             return mismatch();
+        }
+        for Locked { name, sealed } in secrets {
+            same(tx, name, sealed)?;
         }
         Ok(CardReply::Unlocked { lease: self.leases.add(asked.agent, values, standing(minutes)?) })
     }
 
     /// 用户先解开一个，让这个 agent 在一段时间里随时能用（触发器、MCP server 没法当场问）。
-    pub fn lend(&self, tx: &Transaction, name: &str, agent: AgentId, value: String, minutes: u32) -> Result<()> {
-        let entry = usable(tx, &agents::permissions(tx, agent)?, name)?;
-        match (entry.usage, entry.stored) {
-            (Usage::Shell | Usage::Scripts, Stored::Passkey(_)) => {}
-            (Usage::Sign, _) | (_, Stored::Server(_) | Stored::Plain(_)) => refuse!("这个 secret 不用先解开"),
+    pub fn lend(
+        &self,
+        tx: &Transaction,
+        agent: AgentId,
+        Locked { name, sealed }: Locked,
+        value: String,
+        minutes: u32,
+    ) -> Result<()> {
+        if usable(tx, &agents::permissions(tx, agent)?, &name)?.usage == Usage::Sign {
+            refuse!("只能签名的不用先解开");
         }
-        self.leases.add(agent, BTreeMap::from([(name.to_string(), value)]), standing(Some(minutes))?);
+        same(tx, &name, &sealed)?;
+        self.leases.add(agent, BTreeMap::from([(name, value)]), standing(Some(minutes))?);
+        Ok(())
+    }
+
+    /// 现在有效的、一段时间里随时能用的准许。
+    pub fn lent(&self) -> Vec<Lent> {
+        let each = |(id, agent, names, left): (Uuid, AgentId, Vec<String>, Duration)| {
+            let until = crate::db::now() + left.as_millis() as i64;
+            names.into_iter().map(move |name| Lent { id, agent, name, until })
+        };
+        self.leases.standing().into_iter().flat_map(each).collect()
+    }
+
+    pub fn take_back(&self, id: Uuid, name: &str) -> Result<()> {
+        if !self.leases.take_back(id, name) {
+            refuse!("这份准许已经没有了");
+        }
         Ok(())
     }
 
@@ -500,6 +536,33 @@ impl Vault {
         let output = content.read().and_then(|content| content.finish(signer, recent(at)?, signature));
         Ok(CardReply::Signed { output: output.map_err(Refused)? })
     }
+}
+
+/// 用户准许一个 agent 在 `until`（Unix 毫秒）之前随时用它。
+pub struct Lent {
+    pub id: Uuid,
+    pub agent: AgentId,
+    pub name: String,
+    pub until: i64,
+}
+
+/// 解开的是不是库里现在这一份。不是就是换过值了，旧值不能当新的用。
+fn same(tx: &Transaction, name: &str, sealed: &PasskeyBox) -> Result<()> {
+    match find(tx, name)?.map(|entry| entry.stored) {
+        Some(Stored::Passkey(now)) if now == *sealed => Ok(()),
+        Some(Stored::Passkey(_) | Stored::Server(_) | Stored::Plain(_)) | None => {
+            refuse!("secret {name} 已经换过，解开的是旧的：刷新页面再看")
+        }
+    }
+}
+
+/// 已有的能不能请用户在卡上重新填，它现在是什么样。
+fn fillable(entry: Option<&Entry>) -> Result<Option<Replaced>> {
+    let Some(entry) = entry else { return Ok(None) };
+    if entry.identity.is_some() {
+        refuse!("{} 是密钥对，换了就找不回来：请用户在「AI 资源」里换", entry.asset.name);
+    }
+    Ok(Some(Replaced { usage: entry.usage, locked: matches!(entry.stored, Stored::Passkey(_)) }))
 }
 
 /// 卡上的内容在这个时刻签，要签哪些字节。

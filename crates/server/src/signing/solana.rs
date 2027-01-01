@@ -93,8 +93,11 @@ impl Transaction {
     }
 }
 
-/// 这段字节是不是一笔交易的消息。
+/// 这段字节是不是一笔交易的消息。带版本号的（第一位是 1）不管认不认得都算；文字不会这样开头。
 pub fn is_message(bytes: &[u8]) -> bool {
+    if matches!(bytes.first(), Some(0x80..=0xbf)) {
+        return true;
+    }
     let mut rest = Reader(bytes);
     Message::read(&mut rest).is_ok() && rest.0.is_empty()
 }
@@ -179,9 +182,8 @@ impl Message {
                 format!("{}{mark}", self.account((*i).into()))
             };
             let accounts: Vec<_> = one.accounts.iter().map(account).collect();
-            let more = if one.data.len() > 64 { "…" } else { "" };
-            let data = super::eth::hex(&one.data[..one.data.len().min(64)]);
-            format!("程序 {shown}\n账户 {}\n数据 {} 字节 {data}{more}", accounts.join("\n     "), one.data.len())
+            let data = super::eth::hex(&one.data);
+            format!("程序 {shown}\n账户 {}\n数据 {} 字节 {data}", accounts.join("\n     "), one.data.len())
         })
     }
 

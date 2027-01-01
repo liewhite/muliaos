@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use muliao_protocol::{Bytes, Expect, Sha256, WriteFile, WriteFiles};
+use muliao_protocol::{Bytes, Expect, WriteFile, WriteFiles};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -225,10 +225,11 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 let granted = run.clone();
                 let approval =
                     head.approval.contains(&script) && !db.read(move |tx| grants::exists(tx, &granted)).await?;
-                let deed =
-                    Deed {
-                        title: format!("执行 skill {skill} 的脚本 {script}"), what: show(&run, content), approval
-                    };
+                let deed = Deed {
+                    title: format!("执行 skill {skill} 的脚本 {script}"),
+                    what: show(&run, content, &files),
+                    approval,
+                };
                 let secrets = match vault.obtain(&context, names, Purpose::Script, deed).await? {
                     Obtained::Ask(plan) => return Ok(plan),
                     Obtained::Ready { secrets, always } => {
@@ -241,14 +242,8 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 };
 
                 // 目录名由内容决定，所以重放多少次都一样，正在用它的脚本也不会被换掉
-                let all: Vec<u8> = files
-                    .iter()
-                    .flat_map(|(path, content)| {
-                        [Sha256::of(path.as_bytes()).to_string(), Sha256::of(content).to_string()]
-                    })
-                    .flat_map(String::into_bytes)
-                    .collect();
-                let dir = format!(".cache/muliao/skills/{skill}-{}", version(&all));
+                let content: String = grants::digest(&files).to_string().chars().take(12).collect();
+                let dir = format!(".cache/muliao/skills/{skill}-{content}");
                 let file = |(path, content): (String, Vec<u8>)| WriteFile {
                     path: format!("~/{dir}/{path}"),
                     content: Bytes(content),
@@ -268,9 +263,20 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
 }
 
 /// 给用户看的：执行什么。内容变了指纹就变，所以批准的总是看到的这一份。
-fn show(run: &Script, content: &[u8]) -> String {
+fn show(run: &Script, content: &[u8], files: &[(String, Vec<u8>)]) -> String {
+    const MOST: usize = 20_000;
     let words: Vec<_> = [&run.script].into_iter().chain(&run.args).map(|word| quote(word)).collect();
     let secrets = if run.secrets.is_empty() { "不用".into() } else { run.secrets.join("、") };
-    let text = text::clip(&String::from_utf8_lossy(content), 20_000);
-    format!("{}\nsecret：{secrets}\n文件指纹：{}\n\n{text}", words.join(" "), run.files_hash)
+    let others: Vec<_> = files.iter().map(|(path, _)| path.as_str()).filter(|path| *path != run.script).collect();
+    let others = if others.is_empty() { "没有".into() } else { others.join("、") };
+    let text = String::from_utf8_lossy(content);
+    let hidden = text.chars().count().saturating_sub(MOST);
+    let cut =
+        if hidden > 0 { format!("（太长，后面还有 {hidden} 字没有显示）\n") } else { String::new() };
+    let text: String = text.chars().take(MOST).collect();
+    format!(
+        "{}\nsecret：{secrets}\n同一个 skill 的其余文件：{others}\n文件指纹：{}\n{cut}\n{text}",
+        words.join(" "),
+        run.files_hash
+    )
 }

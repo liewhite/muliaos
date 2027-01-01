@@ -349,7 +349,7 @@ fn files_and_cards_go_through_the_page() {
     assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 409, "it is still busy");
     let answer = |answers: Value| {
         let reply = json!({ "kind": "chosen", "answers": answers });
-        let body = json!({ "item": todo["item"], "position": todo["position"], "reply": reply });
+        let body = json!({ "item": todo["item"], "position": todo["position"], "mark": todo["mark"], "reply": reply });
         page.status(Method::POST, &format!("sessions/{id}/answer"), Some(body))
     };
     assert_eq!((answer(json!([])), answer(json!([["乙"]])), answer(json!([["甲"]]))), (400, 204, 400));

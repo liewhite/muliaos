@@ -44,11 +44,25 @@ impl Leases {
         let fits = |(id, lease): &(&Uuid, &Lease)| {
             lease.agent == agent && lease.values.contains_key(name) && (lease.standing || Some(**id) == mine)
         };
-        all.iter().find(fits).map(|(id, _)| *id)
+        all.iter().filter(fits).max_by_key(|(_, lease)| lease.until).map(|(id, _)| *id)
     }
 
     pub fn value(&self, id: Uuid, agent: AgentId, name: &str) -> Option<String> {
         self.all().get(&id).filter(|lease| lease.agent == agent)?.values.get(name).cloned()
+    }
+
+    /// 一段时间里随时能用的：编号、给谁、哪些、还有多久。
+    pub fn standing(&self) -> Vec<(Uuid, AgentId, Vec<String>, Duration)> {
+        let left = |lease: &Lease| lease.until.saturating_duration_since(Instant::now());
+        let standing = |(id, lease): (&Uuid, &Lease)| {
+            lease.standing.then(|| (*id, lease.agent, lease.values.keys().cloned().collect(), left(lease)))
+        };
+        self.all().iter().filter_map(standing).collect()
+    }
+
+    /// 收回一份准许里的这一个；已经没有了返回 false。
+    pub fn take_back(&self, id: Uuid, name: &str) -> bool {
+        self.all().get_mut(&id).is_some_and(|lease| lease.values.remove(name).is_some())
     }
 
     /// 值换过了，解开的旧值作废。

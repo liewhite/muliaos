@@ -5,7 +5,8 @@ import { identify } from '../keypair'
 import * as passkey from '../passkey'
 import { go } from '../route'
 import { Secretly } from '../secret-value'
-import { Field, Select, useAction } from '../ui'
+import { Unable } from '../api/client'
+import { Field, Select, time, useAction } from '../ui'
 import { Button, Give, Owner, Section, Sheet, Submit, Users } from './parts'
 
 const USAGE: [SecretUsage, string][] = [
@@ -31,7 +32,7 @@ const ALL = { page: 'manage', at: { kind: 'secrets' } } as const
 
 /** 保密的值只能设，不能看。 */
 export function Secret({ secret, agents }: { secret: SecretAbout; agents: Agent[] }) {
-  const { name, description, usage, owner, users, lock, rows } = secret
+  const { name, description, usage, owner, users, lock, rows, lent } = secret
   const [open, setOpen] = useState<'value' | 'about' | 'lend' | null>(null)
   const { busy, error, run } = useAction()
   const act = (action: SecretAction) => run(() => api.actOnSecret(name, action))
@@ -86,6 +87,23 @@ export function Secret({ secret, agents }: { secret: SecretAbout; agents: Agent[
         ))}
       </dl>
       <Give agents={agents} owner={owner} busy={busy} give={(owner) => void act({ kind: 'give', owner })} />
+      {lent.length > 0 && (
+        <Section title="现在不用问你就能用的">
+          <ul className="flex flex-col gap-2">
+            {lent.map(({ id, agent, until }) => (
+              <li key={id} className="flex items-center gap-2 text-sm">
+                {agent.name}
+                <span className="text-xs text-muted">到 {time(until)}</span>
+                <span className="ml-auto">
+                  <Button disabled={busy} onClick={() => void act({ kind: 'take_back', id })}>
+                    收回
+                  </Button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
       <Section title="谁能用">
         <Users users={users} />
       </Section>
@@ -177,7 +195,7 @@ function Lend({ name, sealed, agents, done }: { name: string; sealed: PasskeyBox
     e.preventDefault()
     void run(async () => {
       const [value = ''] = await passkey.unseal([{ sealed, abouts: [name] }])
-      await api.actOnSecret(name, { kind: 'lend', agent, value, minutes: Number(minutes) })
+      await api.actOnSecret(name, { kind: 'lend', agent, sealed, value, minutes: Number(minutes) })
       done()
     })
   }
@@ -235,6 +253,8 @@ export function NewSecret({ agents }: { agents: Agent[] }) {
     e.preventDefault()
     void run(async () => {
       const { name, description, usage, owner } = now
+      // 先看名字：不然 passkey 确认过了服务端才拒绝
+      if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(name)) throw new Unable('名字要大写字母开头，只用大写字母、数字和下划线')
       await api.createSecret({ name, description, usage, owner, value: await valueOf(name, now, known ?? []) })
       go({ page: 'manage', at: { kind: 'secret', name: now.name } }, 'replace')
     })

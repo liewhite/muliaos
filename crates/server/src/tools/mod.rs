@@ -30,7 +30,7 @@ use crate::refused::Refused;
 use crate::sessions::SessionId;
 use crate::text::expected;
 
-pub use ask::{Answer, Ask, Card, CardReply, Choice, Question};
+pub use ask::{Answer, Ask, Card, CardReply, Choice, Question, Replaced};
 
 /// 参数里带着保密的值，只有模型看得到。
 pub const VAULT_SET: &str = "vault_set";
@@ -42,7 +42,9 @@ pub fn shown_args(name: &str, args: String) -> String {
     }
     // 还没写完、读不懂的，整个不给看
     let mut args: Map<String, Value> = serde_json::from_str(&args).unwrap_or_default();
-    args.entry("value").and_modify(|value| *value = "***".into());
+    // 只放行认得的：键名写错的里面也可能是值
+    args.retain(|key, _| ["key", "description", "usage", "plain"].contains(&key.as_str()));
+    args.insert("value".into(), "***".into());
     Value::Object(args).to_string()
 }
 

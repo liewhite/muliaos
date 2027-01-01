@@ -27,15 +27,23 @@ export type Todo = { session: string, agent_name: string,
  */
 item: number, position: number, card: Card, 
 /**
+ * 答复时带上，见 [`AnswerCard`]
+ */
+mark: string, 
+/**
  * 什么时候问的，Unix 毫秒
  */
 at: number, };
-export type AnswerCard = { item: number, position: number, reply: CardReply, };
+export type AnswerCard = { item: number, position: number, 
+/**
+ * 看到的是哪张卡：它的 `mark`
+ */
+mark: string, reply: CardReply, };
 export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, } | { "kind": "secret", name: string, description: string, usage: SecretUsage, 
 /**
- * 已经有这个，填了就换掉
+ * 已经有这个，填了就换掉；原来是这样的
  */
-replaces: boolean, } | { "kind": "unlock", title: string, what: string, secrets: Array<Locked>, } | { "kind": "sign", key: string, signer: Identity, title: string, 
+replaces: SecretReplaced | null, } | { "kind": "unlock", title: string, what: string, secrets: Array<Locked>, } | { "kind": "sign", key: string, signer: Identity, title: string, 
 /**
  * 签的是什么，从内容本身解出来的
  */
@@ -104,6 +112,16 @@ export type ScriptGrant = { id: number, agent: Who, script: string, args: Array<
  * 脚本没改过，还管用
  */
 current: boolean, };
+export type SecretLent = { id: string, agent: Who, 
+/**
+ * Unix 毫秒
+ */
+until: number, };
+export type SecretReplaced = { usage: SecretUsage, 
+/**
+ * 由用户的 passkey 锁着
+ */
+locked: boolean, };
 export type File = { hash: string, name: string, mime: string, size: number, };
 export type Attached = { hash: string, name: string, };
 export type Waiting = { 
@@ -184,7 +202,11 @@ at: number, body: ItemBody, };
 export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: string | null, text: string, files: Array<File>, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
 export type ReplyEnd = "complete" | "cut";
 export type Piece = { "kind": "text", text: string, } | { "kind": "call", name: string, args: string, progress: CallProgress, };
-export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
+export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, 
+/**
+ * 答复时带上，见 [`AnswerCard`]
+ */
+mark: string, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
 export type Live = { doing: Doing, 
 /**
  * 出了什么错，在等着重试
@@ -628,7 +650,11 @@ rows: Array<Row>,
 /**
  * 没有就是平台的
  */
-owner: Who | null, users: Array<AccessUser>, };
+owner: Who | null, users: Array<AccessUser>, 
+/**
+ * 用户准许了谁在一段时间里随时用它
+ */
+lent: Array<SecretLent>, };
 export type SecretUsage = "shell" | "scripts" | "sign";
 export type ResourceText = { 
 /**
@@ -653,7 +679,11 @@ export type NewSecret = { name: string, description: string, usage: SecretUsage,
  * 没有就是平台的
  */
 owner: string | null, };
-export type SecretAction = { "kind": "set", usage: SecretUsage, value: SecretValue, } | { "kind": "lend", agent: string, value: string, minutes: number, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
+export type SecretAction = { "kind": "set", usage: SecretUsage, value: SecretValue, } | { "kind": "lend", agent: string, 
+/**
+ * 解开的是哪一份密文
+ */
+sealed: PasskeyBox, value: string, minutes: number, } | { "kind": "take_back", id: string, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
 export type SecretEdit = { description?: string, usage?: SecretUsage, };
 export type Folder = { 
 /**

@@ -75,7 +75,7 @@ async function derive({ rp, credential }: Passkey): Promise<CryptoKey> {
   return keyOf(secret)
 }
 
-/** 新建了、但浏览器要再确认一次才给密钥的那把。 */
+/** 在这个页面里新建的那把。服务端要等存进第一个值才知道它。 */
 let pending: string | null = null
 
 async function create(): Promise<[Passkey, CryptoKey]> {
@@ -96,9 +96,10 @@ async function create(): Promise<[Passkey, CryptoKey]> {
   )
   const credential = base64urlnopad.encode(new Uint8Array(given.rawId))
   const made = given.getClientExtensionResults().prf
+  // 先记下：后面哪一步没成，再试时都接着用这一把，不会又建一把
+  if (made?.enabled === true || made?.results !== undefined) pending = credential
   if (made?.results?.first !== undefined) return [{ rp: here(), credential }, await keyOf(made.results.first)]
   if (made?.enabled !== true) throw new Unable('这把 passkey 不支持 PRF，不能用来加密：换用系统钥匙串（iCloud 钥匙串、Google 密码管理器）的')
-  pending = credential
   throw new Unable('passkey 建好了，浏览器还要再确认一次才能加密：请再点一次保存')
 }
 
@@ -110,14 +111,22 @@ export async function seal(known: Passkey[], about: string, text: string): Promi
   return { ...passkey, ...(await encrypt(key, about, text)) }
 }
 
-/** 解开几个：同一把 passkey 的只用确认一次。 */
-export async function unseal(boxes: { sealed: PasskeyBox; abouts: string[] }[]): Promise<string[]> {
-  const keys = new Map<string, CryptoKey>()
-  const texts: string[] = []
-  for (const { sealed, abouts } of boxes) {
-    const key = keys.get(sealed.credential) ?? (await derive(sealed))
-    keys.set(sealed.credential, key)
-    texts.push(await decrypt(key, abouts, sealed))
-  }
-  return texts
+/** 已经确认过的 passkey 的密钥，取不出内容。 */
+export type Keys = Map<string, CryptoKey>
+
+/**
+ * 解开几个：同一把 passkey 的只用确认一次。用了几把的，一次点击只能确认一把，剩下的要用户再点：`keys` 记着确认过的，再调时传同一个。
+ */
+export async function unseal(boxes: { sealed: PasskeyBox; abouts: string[] }[], keys: Keys = new Map()): Promise<string[]> {
+  const missing = () => boxes.map((box) => box.sealed).find(({ credential }) => !keys.has(credential))
+  const first = missing()
+  if (first !== undefined) keys.set(first.credential, await derive(first))
+  if (missing() !== undefined) throw new Unable('这几个 secret 用了不同的 passkey：请再点一次，确认下一把')
+  return Promise.all(
+    boxes.map(({ sealed, abouts }) => {
+      const key = keys.get(sealed.credential)
+      if (key === undefined) throw new Error('a key went missing')
+      return decrypt(key, abouts, sealed)
+    }),
+  )
 }

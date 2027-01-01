@@ -1,5 +1,6 @@
 //! 一次调用要等别人答复才能往下做。答复来了，同一个工具带着它再准备一遍（[`super::Context::answer`]）。
 
+use muliao_protocol::Sha256;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -33,8 +34,8 @@ pub enum Card {
         name: String,
         description: String,
         usage: Usage,
-        /// 已经有这个，填了就换掉
-        replaces: bool,
+        /// 已经有这个，填了就换掉；原来是这样的
+        replaces: Option<Replaced>,
     },
     /// 用 passkey 解开几个 secret，给这件事用。也就是准许了它
     Unlock { title: String, what: String, secrets: Vec<Locked> },
@@ -49,6 +50,15 @@ pub enum Card {
         #[ts(skip)]
         content: Box<Signable>,
     },
+}
+
+/// 要换掉的那个 secret 原来怎么锁、给谁用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "SecretReplaced")]
+pub struct Replaced {
+    pub usage: Usage,
+    /// 由用户的 passkey 锁着
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -108,6 +118,11 @@ pub enum CardReply {
 }
 
 impl Card {
+    /// 认这张卡的记号。同一个调用可以先后出几张不同的卡，答复要带着它看到的那张的。
+    pub fn mark(&self) -> String {
+        Sha256::of(serde_json::to_string(self).expect("a card was stored as json").as_bytes()).to_string()
+    }
+
     /// 请用户准许的是哪件事。
     pub fn deed(&self) -> Option<(&String, &String)> {
         match self {

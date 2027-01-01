@@ -22,7 +22,7 @@ use crate::library::grants::{self, Grant, Script};
 use crate::library::{self, MAX_MEMORY, MAX_SKILL, Spot, Stale, skill};
 use crate::refuse;
 use crate::signing::{Identity, Row};
-use crate::vault::{self, Lock, Secret, Usage, Value};
+use crate::vault::{self, Lock, Locked, PasskeyBox, Secret, Usage, Value};
 
 #[derive(Debug, Serialize, TS)]
 pub struct Resources {
@@ -111,6 +111,17 @@ pub struct SecretAbout {
     /// 没有就是平台的
     pub owner: Option<Who>,
     pub users: Vec<AccessUser>,
+    /// 用户准许了谁在一段时间里随时用它
+    pub lent: Vec<SecretLent>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct SecretLent {
+    pub id: String,
+    pub agent: Who,
+    /// Unix 毫秒
+    #[ts(type = "number")]
+    pub until: i64,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -165,8 +176,14 @@ pub enum SecretAction {
     /// 先解开，让这个 agent 在一段时间里随时能用
     Lend {
         agent: String,
+        /// 解开的是哪一份密文
+        sealed: PasskeyBox,
         value: String,
         minutes: u32,
+    },
+    /// 收回一份准许
+    TakeBack {
+        id: String,
     },
     Edit(SecretEdit),
     /// 转给别的 agent，没有就是平台
@@ -220,7 +237,8 @@ impl From<Stale> for ApiError {
 }
 
 async fn list(State(web): State<Web>) -> Result<Json<Resources>, ApiError> {
-    let list = |tx: &Transaction| {
+    let lent = web.0.vault.lent();
+    let list = move |tx: &Transaction| {
         let users = Users::load(tx)?;
         let length = |spot| {
             let content = library::content(tx, &spot)?.unwrap_or_default();
@@ -254,6 +272,11 @@ async fn list(State(web): State<Web>) -> Result<Json<Resources>, ApiError> {
             identity,
             owner: asset.owner.map(|id| users.who(id)),
             users: users.of(&asset),
+            lent: lent
+                .iter()
+                .filter(|l| l.name == asset.name)
+                .map(|l| SecretLent { id: l.id.to_string(), agent: users.who(l.agent), until: l.until })
+                .collect(),
             name: asset.name,
         };
         Ok(Resources {
@@ -412,7 +435,7 @@ async fn act_on_secret(
     let owner = match &action {
         SecretAction::Give { owner } => owner_id(owner.clone())?,
         SecretAction::Lend { agent, .. } => owner_id(Some(agent.clone()))?,
-        SecretAction::Set { .. } | SecretAction::Edit(_) | SecretAction::Delete => None,
+        SecretAction::Set { .. } | SecretAction::TakeBack { .. } | SecretAction::Edit(_) | SecretAction::Delete => None,
     };
     let act = move |tx: &Transaction| {
         let about = vault::list(tx)?.into_iter().find(|a| a.asset.name == name);
@@ -427,9 +450,10 @@ async fn act_on_secret(
                 let (description, usage) = (edit.description.unwrap_or(description), edit.usage.unwrap_or(usage));
                 vault::describe(tx, &name, &description, usage)
             }
-            SecretAction::Lend { value, minutes, .. } => {
-                vault.lend(tx, &name, owner.context("parsed above")?, value, minutes)
+            SecretAction::Lend { sealed, value, minutes, .. } => {
+                vault.lend(tx, owner.context("parsed above")?, Locked { name, sealed }, value, minutes)
             }
+            SecretAction::TakeBack { id } => vault.take_back(id.parse().unwrap_or_default(), &name),
             SecretAction::Give { .. } => vault::give(tx, &name, owner),
             SecretAction::Delete => vault::remove(tx, &name),
         }

@@ -66,7 +66,7 @@ function Pieces({ session, item, pieces, outputs }: { session: string; item: num
     const at = position
     const output = outputs.find((o) => o.position === at)?.output
     const { name, args, progress } = piece
-    if (progress.kind === 'asking_user') return <AskCard key={i} session={session} item={item} position={at} card={progress.card} />
+    if (progress.kind === 'asking_user') return <AskCard key={progress.mark} session={session} item={item} position={at} mark={progress.mark} card={progress.card} />
     return (
       <div key={i} className="flex flex-col gap-2 self-stretch">
         <Call name={name} args={args} progress={progress} output={output} />

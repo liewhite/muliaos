@@ -7,14 +7,14 @@ import { base64 } from '@scure/base'
 import type { Card, CardReply, Passkey, Question, Todo } from './api/types'
 import { Alert, Link, Select, time, useAction } from './ui'
 
-/** 等用户处理的一张卡。`item`、`position`：是哪条回复里的第几个调用。 */
-export function AskCard({ session, item, position, card }: { session: string; item: number; position: number; card: Card }) {
+/** 等用户处理的一张卡。`item`、`position`：是哪条回复里的第几个调用；`mark`：答的是哪张卡。 */
+export function AskCard({ session, item, position, mark, card }: { session: string; item: number; position: number; mark: string; card: Card }) {
   const { busy, error, run } = useAction()
-  const send = (reply: CardReply) => api.answer(session, { item, position, reply })
+  const send = (reply: CardReply) => api.answer(session, { item, position, mark, reply })
   const answering: Answering = { busy, reply: (reply) => void run(() => send(reply)), make: (reply) => void run(async () => send(await reply())) }
   return (
     <div className="flex flex-col gap-4 self-stretch rounded-2xl border border-accent bg-surface p-4">
-      <Body card={card} toSign={(at) => api.toSign(session, item, position, at)} {...answering} />
+      <Body card={card} toSign={(at) => api.toSign(session, { item, position, mark }, at)} {...answering} />
       {error !== null && <Alert>{error}</Alert>}
     </div>
   )
@@ -162,9 +162,9 @@ function Approval({ title, what, busy, reply }: { title: string; what: string } 
 const what = 'max-h-72 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap'
 
 /** 填的值不经过聊天。 */
-function Fill({ card: { name, description, replaces }, busy, reply, make }: { card: Of<'secret'> } & Answering) {
+function Fill({ card: { name, description, usage, replaces }, busy, reply, make }: { card: Of<'secret'> } & Answering) {
   const [value, setValue] = useState('')
-  const [locked, lock] = useState(false)
+  const [locked, lock] = useState(replaces?.locked ?? false)
   const [known, setKnown] = useState<Passkey[] | null>(null)
   useEffect(() => void api.passkeys().then(setKnown, () => setKnown(null)), [])
   const submit = (e: FormEvent) => {
@@ -178,11 +178,14 @@ function Fill({ card: { name, description, replaces }, busy, reply, make }: { ca
     <form onSubmit={submit} className="flex flex-col gap-3">
       <div className="text-sm font-medium">
         填写 <span className="font-mono">{name}</span>
-        {replaces && <span className="ml-2 font-normal text-danger">已经有这个，填了就换掉</span>}
+        {replaces !== null && <span className="ml-2 font-normal text-danger">已经有这个，填了就换掉</span>}
       </div>
       <p className="text-sm break-words whitespace-pre-wrap">{description}</p>
+      <p className="text-xs text-muted">{usage === 'scripts' ? '只有 skill 脚本和 MCP server 拿得到，agent 不能注入自己写的命令' : 'agent 执行任意命令时都能拿到它'}</p>
+      {replaces?.usage === 'scripts' && usage === 'shell' && <p className="text-sm text-danger">原来只给 skill 脚本和 MCP server，这次要放宽到任意命令</p>}
       <Secretly value={value} onChange={setValue} />
-      {passkey.available() && known !== null && (
+      {replaces?.locked === true && !locked && <p className="text-sm text-danger">原来由你的 passkey 锁着。这样存的话，以后用它不再问你</p>}
+      {((passkey.available() && known !== null) || locked) && (
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
           用 passkey 锁上：每次用都要我解开
@@ -192,7 +195,7 @@ function Fill({ card: { name, description, replaces }, busy, reply, make }: { ca
         <button type="button" disabled={busy} onClick={() => reply({ kind: 'declined', reason: '' })} className="button button--ghost button--sm">
           不提供
         </button>
-        <button type="submit" disabled={busy || value === ''} className="button button--primary button--sm">
+        <button type="submit" disabled={busy || value === '' || (locked && known === null)} className="button button--primary button--sm">
           存进 vault
         </button>
       </div>
@@ -209,8 +212,9 @@ const LONG: [string, string][] = [
 
 function Unlock({ card: { title, what: deed, secrets }, busy, reply, make }: { card: Of<'unlock'> } & Answering) {
   const [minutes, setMinutes] = useState('')
+  const [keys] = useState<passkey.Keys>(() => new Map())
   const unlock = async (): Promise<CardReply> => {
-    const texts = await passkey.unseal(secrets.map(({ name, sealed }) => ({ sealed, abouts: [name] })))
+    const texts = await passkey.unseal(secrets.map(({ name, sealed }) => ({ sealed, abouts: [name] })), keys)
     const values = Object.fromEntries(secrets.map(({ name }, i) => [name, texts[i] ?? '']))
     return { kind: 'unlocked', values, minutes: minutes === '' ? null : Number(minutes) }
   }

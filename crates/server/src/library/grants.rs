@@ -28,13 +28,17 @@ pub struct Grant {
     pub at: i64,
 }
 
-/// 除 SKILL.md 以外全部文件的内容，按路径排好。
+/// 除 SKILL.md 以外全部文件的 [`digest`]。
 pub fn fingerprint(files: &[(String, Vec<u8>)]) -> String {
-    let mut files: Vec<_> = files.iter().filter(|(path, _)| path != MAIN).collect();
+    digest(files.iter().filter(|(path, _)| path != MAIN)).to_string()
+}
+
+/// 一组文件的摘要，与顺序无关。路径和内容各自先取摘要：直接拼起来的话，内容里能伪造出分界。
+pub fn digest<'a>(files: impl IntoIterator<Item = &'a (String, Vec<u8>)>) -> Sha256 {
+    let mut files: Vec<_> = files.into_iter().collect();
     files.sort();
-    let all: Vec<u8> =
-        files.into_iter().flat_map(|(path, content)| [path.as_bytes(), b"\0", content, b"\0"].concat()).collect();
-    Sha256::of(&all).to_string()
+    let each = files.into_iter().flat_map(|(path, content)| [Sha256::of(path.as_bytes()), Sha256::of(content)]);
+    Sha256::of(each.map(|hash| hash.to_string()).collect::<String>().as_bytes())
 }
 
 pub fn exists(tx: &Transaction, script: &Script) -> Result<bool> {
@@ -96,4 +100,21 @@ pub fn forget_skill(tx: &Transaction, skill: &str) -> Result<()> {
 pub fn forget_agent(tx: &Transaction, agent: AgentId) -> Result<()> {
     tx.execute("DELETE FROM script_grant WHERE agent = ?1", [agent.to_string()])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_cannot_imitate_a_boundary() {
+        let files = |all: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+            all.iter().map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())).collect()
+        };
+        let good = files(&[("a", "1\0go.sh\0evil"), ("go.sh", "good")]);
+        let evil = files(&[("a", "1"), ("go.sh", "evil\0go.sh\0good")]);
+        assert_ne!(fingerprint(&good), fingerprint(&evil));
+        let reordered: Vec<_> = good.iter().rev().cloned().chain(files(&[(MAIN, "说明")])).collect();
+        assert_eq!(fingerprint(&good), fingerprint(&reordered), "neither the order nor SKILL.md counts");
+    }
 }

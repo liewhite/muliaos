@@ -38,6 +38,8 @@ pub struct Todo {
     pub item: i64,
     pub position: usize,
     pub card: Card,
+    /// 答复时带上，见 [`AnswerCard`]
+    pub mark: String,
     /// 什么时候问的，Unix 毫秒
     #[ts(type = "number")]
     pub at: i64,
@@ -49,6 +51,8 @@ pub struct AnswerCard {
     #[ts(type = "number")]
     pub item: i64,
     pub position: usize,
+    /// 看到的是哪张卡：它的 `mark`
+    pub mark: String,
     pub reply: Reply,
 }
 
@@ -80,6 +84,7 @@ pub enum Reply {
 pub struct ToSign {
     pub item: i64,
     pub position: usize,
+    pub mark: String,
     pub at: i64,
 }
 
@@ -318,6 +323,8 @@ pub enum CallProgress {
     /// 等用户处理
     AskingUser {
         card: Box<Card>,
+        /// 答复时带上，见 [`AnswerCard`]
+        mark: String,
     },
     /// 等另一个 agent 回答
     AskingThread {
@@ -391,7 +398,9 @@ impl From<Progress> for CallProgress {
             Progress::Waiting | Progress::Answered { answer: Answer::User { .. } | Answer::Thread { .. } } => {
                 Self::Waiting
             }
-            Progress::Asking { ask: Ask::User { card } } => Self::AskingUser { card: Box::new(card) },
+            Progress::Asking { ask: Ask::User { card } } => {
+                Self::AskingUser { mark: card.mark(), card: Box::new(card) }
+            }
             Progress::Asking { ask: Ask::Thread { session, agent, name } } => {
                 Self::AskingThread { session: session.to_string(), agent, name }
             }
@@ -468,7 +477,7 @@ mod tests {
     use crate::notices::Device;
     use crate::roster::{NewAgent, Patch};
     use crate::signing::{Algorithm, Identity, Row};
-    use crate::tools::{Choice, Question};
+    use crate::tools::{Choice, Question, Replaced};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
     use crate::vault::{Lock, Locked, PasskeyBox, Usage, Value};
 
@@ -495,6 +504,8 @@ mod tests {
             Identity,
             Row,
             ScriptGrant,
+            SecretLent,
+            Replaced,
             File,
             Attached,
             Waiting,

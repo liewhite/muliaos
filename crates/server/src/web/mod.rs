@@ -51,12 +51,13 @@ use crate::history::History;
 use crate::mcp::Mcp;
 use crate::models::Models;
 use crate::notices::Notices;
+use crate::refuse;
 use crate::refused::Refused;
 use crate::roster::Roster;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
 use crate::sites::Sites;
 use crate::text::title;
-use crate::tools::CardReply;
+use crate::tools::{Ask, Card, CardReply};
 use crate::transcribe::{self as speech, Transcriber};
 use crate::triggers::Triggers;
 use crate::vault::{self, Vault};
@@ -292,11 +293,12 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         team: config.team,
         default: default == Some(id),
     });
-    let todo = |(Asked { session, agent, entry, position, at, .. }, card)| view::Todo {
+    let todo = |(Asked { session, agent, entry, position, at, .. }, card): (Asked, Card)| view::Todo {
         session: SessionId::to_string(&session),
         agent_name: names.get(&agent).cloned().unwrap_or_default(),
         item: entry,
         position,
+        mark: card.mark(),
         card,
         at,
     };
@@ -360,7 +362,7 @@ async fn stop(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCo
 async fn answer(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Body(AnswerCard { item, position, reply }): Body<AnswerCard>,
+    Body(AnswerCard { item, position, mark, reply }): Body<AnswerCard>,
 ) -> Result<StatusCode, ApiError> {
     let vault = web.0.vault.clone();
     let signature = match &reply {
@@ -372,12 +374,13 @@ async fn answer(
         | Reply::Unlocked { .. } => Vec::new(),
     };
     let settle = move |tx: &Transaction, asked: &Asked| {
+        seen(asked, &mark)?;
         Ok(match reply {
             Reply::Chosen { answers } => CardReply::Chosen { answers },
             Reply::Approved { always } => CardReply::Approved { always },
             Reply::Declined { reason } => CardReply::Declined { reason },
             Reply::Secret { value } => vault.fill(tx, asked, value)?,
-            Reply::Unlocked { values, minutes } => vault.unlock(asked, values, minutes)?,
+            Reply::Unlocked { values, minutes } => vault.unlock(tx, asked, values, minutes)?,
             Reply::Signed { at, .. } => vault.signed(asked, at, &signature)?,
         })
     };
@@ -389,11 +392,23 @@ async fn answer(
 async fn to_sign(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Query(ToSign { item, position, at }): Query<ToSign>,
+    Query(ToSign { item, position, mark, at }): Query<ToSign>,
 ) -> Result<Json<String>, ApiError> {
     let id = session_id(&id)?;
-    let bytes = web.0.db.read(move |tx| vault::to_sign(&sessions::asked(tx, id, item, position)?, at)).await?;
-    Ok(Json(BASE64_STANDARD.encode(bytes)))
+    let to_sign = move |tx: &Transaction| {
+        let asked = sessions::asked(tx, id, item, position)?;
+        seen(&asked, &mark)?;
+        vault::to_sign(&asked, at)
+    };
+    Ok(Json(BASE64_STANDARD.encode(web.0.db.read(to_sign).await?)))
+}
+
+/// 用户看着答的是不是现在这张卡。
+fn seen(asked: &Asked, mark: &str) -> anyhow::Result<()> {
+    match &asked.ask {
+        Ask::User { card } if card.mark() == mark => Ok(()),
+        Ask::User { .. } | Ask::Thread { .. } => refuse!("这张卡已经换成另一张了，看过新的再答"),
+    }
 }
 
 async fn compact(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {

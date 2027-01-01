@@ -66,9 +66,11 @@ impl Request {
     }
 }
 
-/// 是不是一张证书的待签字节。长度字段写的什么都不管。
-pub fn is_certificate(bytes: &[u8]) -> bool {
-    bytes.get(4..).is_some_and(|rest| rest.starts_with(CERTIFICATE.as_bytes()))
+/// 是不是 SSH 认的待签字节：给任何一种公钥（ed25519、ecdsa、rsa、sk-……）的证书，或 `ssh-keygen -Y` 的签名。
+/// 证书开头是带长度的类型名，长度字段写的什么都不管。
+pub fn is_ours(bytes: &[u8]) -> bool {
+    let kind = &bytes[bytes.len().min(4)..bytes.len().min(68)];
+    bytes.starts_with(b"SSHSIG") || kind.windows(7).any(|w| w == b"-cert-v")
 }
 
 /// 读不带口令的 OpenSSH 私钥文件，返回种子。换行被单行输入框删掉了也认。

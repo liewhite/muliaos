@@ -44,7 +44,7 @@ fn card(w: &World, page: &Page, id: SessionId) -> (Value, String, Value) {
     (
         todo["card"].clone(),
         format!("sessions/{id}/answer"),
-        json!({ "item": todo["item"], "position": todo["position"] }),
+        json!({ "item": todo["item"], "position": todo["position"], "mark": todo["mark"] }),
     )
 }
 
@@ -91,10 +91,7 @@ fn the_user_fills_in_and_unlocks_secrets() {
     let id = w.open_with(agent, "开始");
 
     let (asked, ..) = card(&w, &page, id);
-    assert_eq!(
-        (&asked["kind"], &asked["name"], &asked["replaces"]),
-        (&json!("secret"), &json!("TOKEN"), &json!(false))
-    );
+    assert_eq!((&asked["kind"], &asked["name"], &asked["replaces"]), (&json!("secret"), &json!("TOKEN"), &Value::Null));
     assert!(reply(&w, &page, id, json!({ "kind": "approved", "always": true })).is_err());
     assert!(reply(&w, &page, id, json!({ "kind": "secret", "value": { "kind": "plain", "text": "x" } })).is_err());
     reply(&w, &page, id, json!({ "kind": "secret", "value": { "kind": "server", "text": "filled-value" } })).unwrap();
@@ -108,7 +105,7 @@ fn the_user_fills_in_and_unlocks_secrets() {
     // 上次只准了一次，这次又问；准一小时，之后就不问了
     reply(&w, &page, id, json!({ "kind": "unlocked", "values": values, "minutes": 60 })).unwrap();
     let (asked, ..) = card(&w, &page, id);
-    assert_eq!((&asked["kind"], &asked["replaces"]), (&json!("secret"), &json!(true)));
+    assert_eq!((&asked["kind"], &asked["replaces"]), (&json!("secret"), &json!({ "usage": "shell", "locked": false })));
     reply(&w, &page, id, json!({ "kind": "declined", "reason": "没有" })).unwrap();
 
     let done = w.rest(id);
@@ -134,11 +131,22 @@ fn the_user_fills_in_and_unlocks_secrets() {
     assert!(issue(&w).unwrap_err().to_string().contains("passkey"));
     assert!(w.server.block(w.server.vault.reveal(refs)).is_err());
     let page = Page::login(&w);
-    let lend = json!({ "kind": "lend", "agent": agent.to_string(), "value": "lent", "minutes": 5 });
-    page.refused("secrets/PLAIN", lend.clone(), "不用先解开");
-    page.post("secrets/LOCKED", lend).unwrap();
+    let lend = json!({ "kind": "lend", "agent": agent.to_string(), "sealed": boxed(), "value": "lent", "minutes": 5 });
+    page.refused("secrets/PLAIN", lend.clone(), "已经换过");
+    page.post("secrets/LOCKED", lend.clone()).unwrap();
     assert!(issue(&w).is_ok());
+    let lent = |page: &Page| {
+        let all = page.get("resources")["secrets"].as_array().unwrap().clone();
+        all.into_iter().find(|s| s["name"] == "LOCKED").unwrap()["lent"].clone()
+    };
+    let (one, of) = (lent(&page)[0]["id"].clone(), lent(&page)[0]["agent"]["name"].clone());
+    assert_eq!(of, "管家");
+    page.post("secrets/LOCKED", json!({ "kind": "take_back", "id": one })).unwrap();
+    assert!(issue(&w).is_err() && lent(&page) == json!([]));
+    page.post("secrets/LOCKED", lend.clone()).unwrap();
     // 换了值，解开过的旧值就不算了
+    let mut other = boxed();
+    other["iv"] = json!("CCCC");
     page.post(
         "secrets/LOCKED",
         json!({ "kind": "set", "usage": "shell", "value": { "kind": "passkey", "sealed": boxed() } }),
@@ -184,13 +192,16 @@ fn keys_sign_without_leaving() {
     let browser = |key: Key| {
         let (_, path, body) = card(&w, &page, id);
         let at = jiff::Timestamp::now().as_second();
-        let of = format!("item={}&position={}", body["item"], body["position"]);
+        let of = format!("item={}&position={}&mark={}", body["item"], body["position"], body["mark"].as_str().unwrap());
         let bytes = page.get(&format!("sessions/{id}/to_sign?{of}&at={at}"));
         let bytes = BASE64_STANDARD.decode(bytes.as_str().unwrap()).unwrap();
         let answer = |signature: Vec<u8>, at: i64| {
             let signature = BASE64_STANDARD.encode(signature);
             let reply = json!({ "kind": "signed", "at": at, "signature": signature });
-            page.post(&path, json!({ "item": body["item"], "position": body["position"], "reply": reply }))
+            page.post(
+                &path,
+                json!({ "item": body["item"], "position": body["position"], "mark": body["mark"], "reply": reply }),
+            )
         };
         assert!(answer(vec![1; 65], at).is_err());
         assert!(answer(key.sign(&bytes).unwrap(), at - 3600).is_err());
@@ -260,4 +271,43 @@ fn the_user_approves_scripts() {
     );
     page.post("resource", json!({ "kind": "revoke_grant", "id": grants[0]["id"] })).unwrap();
     assert_eq!(page.get("skills/ops")["grants"], json!([]));
+}
+
+#[test]
+fn a_card_is_answered_as_it_was_seen() {
+    let request = || ("request_secret", json!({ "key": "TOKEN", "description": "填" }));
+    let w = World::new(move |n, _| match n {
+        0 | 2 => Answer::Call(vec![request()]),
+        _ => Answer::Say("好"),
+    });
+    let page = Page::login(&w);
+    let fill = json!({ "kind": "secret", "value": { "kind": "server", "text": "v" } });
+    let locked = json!({ "kind": "passkey", "sealed": boxed() });
+    let id = w.open("要");
+    // 卡出来以后，同名的有了
+    w.waits(id);
+    page.post("secrets", new("TOKEN", "scripts", locked)).unwrap();
+    let (_, path, mut stale) = card(&w, &page, id);
+    assert!(reply(&w, &page, id, fill.clone()).unwrap_err().1.contains("TOKEN"));
+    reply(&w, &page, id, json!({ "kind": "declined", "reason": "" })).unwrap();
+    // 用途和锁沿用原来的
+    w.rest(id);
+    let agent = json!({ "kind": "edit", "allow": ["use:secret:TOKEN", "write:secret:TOKEN"] });
+    page.post(&format!("agents/{}", w.agent), agent).unwrap();
+    w.send(id, "再来");
+    let (asked, ..) = card(&w, &page, id);
+    assert_eq!(
+        (&asked["usage"], &asked["replaces"]),
+        (&json!("scripts"), &json!({ "usage": "scripts", "locked": true }))
+    );
+    stale["reply"] = fill.clone();
+    assert!(page.post(&path, stale).is_err(), "an old card answers nothing");
+    let (_, path, mut body) = card(&w, &page, id);
+    body["mark"] = json!("another");
+    body["reply"] = fill.clone();
+    page.refused(&path, body, "另一张");
+    reply(&w, &page, id, fill).unwrap();
+    w.rest(id);
+    let all = page.get("resources")["secrets"].clone();
+    assert_eq!((&all[0]["usage"], &all[0]["lock"]["kind"]), (&json!("scripts"), &json!("server")));
 }

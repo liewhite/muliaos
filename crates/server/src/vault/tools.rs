@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{About, Action, Lock, Secret, Signing, Stored, Ticket, Usage, Value, Vault, injectable, may_set};
+use super::{About, Action, Lock, Secret, Signing, Stored, Ticket, Usage, Value, Vault, fillable, injectable, may_set};
 use crate::agents;
 use crate::db::Db;
 use crate::execution::SecretRef;
@@ -86,9 +86,8 @@ struct RequestArgs {
     key: String,
     /// 是什么、去哪里拿、要什么权限：用户照着它填，以后也留在 secret 的说明里
     description: String,
-    /// 能注入到哪里，缺省 shell
-    #[serde(default)]
-    usage: Scope,
+    /// 能注入到哪里；不给就沿用原来的，新的是 shell
+    usage: Option<Scope>,
 }
 
 fn request_secret(vault: Vault) -> Tool {
@@ -118,11 +117,9 @@ fn request_secret(vault: Vault) -> Tool {
                 }
                 let agent = context.agent;
                 let replaces = move |tx: &Transaction| {
-                    let entry = may_set(tx, &agents::permissions(tx, agent)?, &key)?;
-                    if entry.as_ref().is_some_and(|e| e.identity.is_some()) {
-                        refuse!("{key} 是密钥对，请用户在「AI 资源」里换");
-                    }
-                    Ok(Card::Secret { name: key, description, usage: usage.into(), replaces: entry.is_some() })
+                    let replaces = fillable(may_set(tx, &agents::permissions(tx, agent)?, &key)?.as_ref())?;
+                    let usage = usage.map(Usage::from).or(replaces.map(|r| r.usage)).unwrap_or(Usage::Shell);
+                    Ok(Card::Secret { name: key, description, usage, replaces })
                 };
                 Ok(Plan::ask_user(vault.db.read(replaces).await?))
             }
@@ -158,15 +155,13 @@ fn vault_set(vault: Vault) -> Tool {
                 Ok(Plan::commit(move |tx| {
                     let old = may_set(tx, &agents::permissions(tx, context.agent)?, &key)?;
                     let text = injectable(value)?;
-                    let new = old.is_none();
+                    let new = fillable(old.as_ref())?.is_none();
                     let (kept, value) = match old {
                         None if plain => (Usage::Shell, Value::Plain { text }),
                         None => (Usage::Shell, Value::Server { text, algorithm: None }),
                         Some(old) => match old.stored {
                             Stored::Plain(_) => (old.usage, Value::Plain { text }),
-                            Stored::Server(_) => {
-                                (old.usage, Value::Server { text, algorithm: old.identity.map(|i| i.algorithm) })
-                            }
+                            Stored::Server(_) => (old.usage, Value::Server { text, algorithm: None }),
                             Stored::Passkey(_) => {
                                 refuse!("{key} 由用户的 passkey 锁着，你换不了：用 request_secret 请用户填")
                             }

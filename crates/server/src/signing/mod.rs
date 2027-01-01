@@ -367,8 +367,8 @@ impl Draft {
                 if solana::is_message(&message.bytes) {
                     return Err("message：这段字节是一笔 Solana 交易的消息，签交易用 solana_transaction".into());
                 }
-                if ssh::is_certificate(&message.bytes) {
-                    return Err("message：这段字节是一张 SSH 证书，签证书用 ssh_certificate".into());
+                if ssh::is_ours(&message.bytes) {
+                    return Err("message：这段字节是 SSH 用的，签证书用 ssh_certificate".into());
                 }
                 Content::SolanaMessage(message)
             }
@@ -651,6 +651,13 @@ mod tests {
         let stranger = Key::Ed25519(SigningKey::from_bytes(&[1; 32])).identity();
         assert!(Content::SolanaTransaction(tx.clone()).to_sign(&stranger, 0).unwrap_err().contains("不需要"));
         assert!(message(&eth::hex(&tx.message), "hex").read().unwrap_err().contains("solana_transaction"));
+        // 还不认得的消息版本，和 SSH 认的各种字节
+        let refused = |bytes: &[u8]| message(&eth::hex(bytes), "hex").read().is_err();
+        assert!(refused(b"\x81something new"));
+        for kind in ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa", "sk-ssh-ed25519", "sk-ecdsa-sha2-nistp256"] {
+            assert!(refused(format!("\0\0\0\x20{kind}-cert-v01@openssh.com…").as_bytes()), "{kind}");
+        }
+        assert!(refused(b"SSHSIG\0\0\0\x04file") && !refused("普通的话".as_bytes()));
         let wire = BASE64_STANDARD.decode(v["solanaV0"]["unsigned"].as_str().unwrap()).unwrap();
         assert!(solana::Transaction::parse(&wire[..wire.len() - 1]).is_err());
         assert!(solana::Transaction::parse(&[wire, vec![0]].concat()).is_err());
