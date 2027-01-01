@@ -37,7 +37,7 @@ async fn load(context: &Context, path: &str, max: u64) -> Result<String, Problem
 }
 
 async fn read(context: &Context, path: &str, offset: u64) -> Result<FileChunk, Problem> {
-    let operation = ReadFile { path: path.into(), offset, limit: Limit::MAX };
+    let operation = ReadFile { path: path.into(), within: None, offset, limit: Limit::MAX };
     context.repeat(operation).await.map_err(|e| e.during(format!("读不了 {path}")))
 }
 

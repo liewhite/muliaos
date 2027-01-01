@@ -63,7 +63,7 @@ fn ended(settled: &Settled<ShellDone>) -> (ShellEnd, &str) {
 }
 
 fn read(path: &str) -> ReadFile {
-    ReadFile { path: path.into(), offset: 0, limit: Limit::MAX }
+    ReadFile { path: path.into(), within: None, offset: 0, limit: Limit::MAX }
 }
 
 fn create(path: &str, content: Vec<u8>) -> WriteFiles {

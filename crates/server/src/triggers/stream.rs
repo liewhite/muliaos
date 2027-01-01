@@ -216,7 +216,7 @@ impl Triggers {
     /// 从 `offset` 起读出完整的行。命令已经退出的，最后半行也算一行。
     async fn read(&self, workspace: &Workspace, call: CallId, offset: u64, ended: bool) -> Result<Read> {
         let limit = Limit::try_from(CHUNK).expect("well below the protocol limit");
-        let request = workspace.request(ReadFile { path: log(call), offset, limit }, Default::default());
+        let request = workspace.request(ReadFile { path: log(call), within: None, offset, limit }, Default::default());
         let chunk = match self.execution().repeatable(request).await {
             Ok(Settled::Done(chunk)) => chunk,
             Ok(Settled::Failed(failure)) => return Ok(Read::Failed(failure.message)),

@@ -129,6 +129,10 @@ impl Runner {
                 Ok(()) => Outcome::Done(Done::WriteFiles),
                 Err(failure) => failed(failure),
             },
+            Operation::ListDir(op) => match blocking(move || files::list(&cwd, &op)).await {
+                Ok(listing) => Outcome::Done(Done::ListDir(listing)),
+                Err(e) => failed(nothing_done(e)),
+            },
         }
     }
 

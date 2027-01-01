@@ -1,13 +1,17 @@
-//! 读一段文件、按前提写一批文件。都是阻塞的。
+//! 读一段文件、按前提写一批文件、列目录。都是阻塞的。
 
 use std::collections::HashSet;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail, ensure};
-use muliao_protocol::{Bytes, Effect, Expect, Failure, FileChunk, ReadFile, Sha256, WriteFile, WriteFiles};
+use muliao_protocol::{
+    Bytes, DirEntry, Effect, EntryKind, Expect, Failure, FileChunk, ListDir, Listing, MAX_LISTED, ReadFile, Sha256,
+    WriteFile, WriteFiles,
+};
 
 use crate::disk::{self, ReplaceError, Target};
 
@@ -20,8 +24,26 @@ pub fn resolve(cwd: &Path, home: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// `cwd` 里的 `within` 里的 `path` 真正在哪里；走到底之后不在里面就是错误，没有这样东西是 None。
+fn confine(cwd: &Path, within: &str, path: &str) -> Result<Option<PathBuf>> {
+    let mut base = fs::canonicalize(cwd).with_context(|| cwd.display().to_string())?;
+    for part in [within, path] {
+        let real = match fs::canonicalize(base.join(part)) {
+            Ok(real) => real,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+            Err(e) => return Err(e).with_context(|| part.to_string()),
+        };
+        ensure!(real.starts_with(&base), "{part} leads outside the directory");
+        base = real;
+    }
+    Ok(Some(base))
+}
+
 pub fn read(cwd: &Path, home: &Path, op: &ReadFile) -> Result<FileChunk> {
-    let path = resolve(cwd, home, &op.path);
+    let path = match &op.within {
+        None => resolve(cwd, home, &op.path),
+        Some(within) => confine(cwd, within, &op.path)?.with_context(|| format!("{} does not exist", op.path))?,
+    };
     let context = || path.display().to_string();
     // 先看种类：打开命名管道会一直等
     let meta = fs::metadata(&path).with_context(context)?;
@@ -31,6 +53,30 @@ pub fn read(cwd: &Path, home: &Path, op: &ReadFile) -> Result<FileChunk> {
     let mut content = Vec::new();
     file.take(op.limit.get() as u64).read_to_end(&mut content).with_context(context)?;
     Ok(FileChunk { content: Bytes(content), size: meta.len() })
+}
+
+pub fn list(cwd: &Path, op: &ListDir) -> Result<Option<Listing>> {
+    let Some(dir) = confine(cwd, &op.within, &op.path)? else { return Ok(None) };
+    let entry = |found: io::Result<fs::DirEntry>| -> io::Result<DirEntry> {
+        let found = found?;
+        // 跟着符号链接走；看不了的（断了的链接、没有权限）照样列出来
+        let meta = fs::metadata(found.path()).ok();
+        let kind = match &meta {
+            Some(m) if m.is_dir() => EntryKind::Dir,
+            Some(m) if m.is_file() => EntryKind::File { size: m.len() },
+            Some(_) | None => EntryKind::Other,
+        };
+        let modified = meta.and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok());
+        let name = found.file_name().to_string_lossy().into_owned();
+        Ok(DirEntry { name, kind, modified: modified.map(|t| t.as_millis() as i64) })
+    };
+    let context = || dir.display().to_string();
+    let found = fs::read_dir(&dir).with_context(context)?;
+    let mut entries: Vec<_> = found.map(entry).collect::<io::Result<_>>().with_context(context)?;
+    entries.sort_by(|a, b| (a.kind != EntryKind::Dir, &a.name).cmp(&(b.kind != EntryKind::Dir, &b.name)));
+    let omitted = entries.len().saturating_sub(MAX_LISTED) as u64;
+    entries.truncate(MAX_LISTED);
+    Ok(Some(Listing { entries, omitted }))
 }
 
 /// 同时来的两批各自「核对再写」不能交错，否则前提白核对。
@@ -244,10 +290,53 @@ mod tests {
         fs::write(dir.path().join("f"), "0123456789").unwrap();
         let r = |path: &str, offset, limit| {
             let limit = Limit::try_from(limit).unwrap();
-            read(dir.path(), dir.path(), &ReadFile { path: path.into(), offset, limit })
+            read(dir.path(), dir.path(), &ReadFile { path: path.into(), within: None, offset, limit })
         };
         assert_eq!(r("f", 3, 4).unwrap(), FileChunk { content: Bytes("3456".into()), size: 10 });
         assert_eq!(r("f", 20, 4).unwrap(), FileChunk { content: Bytes::default(), size: 10 });
         assert!(r(".", 0, 1).is_err() && r("missing", 0, 1).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_outside_is_read_or_listed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        fs::create_dir_all(cwd.join("site/a/sub")).unwrap();
+        for file in ["secret", "work/private", "work/site/a/index.html"] {
+            fs::write(dir.path().join(file), "text").unwrap();
+        }
+        symlink(dir.path(), cwd.join("site/out")).unwrap();
+        symlink("../../private", cwd.join("site/a/up")).unwrap();
+        symlink("index.html", cwd.join("site/a/same")).unwrap();
+        symlink("nowhere", cwd.join("site/a/broken")).unwrap();
+
+        let read = |within: &str, path: &str| {
+            let within = Some(within.to_string());
+            super::read(&cwd, dir.path(), &ReadFile { path: path.into(), within, offset: 0, limit: Limit::MAX })
+        };
+        assert!(read("", "private").is_ok() && read("site/a", "same").is_ok() && read("", "site/a/up").is_ok());
+        let absolute = cwd.join("private");
+        for (within, path) in [
+            ("", "../secret"),
+            ("..", "secret"),
+            ("site/out", "secret"),
+            ("site/a", "up"),
+            ("site/a", "../../private"),
+            ("site/a", absolute.to_str().unwrap()),
+        ] {
+            let why = read(within, path).unwrap_err().to_string();
+            assert!(why.contains("outside"), "{within} {path}: {why}");
+        }
+        assert!(read("", "~/secret").is_err(), "the home directory is not known here");
+
+        let list = |within: &str, path: &str| list(&cwd, &ListDir { within: within.into(), path: path.into() });
+        let all = list("site/a", "").unwrap().unwrap();
+        let names: Vec<_> = all.entries.iter().map(|e| &*e.name).collect();
+        assert_eq!(names, ["sub", "broken", "index.html", "same", "up"]);
+        assert_eq!((all.entries[1].kind, all.entries[3].kind), (EntryKind::Other, EntryKind::File { size: 4 }));
+        assert!(all.entries[2].modified.is_some() && all.omitted == 0);
+        assert!(list("", "gone").unwrap().is_none() && list("site/out", "").is_err() && list("", "private").is_err());
     }
 }

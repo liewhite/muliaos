@@ -1,5 +1,6 @@
 //! 工作目录里的工具：执行命令、读写文件。
 
+pub mod browse;
 mod files;
 pub mod shell;
 
