@@ -16,7 +16,7 @@ export function Skill({ name, file, agents, changes }: { name: string; file: str
   const picker = useRef<HTMLInputElement>(null)
   const action = useAction()
   if (value === null) return <Missing error={error} />
-  const { skill, files } = value
+  const { skill, files, grants } = value
   const shown = files.find((f) => f.path === file)
   const show = (path: string, how: 'push' | 'replace' = 'push') => go({ page: 'manage', at: { kind: 'skill', name, file: path } }, how)
   const at = (path: string) => `skill/${name}/${path}`
@@ -90,6 +90,29 @@ export function Skill({ name, file, agents, changes }: { name: string; file: str
         </ul>
       </Section>
       {shown === undefined ? <p className="text-sm text-muted">没有 {file}，可能已经删除了</p> : <Content key={shown.path} at={at(shown.path)} file={shown} remove={() => remove(shown.path)} />}
+      {grants.length > 0 && (
+        <Section title="不再问就能执行的">
+          <ul className="flex flex-col gap-2">
+            {grants.map((g) => (
+              <li key={g.id} className="flex items-center gap-2 text-sm">
+                <span className="min-w-0">
+                  <span className="block font-mono text-xs break-all">{[g.script, ...g.args].join(' ')}</span>
+                  <span className="text-xs text-muted">
+                    {g.agent.name}
+                    {g.secrets.length > 0 && `，用 ${g.secrets.join('、')}`}
+                    {!g.current && '，脚本改过了，下次还是会问'}
+                  </span>
+                </span>
+                <span className="ml-auto shrink-0">
+                  <Button disabled={action.busy} onClick={() => void action.run(() => api.actOnResource({ kind: 'revoke_grant', id: g.id }))}>
+                    收回
+                  </Button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
       <Section title="谁能用">
         <Users users={skill.users} />
       </Section>

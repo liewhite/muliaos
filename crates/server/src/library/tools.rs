@@ -2,16 +2,17 @@
 
 use std::num::NonZeroU64;
 
-use muliao_protocol::{Bytes, Expect, Sha256, WriteFile, WriteFiles};
+use muliao_protocol::{Bytes, Expect, WriteFile, WriteFiles};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::grants::{self, Script};
 use super::{Place, skill, version};
 use crate::agents;
 use crate::db::Db;
-use crate::text::{self, Edit, Listing, Locator};
+use crate::text::{self, Edit, Listing, Locator, quote};
 use crate::tools::{Order, Output, Plan, Problem, Tool, rejected};
-use crate::vault::{Purpose, Vault};
+use crate::vault::{Deed, Obtained, Purpose, Vault};
 use crate::workspace;
 
 pub fn all(db: &Db, vault: &Vault) -> Vec<Tool> {
@@ -210,22 +211,39 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 if !content.starts_with(b"#!") {
                     return Err(rejected(format!("{script} 第一行不是 shebang（如 #!/usr/bin/env python3）")));
                 }
-                if head.approval.contains(&script) {
-                    return Err(rejected(format!(
-                        "{script} 每次执行前要用户批准，平台现在还不能请求批准，请用户自己执行"
-                    )));
-                }
-                let secrets = vault.issue(agent, secrets, Purpose::Script).await?;
+                let mut names = secrets;
+                names.sort();
+                names.dedup();
+                let run = Script {
+                    agent,
+                    skill: skill.clone(),
+                    script: script.clone(),
+                    args: args.clone(),
+                    secrets: names.clone(),
+                    files_hash: grants::fingerprint(&files),
+                };
+                let granted = run.clone();
+                let approval =
+                    head.approval.contains(&script) && !db.read(move |tx| grants::exists(tx, &granted)).await?;
+                let deed = Deed {
+                    title: format!("执行 skill {skill} 的脚本 {script}"),
+                    what: show(&run, content, &files),
+                    approval,
+                };
+                let secrets = match vault.obtain(&context, names, Purpose::Script, deed).await? {
+                    Obtained::Ask(plan) => return Ok(plan),
+                    Obtained::Ready { secrets, always } => {
+                        // 记多少次都一样，所以准备时就记
+                        if always && approval {
+                            db.write(move |tx| grants::add(tx, &run)).await?;
+                        }
+                        secrets
+                    }
+                };
 
                 // 目录名由内容决定，所以重放多少次都一样，正在用它的脚本也不会被换掉
-                let all: Vec<u8> = files
-                    .iter()
-                    .flat_map(|(path, content)| {
-                        [Sha256::of(path.as_bytes()).to_string(), Sha256::of(content).to_string()]
-                    })
-                    .flat_map(String::into_bytes)
-                    .collect();
-                let dir = format!(".cache/muliao/skills/{skill}-{}", version(&all));
+                let content: String = grants::digest(&files).to_string().chars().take(12).collect();
+                let dir = format!(".cache/muliao/skills/{skill}-{content}");
                 let file = |(path, content): (String, Vec<u8>)| WriteFile {
                     path: format!("~/{dir}/{path}"),
                     content: Bytes(content),
@@ -244,7 +262,21 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
     )
 }
 
-/// 让 shell 当成一个原样的词。
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
+/// 给用户看的：执行什么。内容变了指纹就变，所以批准的总是看到的这一份。
+fn show(run: &Script, content: &[u8], files: &[(String, Vec<u8>)]) -> String {
+    const MOST: usize = 20_000;
+    let words: Vec<_> = [&run.script].into_iter().chain(&run.args).map(|word| quote(word)).collect();
+    let secrets = if run.secrets.is_empty() { "不用".into() } else { run.secrets.join("、") };
+    let others: Vec<_> = files.iter().map(|(path, _)| path.as_str()).filter(|path| *path != run.script).collect();
+    let others = if others.is_empty() { "没有".into() } else { others.join("、") };
+    let text = String::from_utf8_lossy(content);
+    let hidden = text.chars().count().saturating_sub(MOST);
+    let cut =
+        if hidden > 0 { format!("（太长，后面还有 {hidden} 字没有显示）\n") } else { String::new() };
+    let text: String = text.chars().take(MOST).collect();
+    format!(
+        "{}\nsecret：{secrets}\n同一个 skill 的其余文件：{others}\n文件指纹：{}\n{cut}\n{text}",
+        words.join(" "),
+        run.files_hash
+    )
 }

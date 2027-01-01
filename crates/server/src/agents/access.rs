@@ -242,9 +242,10 @@ pub enum Grant<'a> {
     Admin,
 }
 
-/// 有没有人是专门给了权限才用它的。admin 什么都能用，不算。
+/// 有没有人是专门给了权限才用它、改它的。admin 什么都能用，不算。
 pub fn in_use(by: &[Permissions], asset: &Asset) -> bool {
-    by.iter().any(|p| matches!(p.judge(Action::Use, &asset.item()), Verdict::Granted(Grant::Rule(_))))
+    let given = |p: &Permissions, action| matches!(p.judge(action, &asset.item()), Verdict::Granted(Grant::Rule(_)));
+    by.iter().any(|p| given(p, Action::Use) || given(p, Action::Write))
 }
 
 #[cfg(test)]
@@ -296,6 +297,16 @@ mod tests {
         assert_eq!(told("aa"), (true, Some("ops"), "use:skill:a*"));
         assert_eq!(told("ab"), (false, None, "*:skill:ab"));
         assert_eq!(who.judge(Action::Write, &skill("aa", None)), Verdict::Nothing);
+    }
+
+    #[test]
+    fn any_rule_that_grants_it_keeps_it_in_use() {
+        let asset = Asset { kind: Kind::Skill, name: "a".into(), owner: Some(AgentId::new()) };
+        let used = |admin, rules| {
+            in_use(&[Permissions { agent: AgentId::new(), admin, rules: vec![Layer { role: None, rules }] }], &asset)
+        };
+        assert!(used(false, rules(&["use:skill:a"], &[])) && used(false, rules(&["write:skill:a"], &[])));
+        assert!(!used(true, rules(&[], &[])) && !used(false, rules(&["*:skill:a"], &["*:skill:a"])));
     }
 
     #[test]

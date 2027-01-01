@@ -4,6 +4,8 @@ pub mod browse;
 mod files;
 pub mod shell;
 
+pub use files::keep;
+
 use crate::tools::Tool;
 use crate::vault::Vault;
 

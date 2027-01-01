@@ -1,5 +1,7 @@
 //! 网页看得到的样子，也是生成到前端的接口类型。协议数据（思考块、签名）不给。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -8,7 +10,8 @@ use crate::files;
 use crate::models::{Part, Stop};
 use crate::notices::Target;
 use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source, Wait, What};
-use crate::tools::{Answer, Ask, Card, CardReply, Output};
+use crate::tools::{Answer, Ask, Card, Output, shown_args};
+use crate::vault;
 
 #[derive(Debug, Serialize, TS)]
 pub struct Overview {
@@ -35,18 +38,54 @@ pub struct Todo {
     pub item: i64,
     pub position: usize,
     pub card: Card,
+    /// 答复时带上，见 [`AnswerCard`]
+    pub mark: String,
     /// 什么时候问的，Unix 毫秒
     #[ts(type = "number")]
     pub at: i64,
 }
 
 /// 处理一张卡。
-#[derive(Debug, Deserialize, TS)]
+#[derive(Deserialize, TS)]
 pub struct AnswerCard {
     #[ts(type = "number")]
     pub item: i64,
     pub position: usize,
-    pub reply: CardReply,
+    /// 看到的是哪张卡：它的 `mark`
+    pub mark: String,
+    pub reply: Reply,
+}
+
+/// 用户在卡上填的。
+#[derive(Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(rename = "CardReply")]
+pub enum Reply {
+    /// 每个问题选了什么，或自己写的
+    Chosen { answers: Vec<Vec<String>> },
+    /// `always`：以后一样的都不再问
+    Approved { always: bool },
+    /// 不准、不提供、不想答；可以说为什么
+    Declined { reason: String },
+    /// 要的 secret 的值
+    Secret { value: vault::Value },
+    /// 用 passkey 解开的值。`minutes`：这段时间里这个 agent 再用不用问
+    Unlocked { values: BTreeMap<String, String>, minutes: Option<u32> },
+    /// 签名（base64），`at`（epoch 秒）同 `/to_sign` 那次的
+    Signed {
+        #[ts(type = "number")]
+        at: i64,
+        signature: String,
+    },
+}
+
+/// 签哪张卡，按哪个时刻签。
+#[derive(Deserialize)]
+pub struct ToSign {
+    pub item: i64,
+    pub position: usize,
+    pub mark: String,
+    pub at: i64,
 }
 
 /// 保存着的文件，地址是 `/api/files/<hash>?name=<name>`。
@@ -283,7 +322,9 @@ pub enum CallProgress {
     Waiting,
     /// 等用户处理
     AskingUser {
-        card: Card,
+        card: Box<Card>,
+        /// 答复时带上，见 [`AnswerCard`]
+        mark: String,
     },
     /// 等另一个 agent 回答
     AskingThread {
@@ -357,7 +398,9 @@ impl From<Progress> for CallProgress {
             Progress::Waiting | Progress::Answered { answer: Answer::User { .. } | Answer::Thread { .. } } => {
                 Self::Waiting
             }
-            Progress::Asking { ask: Ask::User { card } } => Self::AskingUser { card },
+            Progress::Asking { ask: Ask::User { card } } => {
+                Self::AskingUser { mark: card.mark(), card: Box::new(card) }
+            }
             Progress::Asking { ask: Ask::Thread { session, agent, name } } => {
                 Self::AskingThread { session: session.to_string(), agent, name }
             }
@@ -387,8 +430,8 @@ impl From<Entry> for Item {
                 let pieces = reply.turn.parts.into_iter().filter_map(|part| match part {
                     Part::Text { text, .. } => Some(Piece::Text { text }),
                     Part::ToolCall(call) => calls.next().map(|progress| Piece::Call {
+                        args: shown_args(&call.name, call.args),
                         name: call.name,
-                        args: call.args,
                         progress: progress.into(),
                     }),
                     Part::Opaque { .. } => None,
@@ -433,9 +476,10 @@ mod tests {
     use crate::history::Importance;
     use crate::notices::Device;
     use crate::roster::{NewAgent, Patch};
-    use crate::tools::{Choice, Question};
+    use crate::signing::{Algorithm, Identity, Row};
+    use crate::tools::{Choice, Question, Replaced};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
-    use crate::vault::Usage;
+    use crate::vault::{Lock, Locked, PasskeyBox, Usage, Value};
 
     /// 生成给前端的类型。
     fn typescript() -> String {
@@ -450,7 +494,18 @@ mod tests {
             Card,
             Question,
             Choice,
-            CardReply,
+            Reply,
+            Passkey,
+            PasskeyBox,
+            Locked,
+            Lock,
+            Value,
+            Algorithm,
+            Identity,
+            Row,
+            ScriptGrant,
+            SecretLent,
+            Replaced,
             File,
             Attached,
             Waiting,

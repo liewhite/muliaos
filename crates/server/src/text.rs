@@ -27,6 +27,11 @@ pub fn clip(text: &str, most: usize) -> String {
     }
 }
 
+/// 让 shell 当成一个原样的词。
+pub fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// serde 说类型或值不对时会带上原值，里面可能有密钥；只取「应当是什么」。别的原因是 None。
 pub fn expected(why: &str) -> Option<&str> {
     let (head, expected) = why.rsplit_once(", expected ")?;

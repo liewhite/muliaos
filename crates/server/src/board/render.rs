@@ -68,7 +68,10 @@ impl Render {
     pub fn activity(&self, what: &Activity) -> (String, Option<String>) {
         let text = match what {
             Activity::Created => "建了这个 issue".into(),
-            Activity::Commented { text } => return ("评论".into(), Some(text.clone())),
+            Activity::Commented { text, files } => {
+                let text = Some(text.clone()).filter(|t| !t.trim().is_empty());
+                return (if files.is_empty() { "评论".into() } else { "附上文件".into() }, text);
+            }
             Activity::HandedOver { text } => return ("交给用户".into(), Some(text.clone())),
             Activity::Retitled { from, to } => format!("把标题从「{from}」改成「{to}」"),
             Activity::Redescribed => "改了描述".into(),
@@ -102,7 +105,11 @@ impl Render {
     pub fn event(&self, Event { at, actor, what, .. }: &Event) -> String {
         let (text, body) = self.activity(what);
         let head = format!("- [{}] {} {text}", time(*at, &self.timezone), self.actor(actor));
-        match body {
+        // 页面上文件另外显示；给模型看的写出编号，用 save_attachment 取
+        let files =
+            what.files().iter().map(|f| format!("附件 {}（{}，{} 字节，编号 {}）", f.name, f.mime, f.size, f.hash));
+        let body: Vec<_> = body.into_iter().chain(files).collect();
+        match (!body.is_empty()).then(|| body.join("\n")) {
             Some(body) => {
                 let body: Vec<_> = body.lines().map(|line| format!("  {line}")).collect();
                 format!("{head}：\n{}", body.join("\n"))

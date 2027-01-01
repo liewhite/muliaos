@@ -27,11 +27,27 @@ export type Todo = { session: string, agent_name: string,
  */
 item: number, position: number, card: Card, 
 /**
+ * 答复时带上，见 [`AnswerCard`]
+ */
+mark: string, 
+/**
  * 什么时候问的，Unix 毫秒
  */
 at: number, };
-export type AnswerCard = { item: number, position: number, reply: CardReply, };
-export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, };
+export type AnswerCard = { item: number, position: number, 
+/**
+ * 看到的是哪张卡：它的 `mark`
+ */
+mark: string, reply: CardReply, };
+export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, } | { "kind": "secret", name: string, description: string, usage: SecretUsage, 
+/**
+ * 已经有这个，填了就换掉；原来是这样的
+ */
+replaces: SecretReplaced | null, } | { "kind": "unlock", title: string, what: string, secrets: Array<Locked>, } | { "kind": "sign", key: string, signer: Identity, title: string, 
+/**
+ * 签的是什么，从内容本身解出来的
+ */
+rows: Array<Row>, sealed: PasskeyBox, };
 export type Question = { 
 /**
  * 完整的问题
@@ -58,7 +74,54 @@ label: string,
  * 选它意味着什么（不明显时写）
  */
 description: string, };
-export type CardReply = { "kind": "chosen", answers: Array<Array<string>>, } | { "kind": "approved", always: boolean, } | { "kind": "declined", reason: string, };
+export type CardReply = { "kind": "chosen", answers: Array<Array<string>>, } | { "kind": "approved", always: boolean, } | { "kind": "declined", reason: string, } | { "kind": "secret", value: SecretValue, } | { "kind": "unlocked", values: { [key in string]: string }, minutes: number | null, } | { "kind": "signed", at: number, signature: string, };
+export type Passkey = { 
+/**
+ * 绑在哪个域名上
+ */
+rp: string, credential: string, };
+export type PasskeyBox = { 
+/**
+ * 绑在哪个域名上
+ */
+rp: string, 
+/**
+ * 哪把 passkey（base64url）
+ */
+credential: string, 
+/**
+ * base64
+ */
+iv: string, 
+/**
+ * base64
+ */
+ciphertext: string, };
+export type Locked = { name: string, sealed: PasskeyBox, };
+export type SecretLock = { "kind": "server" } | { "kind": "passkey", sealed: PasskeyBox, } | { "kind": "plain", value: string, };
+export type SecretValue = { "kind": "server", text: string, algorithm: Algorithm | null, } | { "kind": "passkey", sealed: PasskeyBox, identity: Identity | null, } | { "kind": "plain", text: string, };
+export type Algorithm = "ed25519" | "secp256k1";
+export type Identity = { algorithm: Algorithm, 
+/**
+ * ed25519 是公钥的 base58（就是 Solana 地址），secp256k1 是以太坊地址
+ */
+address: string, };
+export type Row = { label: string, value: string, };
+export type ScriptGrant = { id: number, agent: Who, script: string, args: Array<string>, secrets: Array<string>, 
+/**
+ * 脚本没改过，还管用
+ */
+current: boolean, };
+export type SecretLent = { id: string, agent: Who, 
+/**
+ * Unix 毫秒
+ */
+until: number, };
+export type SecretReplaced = { usage: SecretUsage, 
+/**
+ * 由用户的 passkey 锁着
+ */
+locked: boolean, };
 export type File = { hash: string, name: string, mime: string, size: number, };
 export type Attached = { hash: string, name: string, };
 export type Waiting = { 
@@ -139,7 +202,11 @@ at: number, body: ItemBody, };
 export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: string | null, text: string, files: Array<File>, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
 export type ReplyEnd = "complete" | "cut";
 export type Piece = { "kind": "text", text: string, } | { "kind": "call", name: string, args: string, progress: CallProgress, };
-export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
+export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, 
+/**
+ * 答复时带上，见 [`AnswerCard`]
+ */
+mark: string, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
 export type Live = { doing: Doing, 
 /**
  * 出了什么错，在等着重试
@@ -196,7 +263,7 @@ at: number, who: string, what: string,
 /**
  * 评论、错误等的正文
  */
-body: string | null, 
+body: string | null, files: Array<File>, 
 /**
  * 说的话，而不是改动
  */
@@ -213,7 +280,7 @@ current: boolean, state: State, };
 export type NewIssue = { title: string, description: string, status: Status, priority: Priority, owner: string, assignee: AssignTo, upstream: Array<number>, };
 export type AssignTo = { "kind": "nobody" } | { "kind": "user" } | { "kind": "agent", id: string, };
 export type IssueCreated = { id: number, };
-export type IssueAction = { "kind": "comment", text: string, } | { "kind": "edit" } & IssueEdit | { "kind": "approve" } | { "kind": "send_back", reason: string, } | { "kind": "start" } | { "kind": "stop", status: Status, message: string | null, } | { "kind": "replace_session", session: string, } | { "kind": "delete" };
+export type IssueAction = { "kind": "comment", text: string, files: Array<Attached>, } | { "kind": "edit" } & IssueEdit | { "kind": "approve" } | { "kind": "send_back", reason: string, } | { "kind": "start" } | { "kind": "stop", status: Status, message: string | null, } | { "kind": "replace_session", session: string, } | { "kind": "delete" };
 export type IssueEdit = { title?: string, description?: string, status?: Status, priority?: Priority, owner?: string, assignee?: AssignTo, upstream: Array<number>, };
 export type Trigger = { id: string, name: string, agent: Who, prompt: string, how: How, phase: Phase, 
 /**
@@ -434,6 +501,10 @@ roles: Array<string>,
  */
 allow: Array<string>, deny: Array<string>, 
 /**
+ * 配置是哪一版，改的时候带上
+ */
+version: string, 
+/**
  * 最终能用什么
  */
 access: Access, };
@@ -488,7 +559,11 @@ export type AccessDraft = {
  * 改哪个 agent；新建的没有
  */
 agent: string | null, roles: Array<string>, allow: Array<string>, deny: Array<string>, };
-export type AgentAction = { "kind": "edit" } & AgentEdit | { "kind": "archive", archived: boolean, } | { "kind": "default", default: boolean, } | { "kind": "delete" };
+export type AgentAction = { "kind": "edit", 
+/**
+ * 看着哪一版改的
+ */
+version: string, change: AgentEdit, } | { "kind": "archive", archived: boolean, } | { "kind": "default", default: boolean, } | { "kind": "delete" };
 export type AgentEdit = { name?: string, description?: string, 
 /**
  * `<服务商>:<模型>`；空的表示用默认模型
@@ -508,6 +583,10 @@ client?: string, workspace?: string,
 roles?: Array<string>, allow?: Array<string>, deny?: Array<string>, };
 export type RoleDetail = { name: string, description: string, allow: Array<string>, deny: Array<string>, 
 /**
+ * 是哪一版，改的时候带上
+ */
+version: string, 
+/**
  * 内置的不能删
  */
 builtin: boolean, 
@@ -520,7 +599,11 @@ users: Array<Who>,
  */
 access: Access, };
 export type NewRole = { name: string, description: string, allow: Array<string>, deny: Array<string>, };
-export type RoleAction = { "kind": "edit" } & RoleEdit | { "kind": "delete" };
+export type RoleAction = { "kind": "edit", 
+/**
+ * 看着哪一版改的
+ */
+version: string, change: RoleEdit, } | { "kind": "delete" };
 export type RoleEdit = { description?: string, allow?: Array<string>, deny?: Array<string>, };
 export type Resources = { 
 /**
@@ -561,7 +644,7 @@ description: string,
  * 没有就是平台的
  */
 owner: Who | null, users: Array<AccessUser>, };
-export type SkillDetail = { skill: Skill, files: Array<SkillFile>, };
+export type SkillDetail = { skill: Skill, files: Array<SkillFile>, grants: Array<ScriptGrant>, };
 export type SkillFile = { path: string, size: number, 
 /**
  * 覆盖它时要给
@@ -571,12 +654,24 @@ version: string,
  * 能当文字看和改
  */
 text: boolean, };
-export type SecretAbout = { name: string, description: string, usage: SecretUsage, 
+export type SecretAbout = { name: string, description: string, usage: SecretUsage, lock: SecretLock, 
+/**
+ * 密钥对的公开身份
+ */
+identity: Identity | null, 
+/**
+ * 它给人看的写法
+ */
+rows: Array<Row>, 
 /**
  * 没有就是平台的
  */
-owner: Who | null, users: Array<AccessUser>, };
-export type SecretUsage = "shell" | "scripts";
+owner: Who | null, users: Array<AccessUser>, 
+/**
+ * 用户准许了谁在一段时间里随时用它
+ */
+lent: Array<SecretLent>, };
+export type SecretUsage = "shell" | "scripts" | "sign";
 export type ResourceText = { 
 /**
  * 不是文本就没有
@@ -594,13 +689,17 @@ version: string | null,
 /**
  * 要是新建 skill，归哪个 agent；没有就是平台的
  */
-owner: string | null, } | { "kind": "delete", at: string, } | { "kind": "give_skill", skill: string, owner: string | null, };
-export type NewSecret = { name: string, description: string, usage: SecretUsage, value: string, 
+owner: string | null, } | { "kind": "delete", at: string, } | { "kind": "give_skill", skill: string, owner: string | null, } | { "kind": "revoke_grant", id: number, };
+export type NewSecret = { name: string, description: string, usage: SecretUsage, value: SecretValue, 
 /**
  * 没有就是平台的
  */
 owner: string | null, };
-export type SecretAction = { "kind": "set", value: string, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
+export type SecretAction = { "kind": "set", usage: SecretUsage, value: SecretValue, } | { "kind": "lend", agent: string, 
+/**
+ * 解开的是哪一份密文
+ */
+sealed: PasskeyBox, value: string, minutes: number, } | { "kind": "take_back", id: string, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
 export type SecretEdit = { description?: string, usage?: SecretUsage, };
 export type Folder = { 
 /**

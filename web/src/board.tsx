@@ -7,6 +7,7 @@ import { IssueForm } from './issue-form'
 import { Markdown } from './markdown'
 import { Dot, isUnread } from './notices'
 import { go, type Route, url } from './route'
+import { Files } from './files'
 import { Alert, Composer, Field, Link, Missing, Nothing, Panes, Select, Spinner, time, useAction } from './ui'
 
 export const STATUS: Record<Status, string> = {
@@ -258,14 +259,14 @@ function Shown({ detail, sendBack, trouble, issues, edit }: { detail: IssueDetai
       </div>
       <div className="border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div className="mx-auto max-w-3xl">
-          <Composer hint="写评论…" attach={false} submit={({ text }) => act({ kind: 'comment', text })} />
+          <Composer hint="写评论…" submit={({ text, files }) => act({ kind: 'comment', text, files })} />
         </div>
       </div>
     </div>
   )
 }
 
-function Event({ event: { at, who, what, body, said, session } }: { event: IssueEvent }) {
+function Event({ event: { at, who, what, body, files, said, session } }: { event: IssueEvent }) {
   const head = (
     <span className="text-xs text-muted">
       {session === null ? (
@@ -278,11 +279,12 @@ function Event({ event: { at, who, what, body, said, session } }: { event: Issue
       {what} · {time(at)}
     </span>
   )
-  if (body === null) return head
+  if (body === null && files.length === 0) return head
   return (
     <div className={`flex flex-col gap-1 ${said ? 'rounded-2xl bg-surface px-3.5 py-2.5 shadow-sm' : ''}`}>
       {head}
-      {said ? <Markdown text={body} /> : <pre className="max-h-60 overflow-auto text-xs whitespace-pre-wrap text-muted">{body}</pre>}
+      {body !== null && (said ? <Markdown text={body} /> : <pre className="max-h-60 overflow-auto text-xs whitespace-pre-wrap text-muted">{body}</pre>)}
+      <Files files={files} />
     </div>
   )
 }

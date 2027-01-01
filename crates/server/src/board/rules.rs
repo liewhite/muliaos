@@ -109,7 +109,7 @@ pub fn remark(before: Option<&Issue>, after: &Issue, by: &Actor, said: Option<St
     let moved = before.is_none_or(|b| !with_user(b) || b.status != after.status);
     let handed = *by != Actor::User && with_user(after) && !after.status.is_finished() && moved;
     match (handed, said) {
-        (false, text) => Ok(text.map(|text| Activity::Commented { text })),
+        (false, text) => Ok(text.map(|text| Activity::Commented { text, files: vec![] })),
         (true, Some(text)) => Ok(Some(Activity::HandedOver { text })),
         (true, None) => {
             refuse!("把 issue 交给用户要写明要他做什么（改的时候写在 message，新建时写在 description）；什么都没改")
@@ -167,7 +167,7 @@ mod tests {
     }
 
     fn comment() -> Activity {
-        Activity::Commented { text: "话".into() }
+        Activity::Commented { text: "话".into(), files: vec![] }
     }
 
     #[test]

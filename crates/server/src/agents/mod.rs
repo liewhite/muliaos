@@ -47,7 +47,7 @@ impl std::str::FromStr for AgentId {
 }
 
 /// 一个 agent 的工作目录在哪里。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Workspace {
     pub client: ClientId,
     pub path: String,
@@ -69,7 +69,7 @@ pub struct Agent {
 }
 
 /// 可以改的部分。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Config {
     pub name: String,
     /// 它是干什么的；别的 agent 按它决定找谁
@@ -279,7 +279,7 @@ pub fn remove(tx: &Transaction, id: AgentId) -> Result<()> {
 // ---- 角色与权限 ----
 
 /// 一组规则。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Role {
     pub name: String,
     pub description: String,

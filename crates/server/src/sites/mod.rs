@@ -112,11 +112,15 @@ impl Sites {
         Ok(Ticket(format!("{end}.{signature}")))
     }
 
-    /// 凭链接打开页面所在的目录；签名不对或过期了就是 None。
+    /// 凭链接打开页面所在的目录；签名不对或过期了就是 None。归档的 agent 的页面不给看。
     pub async fn open(&self, site: &Site, ticket: &Ticket) -> Result<Option<Tree>, BrowseError> {
         let key = self.db.read(key).await?;
         if !is_valid(&key, site, ticket, now() / 1000)? {
             return Ok(None);
+        }
+        let agent = site.agent;
+        if self.db.read(move |tx| agents::get(tx, agent)).await?.archived {
+            return Err(BrowseError::Refused("它的 agent 已经归档".into()));
         }
         let within = format!("{DIR}/{}", site.name);
         Tree::open(&self.db, &self.execution, site.agent, within).await.map(Some)

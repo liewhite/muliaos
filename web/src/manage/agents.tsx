@@ -189,7 +189,8 @@ function New({ changes }: { changes: number }) {
   return <Form title="新建 agent" label="新建" agent={null} was={was} choices={choices} submit={create} cancel={() => go({ page: 'manage', at: { kind: 'agents' } })} />
 }
 
-function Edit({ before, changes, done }: { before: AgentDetail; changes: number; done: () => void }) {
+function Edit({ before: latest, changes, done }: { before: AgentDetail; changes: number; done: () => void }) {
+  const [before] = useState(latest) // 打开表单时的样子：版本和内容要是同一份
   const { value: choices, error } = useFetched('choices', changes, api.agentChoices)
   if (choices === null) return <Missing error={error} />
   const { summary, model, client, workspace, roles, allow, deny } = before
@@ -217,7 +218,7 @@ function Edit({ before, changes, done }: { before: AgentDetail; changes: number;
       ...(now.allow !== was.allow && { allow: lines(now.allow) }),
       ...(now.deny !== was.deny && { deny: lines(now.deny) }),
     }
-    if (Object.keys(change).length > 0) await api.actOnAgent(summary.id, { kind: 'edit', ...change })
+    if (Object.keys(change).length > 0) await api.actOnAgent(summary.id, { kind: 'edit', version: before.version, change })
     done()
   }
   return <Form title={`编辑 ${summary.name}`} label="保存" agent={summary.id} was={was} choices={choices} submit={save} cancel={done} />

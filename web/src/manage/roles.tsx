@@ -104,7 +104,8 @@ function Detail({ role }: { role: RoleDetail }) {
   )
 }
 
-function Form({ before, done }: { before: RoleDetail | null; done: (name: string | null) => void }) {
+function Form({ before: latest, done }: { before: RoleDetail | null; done: (name: string | null) => void }) {
+  const [before] = useState(latest) // 打开表单时的样子：版本和内容要是同一份
   const choices = useFetched('choices', 0, api.agentChoices)
   const items: AccessItem[] = choices.value?.items ?? []
   const [was] = useState({ name: before?.name ?? '', description: before?.description ?? '', allow: before?.allow.join('\n') ?? '', deny: before?.deny.join('\n') ?? '' })
@@ -122,7 +123,7 @@ function Form({ before, done }: { before: RoleDetail | null; done: (name: string
           ...(now.allow !== was.allow && { allow: whole.allow }),
           ...(now.deny !== was.deny && { deny: whole.deny }),
         }
-        if (Object.keys(change).length > 0) await api.actOnRole(before.name, { kind: 'edit', ...change })
+        if (Object.keys(change).length > 0) await api.actOnRole(before.name, { kind: 'edit', version: before.version, change })
       }
       done(now.name)
     })

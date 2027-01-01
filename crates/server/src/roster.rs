@@ -208,8 +208,8 @@ impl Roster {
         agents::create(tx, id, config)
     }
 
-    /// 改配置。
-    pub fn update(&self, tx: &Transaction, id: AgentId, patch: Vetted<Patch>) -> Result<Agent> {
+    /// 改配置。换了工作目录，它的常驻命令跟着换过去。
+    pub fn update(&self, tx: &Transaction, id: AgentId, patch: Vetted<Patch>) -> Result<(Agent, After)> {
         let Vetted { asked, model } = patch;
         let Patch { name, description, model: changed, team, client, workspace, roles, allow, deny } = asked;
         let before = agents::get(tx, id)?.config;
@@ -217,9 +217,12 @@ impl Roster {
             client: client.map(|name| client_named(tx, &name)).transpose()?.unwrap_or(before.workspace.client),
             path: workspace.unwrap_or(before.workspace.path.clone()),
         };
-        if workspace != before.workspace {
+        let moved = if workspace != before.workspace {
             sessions::require_idle(tx, id)?;
-        }
+            self.triggers.relocate(tx, id, workspace.client != before.workspace.client)?
+        } else {
+            After::default()
+        };
         let texts = |rules: &[Rule]| rules.iter().map(|r| r.text().to_string()).collect();
         let (allow, deny) =
             (allow.unwrap_or_else(|| texts(&before.rules.allow)), deny.unwrap_or_else(|| texts(&before.rules.deny)));
@@ -232,7 +235,7 @@ impl Roster {
             workspace,
             roles: roles.unwrap_or(before.roles),
         };
-        agents::update(tx, id, config)
+        Ok((agents::update(tx, id, config)?, moved))
     }
 
     /// 归档的不接新活；空闲时才能归档。
@@ -414,13 +417,13 @@ fn update_agent(roster: Roster) -> Tool {
                 let AgentPatch { agent, name, description, model, team, roles, allow, deny, archived } = patch;
                 let patch = Patch { name, description, model, team, roles, allow, deny, ..Patch::default() };
                 let patch = roster.vet(patch).await?;
-                Ok(Plan::commit(move |tx| {
+                Ok(Plan::commit_after(move |tx| {
                     let Agent { id, .. } = agents::named(tx, &agent)?;
-                    roster.update(tx, id, patch)?;
+                    let (_, after) = roster.update(tx, id, patch)?;
                     if let Some(archived) = archived {
                         roster.set_archived(tx, id, archived)?;
                     }
-                    Ok(Output::ok(pretty(&roster.view(tx, agents::get(tx, id)?)?)?))
+                    Ok((Output::ok(pretty(&roster.view(tx, agents::get(tx, id)?)?)?), after))
                 }))
             }
         },

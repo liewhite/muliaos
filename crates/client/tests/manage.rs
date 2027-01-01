@@ -5,65 +5,12 @@ mod common;
 use std::fs;
 
 use common::model::Answer;
+use common::page::Page;
 use common::until;
 use common::world::World;
-use reqwest::header::{CONTENT_SECURITY_POLICY, COOKIE, RANGE, SET_COOKIE};
-use reqwest::{Client as Http, Method, Response, StatusCode};
+use reqwest::header::{CONTENT_SECURITY_POLICY, RANGE};
+use reqwest::{Client as Http, Method, Response};
 use serde_json::{Value, json};
-
-struct Page<'a> {
-    w: &'a World,
-    http: Http,
-    cookie: String,
-}
-
-impl<'a> Page<'a> {
-    fn login(w: &'a World) -> Self {
-        let mut page = Self { w, http: Http::new(), cookie: String::new() };
-        let response = page.ask(Method::POST, "/api/login", Some(json!({ "password": "open sesame" })));
-        page.cookie = response.headers()[SET_COOKIE].to_str().unwrap().split(';').next().unwrap().into();
-        page
-    }
-
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.http.request(method, format!("http://{}{path}", self.w.server.address)).header(COOKIE, &self.cookie)
-    }
-
-    fn send(&self, request: reqwest::RequestBuilder) -> Response {
-        self.w.server.block(request.send()).unwrap()
-    }
-
-    fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Response {
-        let request = self.request(method, path);
-        self.send(match body {
-            Some(body) => request.json(&body),
-            None => request,
-        })
-    }
-
-    fn get(&self, path: &str) -> Value {
-        let response = self.ask(Method::GET, &format!("/api/{path}"), None);
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        self.w.server.block(response.json()).unwrap()
-    }
-
-    /// 做成了返回答复（没有就是 null），没做成返回状态和原因。
-    fn post(&self, path: &str, body: Value) -> Result<Value, (u16, String)> {
-        let response = self.ask(Method::POST, &format!("/api/{path}"), Some(body));
-        let (status, text) = (response.status(), self.w.server.block(response.text()).unwrap());
-        let value: Value = serde_json::from_str(&text).unwrap_or_default();
-        match status.is_success() {
-            true => Ok(value),
-            false => Err((status.as_u16(), value["error"].as_str().unwrap_or(&text).into())),
-        }
-    }
-
-    /// 被拒绝，原因里有这几个字。
-    fn refused(&self, path: &str, body: Value, why: &str) {
-        let (status, said) = self.post(path, body).unwrap_err();
-        assert!((400..500).contains(&status) && said.contains(why), "{status} {said}");
-    }
-}
 
 fn names(items: &Value) -> Vec<&str> {
     items.as_array().unwrap().iter().map(|i| i["item"]["name"].as_str().unwrap()).collect()
@@ -107,12 +54,24 @@ fn agents_and_roles_are_managed_from_the_page() {
     assert_eq!((&detail()["client"], &detail()["roles"]), (&json!("test"), &json!(["ops"])));
     page.refused("roles/ops", json!({ "kind": "delete" }), "新人");
 
-    page.post(&at, json!({ "kind": "edit", "name": "老手", "roles": [] })).unwrap();
+    let edit = |change: Value| json!({ "kind": "edit", "version": detail()["version"], "change": change });
+    page.post(&at, edit(json!({ "name": "老手", "roles": [] }))).unwrap();
     assert_eq!((&detail()["summary"]["name"], &detail()["summary"]["description"]), (&json!("老手"), &json!("跑腿")));
-    page.refused(&at, json!({ "kind": "edit", "model": "nobody:x" }), "服务商");
-    page.post("roles/ops", json!({ "kind": "edit", "description": "换了" })).unwrap();
-    let roles = page.get("roles");
-    let ops = roles.as_array().unwrap().iter().find(|r| r["name"] == "ops").unwrap();
+    page.refused(&at, edit(json!({ "model": "nobody:x" })), "服务商");
+    // 两处同时改：后存的那份没见过刚加的禁止，不能盖掉它
+    let (one, other) =
+        (edit(json!({ "deny": ["use:tool:run_shell"] })), edit(json!({ "deny": ["use:tool:read_file"] })));
+    page.post(&at, one).unwrap();
+    let (status, why) = page.post(&at, other).unwrap_err();
+    assert!(status == 409 && why.contains("改过"), "{why}");
+    assert_eq!(detail()["deny"], json!(["use:tool:run_shell"]));
+
+    let ops = || page.get("roles").as_array().unwrap().iter().find(|r| r["name"] == "ops").unwrap().clone();
+    let edit = |change: Value| json!({ "kind": "edit", "version": ops()["version"], "change": change });
+    let (one, other) = (edit(json!({ "description": "换了" })), edit(json!({ "allow": [] })));
+    page.post("roles/ops", one).unwrap();
+    assert_eq!(page.post("roles/ops", other).unwrap_err().0, 409);
+    let ops = ops();
     assert_eq!((&ops["description"], &ops["allow"]), (&json!("换了"), &json!(["use:skill:dep*"])));
     page.post("roles/ops", json!({ "kind": "delete" })).unwrap();
     page.refused("roles/base", json!({ "kind": "delete" }), "内置");
@@ -142,14 +101,15 @@ fn a_busy_agent_is_neither_archived_nor_deleted_nor_moved() {
     let page = Page::login(&w);
     let session = w.open("做");
     let at = format!("agents/{}", w.agent);
+    let edit = |change: Value| json!({ "kind": "edit", "version": page.get(&at)["version"], "change": change });
     for action in [
         json!({ "kind": "archive", "archived": true }),
         json!({ "kind": "delete" }),
-        json!({ "kind": "edit", "workspace": "/tmp/elsewhere" }),
+        edit(json!({ "workspace": "/tmp/elsewhere" })),
     ] {
         page.refused(&at, action, "没做完");
     }
-    page.post(&at, json!({ "kind": "edit", "description": "说明随时能改" })).unwrap();
+    page.post(&at, edit(json!({ "description": "说明随时能改" }))).unwrap();
     w.stop(session);
     w.rest(session);
     page.post(&at, json!({ "kind": "delete" })).unwrap();
@@ -203,11 +163,15 @@ fn resources_are_edited_without_overwriting_each_other() {
     page.post("resource", json!({ "kind": "delete", "at": "skill/draw/SKILL.md" })).unwrap();
     assert_eq!(page.get("resources")["skills"], json!([]));
 
-    let secret = json!({ "name": "TOKEN", "description": "令牌", "usage": "shell", "value": "hunter2", "owner": null });
+    let secret = json!({ "name": "TOKEN", "description": "令牌", "usage": "shell", "value": { "kind": "server", "text": "hunter2" }, "owner": null });
     page.post("secrets", secret.clone()).unwrap();
     page.refused("secrets", secret, "已经有");
     page.post("secrets/TOKEN", json!({ "kind": "edit", "usage": "scripts" })).unwrap();
-    page.post("secrets/TOKEN", json!({ "kind": "set", "value": "hunter3" })).unwrap();
+    page.post(
+        "secrets/TOKEN",
+        json!({ "kind": "set", "usage": "scripts", "value": { "kind": "server", "text": "hunter3" } }),
+    )
+    .unwrap();
     page.post("secrets/TOKEN", json!({ "kind": "give", "owner": w.agent.to_string() })).unwrap();
     let all = page.get("resources");
     let about = &all["secrets"][0];
@@ -306,6 +270,13 @@ fn a_page_opens_with_its_link_alone_and_apart_from_the_app() {
     {
         assert_eq!(open(&bad).status(), 404, "{bad}");
     }
+
+    // 归档之后，发出去的链接也打不开
+    let archive = |yes: bool| json!({ "kind": "archive", "archived": yes });
+    page.post(&format!("agents/{}", w.agent), archive(true)).unwrap();
+    assert_eq!(open(&url).status(), 404);
+    page.post(&format!("agents/{}", w.agent), archive(false)).unwrap();
+    assert_eq!(open(&url).status(), 200);
 }
 
 #[test]
@@ -326,7 +297,9 @@ fn machines_come_and_go_from_the_page() {
     until("the other machine connects", || machine("别处")["online"] == true);
 
     // 离线时说清楚，而不是一直等
-    page.post(&format!("agents/{}", w.agent), json!({ "kind": "edit", "client": "别处" })).unwrap();
+    let at = format!("agents/{}", w.agent);
+    let version = page.get(&at)["version"].clone();
+    page.post(&at, json!({ "kind": "edit", "version": version, "change": { "client": "别处" } })).unwrap();
     other.quit();
     until("the other machine is gone", || machine("别处")["online"] == false);
     let (files, sites) = (format!("/api/agents/{}/files", w.agent), page.get("sites"));

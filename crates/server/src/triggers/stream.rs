@@ -13,12 +13,12 @@ use tokio::time::{Instant, sleep};
 
 use super::runner::Next;
 use super::{How, Trigger, TriggerId, Triggers, Way, blocked, store};
-use crate::agents::Workspace;
+use crate::agents::{AgentId, Workspace};
 use crate::db::After;
 use crate::execution::{self, Call, ClientId, Execution, Settled, SubmitError, WhyUnknown};
 use crate::refused;
 use crate::tools;
-use crate::vault::{self, Purpose};
+use crate::vault::Purpose;
 
 /// 多久看一次有没有新输出：只看内存，不打扰客户端。
 const TICK: Duration = Duration::from_millis(500);
@@ -274,6 +274,28 @@ impl Triggers {
         Ok(Next::Go)
     }
 
+    /// agent 要换工作目录了，还没换：常驻命令和它的文件在原来的地方收好，启用着的到了新地方重新起。
+    /// 已经读到的事件照样触发，还没读的不要了。`moved`：换到另一个客户端。
+    pub fn relocate(&self, tx: &Transaction, agent: AgentId, moved: bool) -> Result<After> {
+        let relocate = |mut trigger: Trigger| {
+            let pending = std::mem::take(&mut trigger.stream.pending);
+            let ended = trigger.stream.end(tx, self.execution())?;
+            // 还在同一台机器上，新命令接着用那个标准错误文件，也由它清掉旧的输出：先后没有保证，不能在这里删
+            let (swept, old) = match moved {
+                true => (self.sweep(tx, &trigger)?, None),
+                false => (After::default(), trigger.stream.old),
+            };
+            trigger.stream = Progress { pending, old, ..Progress::default() };
+            // 换一个任务照看：现在的这个可能正读着原来的输出
+            trigger.revision += 1;
+            store::save(tx, &trigger)?;
+            Ok(ended.and(swept))
+        };
+        let streams = store::of_agent(tx, agent)?.into_iter();
+        let streams = streams.filter(|t| matches!(t.how, How::Stream { .. }) || t.stream != Progress::default());
+        Ok(streams.map(relocate).collect::<Result<After>>()?.and(self.wake()))
+    }
+
     /// 删掉触发器之后，它在客户端上的文件也删掉。没删成不要紧：只是占一点地方。
     pub(super) fn sweep(&self, tx: &Transaction, trigger: &Trigger) -> Result<After> {
         // 改成别的种类之前跑过的，也留着文件
@@ -300,7 +322,8 @@ impl Triggers {
     fn launch(&self, tx: &Transaction, trigger: &mut Trigger) -> Result<After> {
         let How::Stream { command, secrets, .. } = &trigger.how else { return Ok(After::default()) };
         let workspace = crate::agents::get(tx, trigger.agent)?.config.workspace;
-        let secrets = match refused::sort(vault::issue(tx, trigger.agent, secrets.clone(), Purpose::Command))? {
+        let secrets = match refused::sort(self.0.vault.issue_in(tx, trigger.agent, secrets.clone(), Purpose::Command))?
+        {
             Ok(secrets) => secrets,
             Err(why) => return self.unlaunched(tx, trigger, &why.to_string()),
         };

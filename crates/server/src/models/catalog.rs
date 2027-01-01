@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
+use reqwest::{IntoUrl, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -57,7 +58,8 @@ impl Models {
         all
     }
 
-    /// 写下的模型能不能用：服务商要配置了，名字要在它的列表里；列表查不到就只看服务商。会等网络。
+    /// 写下的模型能不能用：服务商要配置了，名字要在它的列表里，或者单独查得到（别名不在列表里）；
+    /// 查不了就只看服务商。会等网络。
     pub async fn check(&self, text: &str) -> Result<ModelRef, Refused> {
         let why = match text.parse::<ModelRef>() {
             Err(why) => why,
@@ -72,7 +74,10 @@ impl Models {
                         Ok(names) => names.is_empty() || names.contains(&model.model),
                         Err(_) => true,
                     };
-                    if has(&self.list(endpoint, FRESH).await) || has(&self.list(endpoint, VERY_FRESH).await) {
+                    if has(&self.list(endpoint, FRESH).await)
+                        || has(&self.list(endpoint, VERY_FRESH).await)
+                        || !self.is_missing(endpoint, &model.model).await
+                    {
                         return Ok(model);
                     }
                     format!("服务商 {} 没有模型 {}", model.provider, model.model)
@@ -102,18 +107,31 @@ impl Models {
         listed
     }
 
-    async fn fetch(&self, Endpoint { provider, .. }: &Endpoint) -> Listed {
-        let wire = wire(provider.protocol);
-        let url = wire.models_url(provider.base_url.trim_end_matches('/'));
+    /// 服务商明确说没有这个模型。别的答复、没有答复都不算。
+    async fn is_missing(&self, endpoint: &Endpoint, model: &str) -> bool {
+        let Ok(mut url) = models_url(endpoint).parse::<reqwest::Url>() else { return false };
+        // 名字里可以有斜杠，要算在一段里
+        url.set_query(None);
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(model);
+        }
+        let asked = self.get(endpoint, url).timeout(PATIENCE).send().await;
+        asked.is_ok_and(|response| response.status() == StatusCode::NOT_FOUND)
+    }
+
+    fn get(&self, Endpoint { provider, .. }: &Endpoint, url: impl IntoUrl) -> RequestBuilder {
+        let headers = wire(provider.protocol).headers(&provider.api_key.0);
+        headers.into_iter().fold(self.0.http.get(url), |get, (header, value)| get.header(header, value))
+    }
+
+    async fn fetch(&self, endpoint: &Endpoint) -> Listed {
+        let url = models_url(endpoint);
         let broken = |e: reqwest::Error| format!("{:#}", anyhow::Error::new(e));
         let (mut names, mut after) = (Vec::new(), None);
         for _ in 0..MAX_PAGES {
-            let mut get = self.0.http.get(&url);
+            let mut get = self.get(endpoint, &url);
             if let Some(after) = &after {
                 get = get.query(&[("after_id", after)]);
-            }
-            for (header, value) in wire.headers(&provider.api_key.0) {
-                get = get.header(header, value);
             }
             let response = get.send().await.and_then(reqwest::Response::error_for_status).map_err(broken)?;
             let Page { data, has_more, last_id } = response.json().await.map_err(broken)?;
@@ -127,6 +145,10 @@ impl Models {
         names.dedup();
         Ok(names)
     }
+}
+
+fn models_url(Endpoint { provider, .. }: &Endpoint) -> String {
+    wire(provider.protocol).models_url(provider.base_url.trim_end_matches('/'))
 }
 
 /// 名字相近的，给完整写法。把模型名拆成一段段字母和数字，共有的段最多的算最近，至少要共有一段字母。
@@ -166,7 +188,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::Router;
-    use axum::extract::RawQuery;
+    use axum::extract::{Path, RawQuery};
     use axum::routing::get;
     use serde_json::json;
 
@@ -184,6 +206,15 @@ mod tests {
         assert!(near("x:5", &known).is_empty(), "a shared number alone means nothing");
     }
 
+    /// 单独查：只认得别名，有一个查不了。
+    fn one(id: &str, alias: &str) -> StatusCode {
+        match id {
+            id if id == alias => StatusCode::OK,
+            "busy" => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::NOT_FOUND,
+        }
+    }
+
     #[tokio::test]
     async fn checks_against_what_the_provider_lists() {
         let asked = Arc::<AtomicUsize>::default();
@@ -198,6 +229,8 @@ mod tests {
                     })
                 }),
             )
+            .route("/a/v1/models/{id}", get(async |Path(id): Path<String>| one(&id, "opus-latest")))
+            .route("/o/models/{id}", get(async |Path(id): Path<String>| one(&id, "lab/gpt")))
             .route(
                 "/o/models",
                 get(async move || {
@@ -221,6 +254,9 @@ mod tests {
             assert_eq!(models.check(good).await.unwrap().to_string(), good);
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the list is remembered");
+        for unlisted in ["a:opus-latest", "o:lab/gpt", "o:busy"] {
+            assert_eq!(models.check(unlisted).await.unwrap().to_string(), unlisted);
+        }
         for (bad, hints) in [
             ("o:opus-2", ["没有模型 opus-2", "a:opus-1"]),
             ("z:gpt-5", ["没有配置服务商 z，现有：a、o、silent", "o:gpt-5"]),

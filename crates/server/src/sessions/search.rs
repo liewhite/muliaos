@@ -10,6 +10,7 @@ use super::{Body, Line, Mail, SessionId, Sessions, Source, store};
 use crate::db::json;
 use crate::models::{Part, ToolCall};
 use crate::search::{excerpt, indexed, query};
+use crate::tools::shown_args;
 
 /// 找到的一个会话。
 #[derive(Debug, Clone, PartialEq)]
@@ -69,7 +70,7 @@ fn searchable(body: &Body) -> String {
         Body::Reply(reply) => {
             let parts = reply.turn.parts.iter().filter_map(|part| match part {
                 Part::Text { text, .. } => Some(text.clone()),
-                Part::ToolCall(ToolCall { args, .. }) => Some(arguments(args)),
+                Part::ToolCall(ToolCall { name, args, .. }) => Some(arguments(&shown_args(name, args.clone()))),
                 Part::Opaque { .. } => None,
             });
             parts.collect::<Vec<_>>().join("\n")

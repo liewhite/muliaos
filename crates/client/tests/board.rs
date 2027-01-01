@@ -4,6 +4,7 @@
 mod common;
 
 use common::model::Answer;
+use common::page::Page;
 use common::until;
 use common::world::World;
 use muliao_server::agents::AgentId;
@@ -40,7 +41,7 @@ impl World {
 
     fn comment(&self, id: IssueId, text: &str) {
         let text = text.to_string();
-        self.board(move |board, tx| board.comment(tx, &Actor::User, id, text)).unwrap();
+        self.board(move |board, tx| board.comment(tx, &Actor::User, id, text, vec![])).unwrap();
     }
 
     /// 处理它的各个会话，新的在前。
@@ -342,4 +343,40 @@ fn an_issue_goes_on_after_its_session_is_deleted() {
     assert!(new.len() == 1 && new[0] != old, "a new session takes over");
     w.rest(new[0]);
     assert!(w.mails(new[0])[0].contains("接着做"));
+}
+
+#[test]
+fn comments_carry_files() {
+    let w = World::new(|n, _| match n {
+        0 => Answer::Call(vec![("run_shell", json!({ "command": "echo 报告 > report.txt", "timeout": 9 }))]),
+        1 => Answer::Call(vec![
+            ("issue_comment", json!({ "issue": 1, "text": "做好了", "files": ["report.txt"] })),
+            ("issue_comment", json!({ "issue": 1, "text": "没有的", "files": ["none"] })),
+            ("issue_update", json!({ "issue": 1, "status": "done" })),
+        ]),
+        _ => Answer::Say("好"),
+    });
+    let id = w.file_issue(draft("写报告", w.agent, Assignee::Agent(w.agent)));
+    until("it is done", || w.issue(id).row.issue.status == Status::Done);
+    let page = Page::login(&w);
+    let events = page.get("issues/1")["events"].clone();
+    let with = |events: &Value| {
+        events.as_array().unwrap().iter().filter(|e| e["files"] != json!([])).cloned().collect::<Vec<_>>()
+    };
+    let said = with(&events);
+    assert_eq!(
+        (said.len(), &said[0]["body"], &said[0]["files"][0]["name"]),
+        (1, &json!("做好了"), &json!("report.txt"))
+    );
+    let file = json!({ "hash": said[0]["files"][0]["hash"], "name": "again.txt" });
+    page.post("issues/1", json!({ "kind": "comment", "text": "", "files": [file] })).unwrap();
+    page.refused("issues/1", json!({ "kind": "comment", "text": " " }), "不能为空");
+    // 结束了的由 owner 接话，附件跟着到它的会话里
+    let got = || {
+        w.see(w.workers(id)[0])
+            .entries
+            .into_iter()
+            .any(|e| matches!(e.body, Body::Mail(m) if m.attachments.iter().any(|f| f.name == "again.txt")))
+    };
+    until("the file is delivered", got);
 }

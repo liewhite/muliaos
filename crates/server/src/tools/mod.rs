@@ -30,7 +30,23 @@ use crate::refused::Refused;
 use crate::sessions::SessionId;
 use crate::text::expected;
 
-pub use ask::{Answer, Ask, Card, CardReply, Choice, Question};
+pub use ask::{Answer, Ask, Card, CardReply, Choice, Question, Replaced};
+
+/// 参数里带着保密的值，只有模型看得到。
+pub const VAULT_SET: &str = "vault_set";
+
+/// 一次调用的参数，给人看、给搜索用的：里面保密的值去掉。
+pub fn shown_args(name: &str, args: String) -> String {
+    if name != VAULT_SET {
+        return args;
+    }
+    // 还没写完、读不懂的，整个不给看
+    let mut args: Map<String, Value> = serde_json::from_str(&args).unwrap_or_default();
+    // 只放行认得的：键名写错的里面也可能是值
+    args.retain(|key, _| ["key", "description", "usage", "plain"].contains(&key.as_str()));
+    args.insert("value".into(), "***".into());
+    Value::Object(args).to_string()
+}
 
 /// 准备时用得到的。
 #[derive(Clone)]

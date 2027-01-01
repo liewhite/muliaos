@@ -13,6 +13,7 @@ use super::{Actor, Assignee, Board, Draft, Halt, IssueId, Outcome, Patch, Priori
 use crate::agents::{self, AgentId};
 use crate::db::After;
 use crate::tools::{Context, Order, Output, Plan, Tool};
+use crate::workspace;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +92,9 @@ struct CommentArgs {
     issue: IssueId,
     /// Markdown
     text: String,
+    /// 一起附上的工作目录里的文件（用户看不到你的工作目录），附的是现在的内容
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -270,10 +274,13 @@ fn comment(board: Board) -> Tool {
         "在 issue 上写评论：进展、发现、结果。用户看的是 issue，不是你的会话，结论要记在这里。会投给正在处理它的 agent。\
          要把 issue 交给用户，直接用 issue_update 的 message 写，不用先评论。",
         Order::InTurn,
-        move |CommentArgs { issue, text }, context| {
+        move |CommentArgs { issue, text, files }, context| {
             let board = board.clone();
             async move {
-                Ok(Plan::commit_after(move |tx| said(&board, tx, board.comment(tx, &actor(&context), issue, text)?)))
+                let files = workspace::keep(&context, &files).await?;
+                Ok(Plan::commit_after(move |tx| {
+                    said(&board, tx, board.comment(tx, &actor(&context), issue, text, files)?)
+                }))
             }
         },
     )

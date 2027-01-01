@@ -31,6 +31,7 @@ use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
+use base64::prelude::{BASE64_STANDARD, Engine};
 use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -50,15 +51,17 @@ use crate::history::History;
 use crate::mcp::Mcp;
 use crate::models::Models;
 use crate::notices::Notices;
+use crate::refuse;
 use crate::refused::Refused;
 use crate::roster::Roster;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
 use crate::sites::Sites;
 use crate::text::title;
+use crate::tools::{Ask, Card, CardReply};
 use crate::transcribe::{self as speech, Transcriber};
 use crate::triggers::Triggers;
-use crate::vault::Vault;
-use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Say};
+use crate::vault::{self, Vault};
+use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Reply, Say, ToSign};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "web", steps: &[include_str!("schema.sql")] };
 
@@ -154,6 +157,7 @@ impl Web {
             .route("/sessions/{id}/stop", post(stop))
             .route("/sessions/{id}/retry", post(retry))
             .route("/sessions/{id}/answer", post(answer))
+            .route("/sessions/{id}/to_sign", get(to_sign))
             .route("/sessions/{id}/compact", post(compact))
             .route("/sessions/{id}", delete(remove))
             .merge(files::routes())
@@ -289,11 +293,12 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         team: config.team,
         default: default == Some(id),
     });
-    let todo = |(Asked { session, agent, entry, position, at, .. }, card)| view::Todo {
+    let todo = |(Asked { session, agent, entry, position, at, .. }, card): (Asked, Card)| view::Todo {
         session: SessionId::to_string(&session),
         agent_name: names.get(&agent).cloned().unwrap_or_default(),
         item: entry,
         position,
+        mark: card.mark(),
         card,
         at,
     };
@@ -357,10 +362,53 @@ async fn stop(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCo
 async fn answer(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Body(AnswerCard { item, position, reply }): Body<AnswerCard>,
+    Body(AnswerCard { item, position, mark, reply }): Body<AnswerCard>,
 ) -> Result<StatusCode, ApiError> {
-    web.0.sessions.answer(session_id(&id)?, item, position, reply).await?;
+    let vault = web.0.vault.clone();
+    let signature = match &reply {
+        Reply::Signed { signature, .. } => BASE64_STANDARD.decode(signature).unwrap_or_default(),
+        Reply::Chosen { .. }
+        | Reply::Approved { .. }
+        | Reply::Declined { .. }
+        | Reply::Secret { .. }
+        | Reply::Unlocked { .. } => Vec::new(),
+    };
+    let settle = move |tx: &Transaction, asked: &Asked| {
+        seen(asked, &mark)?;
+        Ok(match reply {
+            Reply::Chosen { answers } => CardReply::Chosen { answers },
+            Reply::Approved { always } => CardReply::Approved { always },
+            Reply::Declined { reason } => CardReply::Declined { reason },
+            Reply::Secret { value } => vault.fill(tx, asked, value)?,
+            Reply::Unlocked { values, minutes } => vault.unlock(tx, asked, values, minutes)?,
+            Reply::Signed { at, .. } => vault.signed(asked, at, &signature)?,
+        })
+    };
+    web.0.sessions.answer_with(session_id(&id)?, item, position, settle).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 签名卡上的内容要签哪些字节，base64。
+async fn to_sign(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Query(ToSign { item, position, mark, at }): Query<ToSign>,
+) -> Result<Json<String>, ApiError> {
+    let id = session_id(&id)?;
+    let to_sign = move |tx: &Transaction| {
+        let asked = sessions::asked(tx, id, item, position)?;
+        seen(&asked, &mark)?;
+        vault::to_sign(&asked, at)
+    };
+    Ok(Json(BASE64_STANDARD.encode(web.0.db.read(to_sign).await?)))
+}
+
+/// 用户看着答的是不是现在这张卡。
+fn seen(asked: &Asked, mark: &str) -> anyhow::Result<()> {
+    match &asked.ask {
+        Ask::User { card } if card.mark() == mark => Ok(()),
+        Ask::User { .. } | Ask::Thread { .. } => refuse!("这张卡已经换成另一张了，看过新的再答"),
+    }
 }
 
 async fn compact(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {

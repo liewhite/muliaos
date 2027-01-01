@@ -9,7 +9,7 @@ use crate::calendar::Calendar;
 use crate::models::{Part, Stop};
 use crate::sessions::{Body, End, Entry, Mail, Progress, Source};
 use crate::text::time;
-use crate::tools::Output;
+use crate::tools::{Output, shown_args};
 
 /// 时间线里的一种东西。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -90,8 +90,9 @@ fn split(Entry { at, body, calls, .. }: Entry) -> Vec<Item> {
             Part::Opaque { .. } => {}
             Part::Text { text, .. } => items.extend(one(Kind::Reply, text)),
             Part::ToolCall(call) => {
+                let text = shown_args(&call.name, call.args);
                 let about = Some(call.name);
-                items.push(Item { at, kind: Kind::Call, about: about.clone(), text: call.args });
+                items.push(Item { at, kind: Kind::Call, about: about.clone(), text });
                 match calls.next() {
                     Some(Progress::Done { output: Output { text, is_error, .. } }) => {
                         let kind = if is_error { Kind::Error } else { Kind::Result };

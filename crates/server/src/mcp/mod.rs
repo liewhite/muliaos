@@ -26,7 +26,7 @@ use crate::library::is_slug;
 use crate::refuse;
 use crate::refused::{self, Refused};
 use crate::tools::{self, Once, Order, Plan, Problem, Tool, rejected};
-use crate::vault::{self, Purpose, Vault};
+use crate::vault::{Purpose, Vault};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "mcp", steps: &[include_str!("schema.sql")] };
 
@@ -279,11 +279,11 @@ impl Mcp {
 
     /// 怎么连，以这个 agent 的身份。它不能用某个 secret 就是拒绝。
     async fn route(&self, agent: AgentId, name: &str) -> Result<Route> {
-        let name = name.to_string();
+        let (name, vault) = (name.to_string(), self.vault.clone());
         let route = move |tx: &Transaction| {
             let Agent { config, .. } = agents::get(tx, agent)?;
             let Server { transport, .. } = get(tx, &name)?;
-            let secrets = vault::issue(tx, agent, transport.secrets()?, Purpose::Mcp)?;
+            let secrets = vault.issue_in(tx, agent, transport.secrets()?, Purpose::Mcp)?;
             Ok(Route { agent, workspace: config.workspace, transport, secrets })
         };
         self.db.read(route).await
@@ -341,6 +341,17 @@ impl Mcp {
     }
 }
 
+/// 模型服务商收不收这样的参数说明。只要有一个工具不收，整个请求都会被拒绝。
+fn fits(parameters: &Value) -> Result<(), String> {
+    if parameters["type"] != "object" {
+        return Err("参数说明的最外层要是 type: object".into());
+    }
+    match ["oneOf", "anyOf", "allOf"].into_iter().find(|key| parameters.get(key).is_some()) {
+        Some(key) => Err(format!("参数说明的最外层不能有 {key}")),
+        None => Ok(()),
+    }
+}
+
 /// 模型收得下的，按名字排好；收不下的说明原因。
 fn sift(server: &str, tools: Vec<McpTool>) -> Offers {
     let (mut good, mut bad, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
@@ -352,6 +363,8 @@ fn sift(server: &str, tools: Vec<McpTool>) -> Offers {
             bad.push(format!("MCP 工具 {name} 没有加载：名字只能用字母、数字、_ 和 -，连前缀最长 {MAX_NAME} 个"));
         } else if !seen.insert(name.clone()) {
             bad.push(format!("MCP 工具 {name} 重名，只加载了第一个"));
+        } else if let Err(why) = fits(&offer.tool.parameters) {
+            bad.push(format!("MCP 工具 {name} 没有加载：{why}"));
         } else {
             good.push(offer);
         }
@@ -362,11 +375,27 @@ fn sift(server: &str, tools: Vec<McpTool>) -> Offers {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
+    fn only_schemas_the_model_accepts_are_offered() {
+        let object = json!({ "type": "object", "properties": { "a": { "anyOf": [] } } });
+        let any = json!({ "type": "object", "anyOf": [{ "required": ["a"] }] });
+        let all = [("good", object), ("any", any), ("text", json!({ "type": "string" })), ("empty", json!({}))];
+        let tool =
+            |(name, parameters): (&str, _)| McpTool { name: name.into(), description: String::new(), parameters };
+        let Offers { tools, problems } = sift("x", all.map(tool).into());
+        assert_eq!(tools.iter().map(Offer::name).collect::<Vec<_>>(), ["mcp__x__good"]);
+        assert!(problems.len() == 3 && problems[0].contains("mcp__x__any") && problems[0].contains("anyOf"));
+    }
+
+    #[test]
     fn only_names_the_model_accepts_are_offered() {
-        let tool = |name: &str| McpTool { name: name.into(), description: String::new(), parameters: Value::Null };
+        let parameters = json!({ "type": "object" });
+        let tool =
+            |name: &str| McpTool { name: name.into(), description: String::new(), parameters: parameters.clone() };
         let Offers { tools: good, problems: bad } =
             sift("x", vec![tool("b"), tool("a"), tool("b"), tool("a.b"), tool(&"长".repeat(3))]);
         assert_eq!(good.iter().map(Offer::name).collect::<Vec<_>>(), ["mcp__x__a", "mcp__x__b"]);

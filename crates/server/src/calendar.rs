@@ -26,7 +26,11 @@ impl Calendar {
     pub fn span(&self, day: Date) -> Result<Range<i64>> {
         let start =
             |day: Date| Ok::<_, jiff::Error>(day.to_zoned_datetime(self.0.clone())?.timestamp().as_millisecond());
-        Ok(start(day)?..start(day.tomorrow()?)?)
+        match (start(day), day.tomorrow().and_then(start)) {
+            (Ok(start), Ok(end)) => Ok(start..end),
+            // 日历的两头
+            (Err(_), _) | (_, Err(_)) => refuse!("{day} 超出了能查的范围"),
+        }
     }
 }
 
@@ -52,6 +56,10 @@ mod tests {
         assert_eq!((hours("2026-03-07"), hours("2026-03-08"), hours("2026-11-01")), (24, 23, 25));
         let last = calendar.last(3).unwrap();
         assert!(last.len() == 3 && last[2] == calendar.today() && last[0] < last[1]);
+        for edge in ["9999-12-31", "-009999-01-01"] {
+            let why = calendar.span(day("day", edge).unwrap()).unwrap_err();
+            assert!(why.is::<crate::refused::Refused>(), "{edge}: {why}");
+        }
         assert!(day("day", "昨天").is_err() && day("day", " 2026-11-02 ").is_ok());
     }
 }

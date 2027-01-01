@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use muliao_protocol::{
-    CallId, Done, Effect, Epoch, Failure, Hello, Machine, Operation, Outcome, Secrets, Seq, ToServer, VERSION,
+    CallId, Done, Effect, Epoch, Failure, Hello, MAX_MESSAGE, Machine, Operation, Outcome, Secrets, Seq, ToServer,
+    VERSION,
 };
+use serde::Serialize;
 use tokio::sync::{Notify, watch};
 
 use crate::files;
@@ -112,29 +114,30 @@ impl Runner {
         });
         let cwd = match prepared.await {
             Ok(cwd) => cwd,
-            Err(e) => return failed(nothing_done(e)),
+            Err(e) => return bounded(call, Outcome::Failed(nothing_done(e))),
         };
         let home = self.home.clone();
-        match operation {
+        let outcome = match operation {
             Operation::Shell(op) => {
                 let show = |bytes: &[u8]| lock(&live).push(bytes);
-                bounded(shell::run(&op, &cwd, &home, &secrets, stop, show).await)
+                shell::run(&op, &cwd, &home, &secrets, stop, show).await
             }
             Operation::ReadFile(op) => match blocking(move || files::read(&cwd, &home, &op)).await {
                 Ok(chunk) => Outcome::Done(Done::ReadFile(chunk)),
-                Err(e) => failed(nothing_done(e)),
+                Err(e) => Outcome::Failed(nothing_done(e)),
             },
             Operation::WriteFiles(op) => match blocking(move || files::write(&cwd, &home, &op)).await {
                 Ok(()) => Outcome::Done(Done::WriteFiles),
-                Err(failure) => failed(failure),
+                Err(failure) => Outcome::Failed(failure),
             },
-            Operation::McpList(op) => bounded(self.servers.list(op, cwd, secrets, stop).await),
-            Operation::McpCall(op) => bounded(self.servers.call(op, cwd, secrets, stop).await),
+            Operation::McpList(op) => self.servers.list(op, cwd, secrets, stop).await,
+            Operation::McpCall(op) => self.servers.call(op, cwd, secrets, stop).await,
             Operation::ListDir(op) => match blocking(move || files::list(&cwd, &op)).await {
                 Ok(listing) => Outcome::Done(Done::ListDir(listing)),
-                Err(e) => failed(nothing_done(e)),
+                Err(e) => Outcome::Failed(nothing_done(e)),
             },
-        }
+        };
+        bounded(call, outcome)
     }
 
     pub fn cancel(&self, call: CallId) {
@@ -232,17 +235,48 @@ fn nothing_done(e: anyhow::Error) -> Failure {
     Failure { effect: Effect::Nothing, message: format!("{e:#}") }
 }
 
-fn bounded(outcome: Outcome) -> Outcome {
-    match outcome {
-        Outcome::Failed(failure) => failed(failure),
-        other @ (Outcome::Done(_) | Outcome::Interrupted) => other,
+/// 说明文字也要有界，结局才一定发得出去。
+const MAX_REASON: usize = 16 << 10;
+
+/// 各种操作自己都限制了大小，这里兜底：一条消息装不下的结局永远报不上去，连接会一直断了又连。
+fn bounded(call: CallId, outcome: Outcome) -> Outcome {
+    let cut = |Failure { effect, mut message }: Failure| {
+        message.truncate(message.floor_char_boundary(MAX_REASON));
+        Failure { effect, message }
+    };
+    let report = match outcome {
+        Outcome::Failed(failure) => ToServer::Finished { call, outcome: Outcome::Failed(cut(failure)) },
+        outcome @ (Outcome::Done(_) | Outcome::Interrupted) => ToServer::Finished { call, outcome },
+    };
+    let size = encoded(&report);
+    let ToServer::Finished { outcome, .. } = report else { unreachable!("it was just built") };
+    if size <= MAX_MESSAGE {
+        return outcome;
     }
+    let effect = match outcome {
+        Outcome::Done(Done::ReadFile(_) | Done::ListDir(_) | Done::McpList(_)) => Effect::Nothing,
+        Outcome::Done(Done::Shell(_) | Done::WriteFiles | Done::McpCall(_)) => Effect::Unknown,
+        Outcome::Failed(_) | Outcome::Interrupted => Effect::Unknown,
+    };
+    let message = format!("结果太大（编码后 {size} 字节，最多 {MAX_MESSAGE}），送不回来");
+    Outcome::Failed(Failure { effect, message })
 }
 
-/// 说明文字也要有界，结局才一定发得出去。
-fn failed(mut failure: Failure) -> Outcome {
-    failure.message.truncate(failure.message.floor_char_boundary(16 << 10));
-    Outcome::Failed(failure)
+/// 编码后多少字节。
+fn encoded(message: &impl Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, message).expect("counting does not fail");
+    count.0
 }
 
 /// 先来的理由算数。
@@ -252,4 +286,27 @@ fn request(stop: &watch::Sender<Option<Stop>>, why: Stop) {
         current.get_or_insert(why);
         first
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use muliao_protocol::{McpPart, McpSaid};
+
+    use super::*;
+
+    #[test]
+    fn an_outcome_that_cannot_be_sent_becomes_a_failure() {
+        let said = |parts| {
+            let parts = vec![McpPart::Text { text: String::new() }; parts];
+            bounded(CallId::new(), Outcome::Done(Done::McpCall(McpSaid { parts, is_error: false })))
+        };
+        assert!(matches!(said(1000), Outcome::Done(_)));
+        let Outcome::Failed(Failure { effect, message }) = said(1_000_000) else { panic!("it is too large") };
+        assert!(effect == Effect::Unknown && message.contains("太大"), "{message}");
+        let long = Failure { effect: Effect::Nothing, message: "长".repeat(MAX_MESSAGE) };
+        let Outcome::Failed(Failure { effect, message }) = bounded(CallId::new(), Outcome::Failed(long)) else {
+            panic!("it failed")
+        };
+        assert!(effect == Effect::Nothing && message.len() <= MAX_REASON);
+    }
 }

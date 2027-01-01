@@ -11,6 +11,7 @@ use super::ApiError;
 use super::view::{self, Event, Grown, Running, Saved};
 use crate::models::{Part, ToolCall};
 use crate::sessions::{self, Changed, News, Progress, SessionError, SessionId, Sessions};
+use crate::tools::shown_args;
 
 /// 两次推送至少隔多久：生成得再快，也攒一攒。
 const PACE: Duration = Duration::from_millis(80);
@@ -216,7 +217,10 @@ fn acting(snapshot: &sessions::Snapshot) -> Vec<(i64, usize, crate::tools::Runni
 fn shown(part: Part) -> Option<(Option<String>, String)> {
     match part {
         Part::Text { text, .. } => Some((None, text)),
-        Part::ToolCall(ToolCall { name, args, .. }) => Some((Some(name), args)),
+        Part::ToolCall(ToolCall { name, args, .. }) => {
+            let args = shown_args(&name, args);
+            Some((Some(name), args))
+        }
         Part::Opaque { .. } => None,
     }
 }

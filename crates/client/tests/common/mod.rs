@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod model;
+pub mod page;
 pub mod world;
 
 use std::collections::BTreeMap;

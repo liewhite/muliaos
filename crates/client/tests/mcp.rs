@@ -31,7 +31,8 @@ fn http(url: &str) -> Transport {
 fn add(w: &World, servers: Vec<(&str, Transport)>) {
     let owner = Some(w.agent);
     let (name, description) = ("TOKEN".to_string(), String::new());
-    let secret = Secret { name, owner, description, usage: Usage::Scripts, value: "hunter2".into() };
+    let secret =
+        Secret { name, owner, description, usage: Usage::Scripts, value: muliao_server::vault::Value::text("hunter2") };
     w.server.block(w.server.vault.put(secret)).unwrap();
     for (name, transport) in servers {
         put(w, Server { name: name.into(), owner, enabled: true, transport });
