@@ -22,6 +22,8 @@ pub struct Agent {
     pub name: String,
     pub description: String,
     pub team: Option<String>,
+    /// 新会话默认选它，至多一个
+    pub default: bool,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -273,10 +275,12 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{issues::*, triggers::*};
+    use super::super::{access::*, agents::*, clients::*, files::*, issues::*, library::*, sites::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
+    use crate::roster::{NewAgent, Patch};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
+    use crate::vault::Usage;
 
     /// 生成给前端的类型。
     fn typescript() -> String {
@@ -328,6 +332,49 @@ mod tests {
             TriggerAction,
             TriggerEdit,
             TriggerDone,
+            Access,
+            Usable,
+            Denied,
+            AccessItem,
+            AccessKind,
+            Via,
+            Reach,
+            RuleSource,
+            AccessUser,
+            AgentSummary,
+            AgentDetail,
+            AgentChoices,
+            NewAgent,
+            AccessDraft,
+            AgentAction,
+            Patch,
+            RoleDetail,
+            NewRole,
+            RoleAction,
+            RoleEdit,
+            Resources,
+            Memory,
+            Skill,
+            SkillDetail,
+            SkillFile,
+            SecretAbout,
+            Usage,
+            ResourceText,
+            ResourceAction,
+            NewSecret,
+            SecretAction,
+            SecretEdit,
+            Folder,
+            FolderEntry,
+            FolderEntryKind,
+            AgentSites,
+            Site,
+            SiteShare,
+            SiteLasts,
+            SiteLink,
+            ClientMachine,
+            NewClient,
+            ClientToken,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

@@ -1,0 +1,367 @@
+//! AI 资源页的接口：记忆、skill、secret。
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::{Json, Router, routing::get, routing::post};
+use rusqlite::Transaction;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::access::{AccessUser, Users};
+use super::raw::{self, Source};
+use super::view::Who;
+use super::{ApiError, Body, Web, agent_id};
+use crate::agents::access::{Asset, GLOBAL_MEMORY};
+use crate::agents::{self, AgentId};
+use crate::library::{self, MAX_MEMORY, MAX_SKILL, Spot, Stale, skill};
+use crate::refuse;
+use crate::vault::{self, Secret, Usage};
+
+#[derive(Debug, Serialize, TS)]
+pub struct Resources {
+    /// 共享的在前，然后是各个 agent 私有的
+    pub memories: Vec<Memory>,
+    pub skills: Vec<Skill>,
+    pub secrets: Vec<SecretAbout>,
+    /// 一块记忆最多多少字
+    pub max_memory: usize,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct Memory {
+    /// 读写时指着它：`memory/<名字>` 或 `memory/@<agent 编号>`
+    pub at: String,
+    /// 私有的是哪个 agent 的
+    pub owner: Option<Who>,
+    /// 共享的叫什么
+    pub name: Option<String>,
+    /// 一直在、不能删
+    pub permanent: bool,
+    /// 多少字
+    pub length: usize,
+    pub users: Vec<AccessUser>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct Skill {
+    pub name: String,
+    /// 什么时候该用它
+    pub description: String,
+    /// 没有就是平台的
+    pub owner: Option<Who>,
+    pub users: Vec<AccessUser>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct SkillDetail {
+    pub skill: Skill,
+    pub files: Vec<SkillFile>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct SkillFile {
+    pub path: String,
+    pub size: usize,
+    /// 覆盖它时要给
+    pub version: String,
+    /// 能当文字看和改
+    pub text: bool,
+}
+
+/// 一个 secret 值以外的部分；值不给看。
+#[derive(Debug, Serialize, TS)]
+pub struct SecretAbout {
+    pub name: String,
+    pub description: String,
+    pub usage: Usage,
+    /// 没有就是平台的
+    pub owner: Option<Who>,
+    pub users: Vec<AccessUser>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct ResourceText {
+    /// 不是文本就没有
+    pub text: Option<String>,
+    pub version: String,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResourceAction {
+    Write {
+        /// `memory/<名字>`、`memory/@<agent 编号>` 或 `skill/<名字>/<文件>`
+        at: String,
+        text: String,
+        /// 看着哪一版改的；新建就没有
+        version: Option<String>,
+        /// 要是新建 skill，归哪个 agent；没有就是平台的
+        owner: Option<String>,
+    },
+    /// 删 `skill/<名字>/SKILL.md` 就是删整个 skill
+    Delete { at: String },
+    /// 把 skill 转给别的 agent，没有就是平台
+    GiveSkill { skill: String, owner: Option<String> },
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct NewSecret {
+    pub name: String,
+    pub description: String,
+    pub usage: Usage,
+    pub value: String,
+    /// 没有就是平台的
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretAction {
+    /// 换掉值
+    Set {
+        value: String,
+    },
+    Edit(SecretEdit),
+    /// 转给别的 agent，没有就是平台
+    Give {
+        owner: Option<String>,
+    },
+    Delete,
+}
+
+/// 只改给出的。
+#[derive(Debug, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct SecretEdit {
+    description: Option<String>,
+    usage: Option<Usage>,
+}
+
+pub fn routes() -> Router<Web> {
+    Router::new()
+        .route("/resources", get(list))
+        .route("/resource", get(read).post(act))
+        .route("/resource/upload", post(upload).layer(DefaultBodyLimit::max(MAX_SKILL)))
+        .route("/skills/{name}", get(detail))
+        .route("/secrets", post(create_secret))
+        .route("/secrets/{name}", post(act_on_secret))
+}
+
+/// 原样给文件的，头由它自己定。
+pub fn raw_routes() -> Router<Web> {
+    Router::new().route("/api/resource/raw", get(download))
+}
+
+fn spot(at: &str) -> Result<Spot, ApiError> {
+    at.parse().map_err(|why| ApiError::new(StatusCode::BAD_REQUEST, why))
+}
+
+fn owner_id(owner: Option<String>) -> Result<Option<AgentId>, ApiError> {
+    owner.map(|id| agent_id(&id)).transpose()
+}
+
+impl From<Stale> for ApiError {
+    fn from(stale: Stale) -> Self {
+        let why = match stale {
+            Stale::Unseen => "已经有这一份了：打开它来改，或者换个名字",
+            Stale::Changed => "你打开之后它被别处改过了，没有保存。复制好你的改动，重新打开再改",
+            Stale::Gone => "你打开之后它被删除了，没有保存",
+        };
+        Self::new(StatusCode::CONFLICT, why)
+    }
+}
+
+async fn list(State(web): State<Web>) -> Result<Json<Resources>, ApiError> {
+    let list = |tx: &Transaction| {
+        let users = Users::load(tx)?;
+        let length = |spot| {
+            let content = library::content(tx, &spot)?.unwrap_or_default();
+            anyhow::Ok(String::from_utf8_lossy(&content).chars().count())
+        };
+        let shared = library::memories(tx)?.into_iter().map(|asset| {
+            Ok(Memory {
+                at: format!("memory/{}", asset.name),
+                owner: None,
+                permanent: asset.name == GLOBAL_MEMORY,
+                length: length(Spot::Shared(asset.name.clone()))?,
+                users: users.of(&asset),
+                name: Some(asset.name),
+            })
+        });
+        let private = agents::all(tx)?.into_iter().map(|agent| {
+            Ok(Memory {
+                at: format!("memory/@{}", agent.id),
+                owner: Some(users.who(agent.id)),
+                name: None,
+                permanent: true,
+                length: length(Spot::Private(agent.id))?,
+                users: Vec::new(),
+            })
+        });
+        let secret = |vault::About { asset, description, usage }| SecretAbout {
+            description,
+            usage,
+            owner: asset.owner.map(|id| users.who(id)),
+            users: users.of(&asset),
+            name: asset.name,
+        };
+        Ok(Resources {
+            memories: shared.chain(private).collect::<anyhow::Result<_>>()?,
+            skills: library::skills(tx)?.into_iter().map(|a| about(tx, &users, a)).collect::<anyhow::Result<_>>()?,
+            secrets: vault::list(tx)?.into_iter().map(secret).collect(),
+            max_memory: MAX_MEMORY,
+        })
+    };
+    Ok(Json(web.0.db.read(list).await?))
+}
+
+fn about(tx: &Transaction, users: &Users, asset: Asset) -> anyhow::Result<Skill> {
+    let main = Spot::SkillFile { skill: asset.name.clone(), path: skill::MAIN.into() };
+    let main = library::content(tx, &main)?.unwrap_or_default();
+    // 读不懂的也要列出来，好让用户打开来修
+    let head = skill::parse(&String::from_utf8_lossy(&main), &asset.name, |_| true);
+    Ok(Skill {
+        description: head.map_or_else(|why| format!("SKILL.md 有问题：{why}"), |head| head.description),
+        owner: asset.owner.map(|id| users.who(id)),
+        users: users.of(&asset),
+        name: asset.name,
+    })
+}
+
+async fn detail(State(web): State<Web>, Path(name): Path<String>) -> Result<Json<SkillDetail>, ApiError> {
+    let detail = move |tx: &Transaction| {
+        let Some(asset) = library::skill(tx, &name)? else { return Ok(None) };
+        let file = |(path, content): (String, Vec<u8>)| SkillFile {
+            path,
+            size: content.len(),
+            version: library::version(&content),
+            text: text(content).is_some(),
+        };
+        let files = library::skill_files(tx, &name)?.into_iter().map(file).collect();
+        Ok(Some(SkillDetail { skill: about(tx, &Users::load(tx)?, asset)?, files }))
+    };
+    let gone = || ApiError::new(StatusCode::NOT_FOUND, "没有这个 skill，可能已经删除了");
+    web.0.db.read(detail).await?.map(Json).ok_or_else(gone)
+}
+
+fn text(content: Vec<u8>) -> Option<String> {
+    String::from_utf8(content).ok().filter(|text| !text.contains('\0'))
+}
+
+#[derive(Deserialize)]
+struct At {
+    at: String,
+}
+
+async fn content(web: &Web, at: &str) -> Result<Vec<u8>, ApiError> {
+    let spot = spot(at)?;
+    let found = web.0.db.read(move |tx| library::content(tx, &spot)).await?;
+    found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "没有这一份，可能已经删除了"))
+}
+
+async fn read(State(web): State<Web>, Query(At { at }): Query<At>) -> Result<Json<ResourceText>, ApiError> {
+    let content = content(&web, &at).await?;
+    Ok(Json(ResourceText { version: library::version(&content), text: text(content) }))
+}
+
+async fn download(
+    State(web): State<Web>,
+    Query(At { at }): Query<At>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let source = Source::Held(content(&web, &at).await?);
+    Ok(raw::send(source, &headers, raw::untrusted(&at, false)).await?)
+}
+
+async fn put(
+    web: &Web,
+    at: &str,
+    content: Vec<u8>,
+    version: Option<String>,
+    owner: Option<AgentId>,
+) -> Result<StatusCode, ApiError> {
+    let spot = spot(at)?;
+    web.0.db.write(move |tx| library::put(tx, &spot, &content, version.as_deref(), owner)).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn act(State(web): State<Web>, Body(action): Body<ResourceAction>) -> Result<StatusCode, ApiError> {
+    match action {
+        ResourceAction::Write { at, text, version, owner } => {
+            return put(&web, &at, text.into(), version, owner_id(owner)?).await;
+        }
+        ResourceAction::Delete { at } => {
+            let spot = spot(&at)?;
+            web.0.db.write(move |tx| library::erase(tx, &spot)).await?;
+        }
+        ResourceAction::GiveSkill { skill, owner } => {
+            let owner = owner_id(owner)?;
+            web.0.db.write(move |tx| library::give_skill(tx, &skill, owner)).await?;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Upload {
+    at: String,
+    version: Option<String>,
+}
+
+/// 存一个附件，什么内容都行。
+async fn upload(
+    State(web): State<Web>,
+    Query(Upload { at, version }): Query<Upload>,
+    content: Bytes,
+) -> Result<StatusCode, ApiError> {
+    put(&web, &at, content.into(), version, None).await
+}
+
+// ---- secret ----
+
+async fn create_secret(State(web): State<Web>, Body(new): Body<NewSecret>) -> Result<StatusCode, ApiError> {
+    let NewSecret { name, description, usage, value, owner } = new;
+    let (vault, owner) = (web.0.vault.clone(), owner_id(owner)?);
+    let create = move |tx: &Transaction| {
+        if vault::all(tx)?.iter().any(|a| a.name == name) {
+            refuse!("已经有 secret {name}：打开它来换值");
+        }
+        vault.save(tx, Secret { name, owner, description, usage, value })
+    };
+    web.0.db.write(create).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn act_on_secret(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+    Body(action): Body<SecretAction>,
+) -> Result<StatusCode, ApiError> {
+    let vault = web.0.vault.clone();
+    let owner = match &action {
+        SecretAction::Give { owner } => owner_id(owner.clone())?,
+        SecretAction::Set { .. } | SecretAction::Edit(_) | SecretAction::Delete => None,
+    };
+    let act = move |tx: &Transaction| {
+        let about = vault::list(tx)?.into_iter().find(|a| a.asset.name == name);
+        let Some(vault::About { asset, description, usage }) = about else {
+            refuse!("没有 secret {name}，可能已经删除了")
+        };
+        match action {
+            SecretAction::Set { value } => {
+                vault.save(tx, Secret { name, owner: asset.owner, description, usage, value })
+            }
+            SecretAction::Edit(edit) => {
+                let (description, usage) = (edit.description.unwrap_or(description), edit.usage.unwrap_or(usage));
+                vault::describe(tx, &name, &description, usage)
+            }
+            SecretAction::Give { .. } => vault::give(tx, &name, owner),
+            SecretAction::Delete => vault::remove(tx, &name),
+        }
+    };
+    web.0.db.write(act).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

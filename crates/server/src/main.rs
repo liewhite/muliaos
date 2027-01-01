@@ -93,7 +93,7 @@ async fn serve(config: Config) -> Result<()> {
     let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone)?;
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
     platform.start(&execution).await?;
-    let web = Web::new(db, &platform, config.web)?;
+    let web = Web::new(db, &platform, &execution, config.web)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端。作为容器里的 1 号进程，不自己接信号就收不到

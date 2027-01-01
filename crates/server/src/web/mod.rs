@@ -1,8 +1,15 @@
 //! 对网页的 HTTP 接口。只做转换：登录、取数据、发消息、推变化；事情都由各领域做。
 
+mod access;
+mod agents;
+mod clients;
 mod feed;
+mod files;
 mod issues;
+mod library;
 mod login;
+mod raw;
+mod sites;
 mod triggers;
 mod view;
 
@@ -26,12 +33,16 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::Platform;
-use crate::agents::{self, AgentId};
+use crate::agents::{self as crew, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::execution::Execution;
 use crate::refused::Refused;
+use crate::roster::Roster;
 use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
+use crate::sites::Sites;
 use crate::triggers::Triggers;
+use crate::vault::Vault;
 use view::{Agent, Created, Line, NewSession, Overview, Say};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "web", steps: &[include_str!("schema.sql")] };
@@ -63,6 +74,10 @@ struct Inner {
     sessions: Sessions,
     board: Board,
     triggers: Triggers,
+    roster: Roster,
+    vault: Vault,
+    execution: Execution,
+    sites: Sites,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -77,15 +92,22 @@ const POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'
                       object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 impl Web {
-    pub fn new(db: Db, platform: &Platform, Settings { password, dir, proxies }: Settings) -> Result<Self> {
+    pub fn new(
+        db: Db,
+        platform: &Platform,
+        execution: &Execution,
+        Settings { password, dir, proxies }: Settings,
+    ) -> Result<Self> {
         ensure!(!password.is_empty(), "web.password must not be empty");
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, .. } = platform;
+        let Platform { sessions, board, triggers, roster, vault, .. } = platform;
         let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
+        let (roster, vault, execution) = (roster.clone(), vault.clone(), execution.clone());
+        let sites = Sites::new(db.clone(), execution.clone());
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, roster, vault, execution, sites, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -97,6 +119,11 @@ impl Web {
             .route("/sessions/{id}/retry", post(retry))
             .merge(issues::routes())
             .merge(triggers::routes())
+            .merge(agents::routes())
+            .merge(library::routes())
+            .merge(files::routes())
+            .merge(sites::routes())
+            .merge(clients::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -104,6 +131,13 @@ impl Web {
             .layer(middleware::from_fn(login::same_origin))
             .fallback(async || ApiError::new(StatusCode::NOT_FOUND, "没有这个接口"))
             .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+        // 原样给出的文件有自己的内容安全策略，也不压缩：要能只取一段
+        let raw = Router::new()
+            .merge(files::raw_routes())
+            .merge(library::raw_routes())
+            .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
+            .layer(middleware::from_fn(login::same_origin))
+            .merge(sites::raw_routes());
         let pages = Router::new().nest("/api", api);
         let pages = match &self.0.dir {
             // 前端自己分页面，认不得的地址都给它
@@ -123,6 +157,7 @@ impl Web {
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ))
+            .merge(raw)
             .with_state(self)
     }
 }
@@ -193,7 +228,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     let Inner { db, sessions, .. } = &*web.0;
-    let all = db.read(agents::all).await?;
+    let load = |tx: &rusqlite::Transaction| Ok((crew::all(tx)?, crew::default_agent(tx)?));
+    let (all, default) = db.read(load).await?;
     let line = |line: crate::sessions::Line| Line {
         id: line.id.to_string(),
         agent: line.agent.to_string(),
@@ -203,11 +239,12 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         at: line.at,
     };
     let sessions = sessions.recent(LISTED).await?.into_iter().map(line).collect();
-    let agents = all.into_iter().filter(|a| !a.archived).map(|agents::Agent { id, config, .. }| Agent {
+    let agents = all.into_iter().filter(|a| !a.archived).map(|crew::Agent { id, config, .. }| Agent {
         id: id.to_string(),
         name: config.name,
         description: config.description,
         team: config.team,
+        default: default == Some(id),
     });
     Ok(Json(Overview { agents: agents.collect(), sessions }))
 }

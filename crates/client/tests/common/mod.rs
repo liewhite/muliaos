@@ -98,7 +98,7 @@ impl Server {
             let execution = Execution::start(db.clone(), secrets(&vault)).await.unwrap();
             let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone).unwrap();
             platform.start(&execution).await.unwrap();
-            let web = Web::new(db.clone(), &platform, config.web).unwrap();
+            let web = Web::new(db.clone(), &platform, &execution, config.web).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             tokio::spawn(axum_serve(listener, execution.clone(), web));
             (db, execution, vault, platform)
