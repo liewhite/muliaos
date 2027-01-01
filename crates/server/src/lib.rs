@@ -2,6 +2,9 @@
 
 pub mod db;
 pub mod execution;
+pub mod models;
+pub mod sessions;
+pub mod tools;
 
 use std::fs::{self, File, TryLockError};
 use std::net::SocketAddr;
@@ -18,6 +21,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// 监听地址。TLS 由前面的反向代理做。
     pub listen: SocketAddr,
+    pub models: models::Settings,
+    #[serde(default)]
+    pub sessions: sessions::Settings,
 }
 
 impl Config {
@@ -55,13 +61,12 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 1] = [execution::SCHEMA];
+const SCHEMAS: [db::Schema; 2] = [execution::SCHEMA, sessions::SCHEMA];
 
 /// 占着一份数据：一份数据只许一个服务端。丢弃或进程退出时释放。
 pub struct DataLock(#[allow(dead_code)] File);
 
-/// 一直对外服务，客户端从这时起连得上。各领域要先把上次没有结局的执行重新提交完：客户端连上后的第一次对账会判断
-/// 数据库有没有倒退过，晚于它提交的就判断不了了。
+/// 一直对外服务，客户端从这时起连得上。
 pub async fn serve(listener: tokio::net::TcpListener, execution: &execution::Execution) -> Result<()> {
     Ok(axum::serve(listener, execution.router()).await?)
 }

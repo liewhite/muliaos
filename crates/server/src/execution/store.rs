@@ -5,20 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Context, Result, bail, ensure};
 use muliao_protocol::{CallId, Epoch, JournalId, Machine, Operation, Outcome, Seq};
 use rusqlite::{OptionalExtension, Transaction};
-use serde::de::DeserializeOwned;
 
-use super::{ClientId, SecretRef, Settled, SubmitError, WhyNot, WhyUnknown};
+use super::{ClientId, SecretRef, Settled, WhyNot, WhyUnknown};
+use crate::db::{json, now};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "execution", steps: &[include_str!("schema.sql")] };
-
-fn now() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.expect("the clock is past 1970").as_millis() as i64
-}
-
-fn json<T: DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_str(text).context("unreadable JSON in the database")
-}
 
 /// 开始新的任期。取当前时间与上一任加一中较大的：从备份恢复了旧库，任期也不会倒退到客户端见过的以下。
 pub fn next_epoch(tx: &Transaction) -> Result<Epoch> {
@@ -110,36 +101,31 @@ impl Entry {
     }
 }
 
-pub fn insert(tx: &Transaction, id: CallId, entry: &Entry) -> Result<Result<(), SubmitError>> {
-    let existing = tx
-        .query_row(
-            "SELECT client_id, cwd, secrets, kind, operation FROM execution WHERE id = ?1",
-            [id.to_string()],
-            |r| {
-                Ok(Entry {
-                    client: r.get(0)?,
-                    cwd: r.get(1)?,
-                    secrets: r.get(2)?,
-                    kind: r.get(3)?,
-                    operation: r.get(4)?,
-                })
-            },
-        )
-        .optional()?;
-    if let Some(existing) = existing {
-        return Ok(if existing == *entry { Ok(()) } else { Err(SubmitError::Conflict(id)) });
-    }
-    let usable = tx
-        .query_row("SELECT 1 FROM client WHERE id = ?1 AND token_hash IS NOT NULL", [&entry.client], |_| Ok(()))
-        .optional()?;
-    if usable.is_none() {
-        return Ok(Err(SubmitError::NoSuchClient));
-    }
+/// 谁要这次执行的结局。
+#[derive(Debug, Clone, Copy)]
+pub enum WantedBy {
+    /// 提交的一方：存下了编号，重启后还会来要
+    Owner,
+    /// 只有这个进程
+    Process,
+}
+
+/// 这个客户端还在，没被移除。
+pub fn is_usable(tx: &Transaction, id: ClientId) -> Result<bool> {
+    let usable = "SELECT EXISTS (SELECT 1 FROM client WHERE id = ?1 AND token_hash IS NOT NULL)";
+    Ok(tx.query_row(usable, [id.to_string()], |r| r.get(0))?)
+}
+
+pub fn insert(tx: &Transaction, id: CallId, entry: &Entry, wanted_by: WantedBy) -> Result<()> {
+    let wanted_by = match wanted_by {
+        WantedBy::Owner => "owner",
+        WantedBy::Process => "process",
+    };
     tx.execute(
-        "INSERT INTO execution (id, client_id, cwd, secrets, kind, operation, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        (id.to_string(), &entry.client, &entry.cwd, &entry.secrets, &entry.kind, &entry.operation, now()),
+        "INSERT INTO execution (id, client_id, cwd, secrets, kind, operation, wanted_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (id.to_string(), &entry.client, &entry.cwd, &entry.secrets, &entry.kind, &entry.operation, wanted_by, now()),
     )?;
-    Ok(Ok(()))
+    Ok(())
 }
 
 pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
@@ -148,6 +134,38 @@ pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
         .optional()?;
     ensure!(open.is_none(), "execution {id} is not over yet");
     tx.execute("DELETE FROM execution WHERE id = ?1", [id.to_string()])?;
+    Ok(())
+}
+
+/// 不要它的结局了：有了的话拿走，没有就要求结束、以后有了直接删。返回现在知道的，和它归哪个客户端。
+pub fn abandon(tx: &Transaction, id: CallId) -> Result<(Settled, Option<ClientId>)> {
+    let exists =
+        tx.query_row("SELECT 1 FROM execution WHERE id = ?1", [id.to_string()], |_| Ok(())).optional()?.is_some();
+    if !exists {
+        // 编号还没来得及提交
+        return Ok((CANCELED, None));
+    }
+    let client = cancel(tx, id)?;
+    let known = match settled(tx, id)? {
+        Some(settled) => {
+            release(tx, id)?;
+            settled
+        }
+        None => {
+            tx.execute("UPDATE execution SET wanted_by = 'nobody' WHERE id = ?1", [id.to_string()])?;
+            Settled::Unknown(WhyUnknown::Abandoned)
+        }
+    };
+    Ok((known, Some(client)))
+}
+
+/// 上一个进程自己要的那些，没人要了。
+pub fn abandon_orphans(tx: &Transaction) -> Result<()> {
+    let mut stmt = tx.prepare("SELECT id FROM execution WHERE wanted_by = 'process'")?;
+    let orphans: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in orphans {
+        abandon(tx, id.parse()?)?;
+    }
     Ok(())
 }
 
@@ -326,8 +344,12 @@ pub fn report(tx: &Transaction, client: ClientId, id: CallId, outcome: Outcome) 
     settle(tx, client, id, &settled)
 }
 
-/// 写结局；已经有了的、不是这个客户端的不动。
+/// 写结局；已经有了的、不是这个客户端的不动。没人要的直接删。
 pub fn settle(tx: &Transaction, client: ClientId, id: CallId, settled: &Settled) -> Result<()> {
+    tx.execute(
+        "DELETE FROM execution WHERE id = ?1 AND client_id = ?2 AND wanted_by = 'nobody'",
+        (id.to_string(), client.to_string()),
+    )?;
     tx.execute(
         "UPDATE execution SET settled = ?3, settled_at = ?4 WHERE id = ?1 AND client_id = ?2 AND settled IS NULL",
         (id.to_string(), client.to_string(), serde_json::to_string(settled)?, now()),

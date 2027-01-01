@@ -25,6 +25,7 @@ uuid.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+axum = "0.8"
 muliao-server = { path = "../server" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { workspace = true, features = ["io-util"] }

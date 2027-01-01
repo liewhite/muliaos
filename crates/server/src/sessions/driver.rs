@@ -1,0 +1,394 @@
+//! 一个会话的驱动：反复看库里的情况，做下一步。
+//!
+//! 有事做的会话恰好有一个驱动，它独占这个会话的推进；停止也是交给它做的。每一步的结果在一个事务里存好，
+//! 所以步骤中途可以随时丢掉：交出去的事务照样做完，没交出去的当没发生，重启后从库里的情况接着做。
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use futures_util::FutureExt;
+use futures_util::future::join_all;
+use rusqlite::Transaction;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{Instant, sleep};
+
+use super::timeline::{self, Open, Step};
+use super::{Body, Doing, End, Entry, Live, Profile, Progress, Reply, SessionId, Sessions, State, prompt, store};
+use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
+use crate::tools::{Context, Order, Output, Plan, Problem, Submitted, Tool};
+
+/// 一时的失败，第一次等多久再试，以后翻倍。
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
+/// 一直不行，多久后算失败。
+const GIVE_UP: Duration = Duration::from_secs(30 * 60);
+
+/// 一个会话的驱动。
+#[derive(Default)]
+pub struct Slot {
+    /// 又有了新情况：停手之前要再看一眼库
+    again: bool,
+    /// 等着它停下的人
+    stops: Vec<oneshot::Sender<Result<()>>>,
+    halt: Arc<Notify>,
+}
+
+/// 做完一步之后。
+enum Did {
+    Something,
+    Nothing,
+}
+
+/// 一步没做成。
+struct Trouble {
+    error: anyhow::Error,
+    /// 记下失败之后。请求模型、执行工具失败了，期间来的消息还要处理；连开始都开始不了的，再看一眼也一样，
+    /// 歇下等新情况，不然会一直空转
+    then: Did,
+}
+
+/// 库里没有，只在这一步里要用的。
+struct Ready {
+    profile: Profile,
+    model: ModelRef,
+    visible: Vec<Entry>,
+}
+
+impl Sessions {
+    /// 库里有了新情况。
+    pub(super) fn kick(&self, id: SessionId) {
+        self.drive(id, |_| ());
+    }
+
+    /// 让驱动停下手里的，停好后回话。
+    pub(super) fn halt(&self, id: SessionId, reply: oneshot::Sender<Result<()>>) {
+        self.drive(id, |slot| {
+            slot.stops.push(reply);
+            slot.halt.notify_one();
+        });
+    }
+
+    fn drive(&self, id: SessionId, tell: impl FnOnce(&mut Slot)) {
+        self.drivers(|drivers| {
+            let new = !drivers.contains_key(&id);
+            let slot = drivers.entry(id).or_default();
+            slot.again = true;
+            tell(slot);
+            if new {
+                self.0.runtime.spawn(self.clone().run(id, slot.halt.clone()));
+            }
+        });
+    }
+
+    fn drivers<T>(&self, with: impl FnOnce(&mut std::collections::HashMap<SessionId, Slot>) -> T) -> T {
+        with(&mut self.0.drivers.lock().expect("no code panics while holding the drivers"))
+    }
+
+    async fn run(self, id: SessionId, halt: Arc<Notify>) {
+        loop {
+            let stops = self.drivers(|d| {
+                let slot = d.get_mut(&id).expect("only the driver removes its slot");
+                slot.again = false;
+                std::mem::take(&mut slot.stops)
+            });
+            if !stops.is_empty() {
+                let stopped = self.stopped(id).await.map_err(|e| format!("{e:#}"));
+                for reply in stops {
+                    let _ = reply.send(stopped.clone().map_err(anyhow::Error::msg));
+                }
+            }
+            let step = tokio::select! {
+                biased;
+                () = halt.notified() => continue,
+                step = AssertUnwindSafe(self.step(id)).catch_unwind() => step,
+            };
+            let did = match step.unwrap_or_else(|_| Err(panicked())) {
+                Ok(did) => did,
+                Err(trouble) => self.failed(id, trouble).await,
+            };
+            let rest = self.drivers(|d| match did {
+                Did::Something => false,
+                Did::Nothing if d[&id].again || !d[&id].stops.is_empty() => false,
+                Did::Nothing => {
+                    d.remove(&id);
+                    true
+                }
+            });
+            if rest {
+                return;
+            }
+        }
+    }
+
+    /// 出错停下。连这都存不进库就只能放手：库里还是运行中，重启后接着做。
+    async fn failed(&self, id: SessionId, Trouble { error, then }: Trouble) -> Did {
+        tracing::warn!(%id, "the session failed: {error:#}");
+        let state = State::Failed(format!("{error:#}"));
+        match self.settle(id, move |tx| store::set_state(tx, id, &state)).await {
+            Ok(()) => then,
+            Err(e) => {
+                tracing::error!(%id, "record the failure: {e:#}");
+                Did::Nothing
+            }
+        }
+    }
+
+    async fn step(&self, id: SessionId) -> Result<Did, Trouble> {
+        let stuck = |error| Trouble { error, then: Did::Nothing };
+        let go_on = |error| Trouble { error, then: Did::Something };
+        let situation = self.0.db.read(move |tx| store::situation(tx, id)).await.map_err(stuck)?;
+        match timeline::next(&situation) {
+            Step::Rest => return Ok(Did::Nothing),
+            Step::Begin => self.begin(id).await.map_err(stuck)?,
+            Step::Call => self.call_tools(id).await.map_err(go_on)?,
+            Step::Ask => self.ask(id).await.map_err(go_on)?,
+        }
+        Ok(Did::Something)
+    }
+
+    async fn begin(&self, id: SessionId) -> Result<()> {
+        let context = prompt::context(&jiff::Zoned::now().with_time_zone(self.0.timezone.clone()));
+        let begin = move |tx: &Transaction| {
+            store::append(tx, id, &Body::Context { text: context }, &[])?;
+            store::take_mail(tx, id)?;
+            store::set_state(tx, id, &State::Running)
+        };
+        self.0.db.write(begin).await
+    }
+
+    async fn ready(&self, work: store::Work) -> Result<Ready> {
+        let store::Work { agent, model, visible } = work;
+        let profile = self.0.agents.profile(&agent).await?;
+        let model = model.or_else(|| profile.model.clone()).unwrap_or_else(|| self.0.models.default_model().clone());
+        Ok(Ready { profile, model, visible })
+    }
+
+    // ---- 请求模型 ----
+
+    async fn ask(&self, id: SessionId) -> Result<()> {
+        // 中途来的消息这时一起交给它
+        let work = move |tx: &Transaction| {
+            store::take_mail(tx, id)?;
+            store::work(tx, id)
+        };
+        let Ready { profile, model, visible } = self.ready(self.0.db.write(work).await?).await?;
+        let request = prompt::request(id, &profile, &self.0.tools, &visible);
+        if timeline::should_compact(&visible, self.0.compact_above) {
+            return self.compact(id, model, prompt::compaction(request)).await;
+        }
+        let models::Reply { turn, stop, usage } =
+            self.request(id, &model, &request, || Doing::Replying { model: model.clone(), parts: Vec::new() }).await?;
+
+        let reply = Reply { turn, model, end: End::Model { stop: stop.clone(), usage } };
+        let calls = timeline::first_progress(&reply);
+        let save = move |tx: &Transaction| {
+            let over = calls.is_empty();
+            store::append(tx, id, &Body::Reply(reply), &calls)?;
+            if let (Stop::Cut(reason), true) = (stop, over) {
+                let text = format!("这条回复没说完就停了（{reason}）。");
+                store::append(tx, id, &Body::Notice { text }, &[])?;
+            }
+            store::set_state(tx, id, if over { &State::Idle } else { &State::Running })
+        };
+        self.settle(id, save).await
+    }
+
+    async fn compact(&self, id: SessionId, model: ModelRef, request: models::Request) -> Result<()> {
+        let models::Reply { turn, stop, usage } = self.request(id, &model, &request, || Doing::Compacting).await?;
+        let text = said(&turn.parts);
+        match stop {
+            Stop::Finished if !text.trim().is_empty() => {}
+            Stop::Finished | Stop::ToolUse | Stop::Cut(_) => bail!("压缩上下文没有得到完整的摘要（{stop:?}）"),
+        }
+        let save = move |tx: &Transaction| {
+            let text = prompt::summary(&text, &store::user_messages(tx, id)?);
+            store::append(tx, id, &Body::Summary { text, model, usage }, &[])
+        };
+        self.settle(id, save).await
+    }
+
+    /// 请求到成功为止，或者再试也没用。
+    async fn request(
+        &self,
+        id: SessionId,
+        model: &ModelRef,
+        request: &models::Request,
+        doing: impl Fn() -> Doing + Send,
+    ) -> Result<models::Reply> {
+        let show = |retrying| {
+            self.lives().insert(id, Live { doing: doing(), retrying });
+        };
+        // 从第一次失败算起：一条回复本身就可能说上很久
+        let (mut failing_since, mut pause) = (None, FIRST_RETRY);
+        show(None);
+        loop {
+            let update = |update: models::Update| {
+                if let Some(Live { doing, retrying }) = self.lives().get_mut(&id) {
+                    *retrying = None;
+                    match doing {
+                        Doing::Replying { parts, .. } => update.apply(parts),
+                        Doing::Compacting => {}
+                    }
+                }
+            };
+            let (message, wait) = match self.0.models.request(model, request, update).await {
+                Ok(reply) => return Ok(reply),
+                Err(ModelError::Permanent(why)) => bail!(why),
+                Err(ModelError::Transient { message, retry_after }) => {
+                    (message, retry_after.unwrap_or_default().max(pause))
+                }
+            };
+            if failing_since.get_or_insert_with(Instant::now).elapsed() + wait > GIVE_UP {
+                bail!("一直不行，不再重试：{message}");
+            }
+            tracing::info!(%id, "retrying in {wait:?}: {message}");
+            show(Some(message));
+            sleep(wait).await;
+            pause = (pause * 2).min(LONGEST_RETRY);
+        }
+    }
+
+    // ---- 执行工具 ----
+
+    /// 做接下来能一起做的几个调用。
+    async fn call_tools(&self, id: SessionId) -> Result<()> {
+        let Ready { profile, visible, .. } = self.ready(self.0.db.read(move |tx| store::work(tx, id)).await?).await?;
+        let context = Context { workspace: profile.workspace, execution: self.0.execution.clone() };
+        let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
+        let batch = batch.into_iter().map(|open| self.call_tool(open, context.clone()));
+        // 一个出错，也等其余的做完
+        join_all(batch).await.into_iter().collect()
+    }
+
+    fn tool(&self, name: &str) -> Option<&Tool> {
+        self.0.tools.iter().find(|t| t.name == name)
+    }
+
+    async fn call_tool(&self, open: Open, context: Context) -> Result<()> {
+        let Open { entry, position, call: ToolCall { name, args, .. }, progress } = open;
+        let db = &self.0.db;
+        let finish = move |tx: &Transaction, output| store::advance(tx, entry, position, &Progress::Done { output });
+        let running = match progress {
+            Progress::Done { .. } => return Ok(()),
+            Progress::Acting { running } => running,
+            Progress::Waiting => {
+                let Some(tool) = self.tool(&name) else {
+                    let output = Output::error(format!("没有叫 {name} 的工具"));
+                    return db.write(move |tx| finish(tx, output)).await;
+                };
+                let action = match tool.prepare(&args, context).await {
+                    Ok(Plan::Act(action)) => action,
+                    Ok(Plan::Answer(text)) => return db.write(move |tx| finish(tx, Output::ok(text))).await,
+                    Err(Problem::Rejected(why)) => return db.write(move |tx| finish(tx, Output::error(why))).await,
+                    Err(Problem::Internal(e)) => return Err(e.context(format!("工具 {name}"))),
+                };
+                let execution = self.0.execution.clone();
+                let submit = move |tx: &Transaction| {
+                    Ok(match action.submit(&execution, tx)? {
+                        Submitted::Running(running, notice) => {
+                            store::advance(tx, entry, position, &Progress::Acting { running: running.clone() })?;
+                            Some((running, notice))
+                        }
+                        Submitted::Refused(output) => {
+                            finish(tx, output)?;
+                            None
+                        }
+                    })
+                };
+                let submitted = db.write_then(submit, |submitted| {
+                    if let Some((_, notice)) = submitted {
+                        notice.send();
+                    }
+                });
+                match submitted.await? {
+                    Some((running, _)) => running,
+                    None => return Ok(()),
+                }
+            }
+        };
+        let output = running.wait(&self.0.execution).await?;
+        let save = move |tx: &Transaction| {
+            running.release(tx)?;
+            finish(tx, output)
+        };
+        db.write(save).await
+    }
+
+    // ---- 停止 ----
+
+    /// 手里的一步已经丢掉，把它留下的收好。
+    async fn stopped(&self, id: SessionId) -> Result<()> {
+        let me = self.clone();
+        let stop = move |tx: &Transaction| {
+            let store::Situation { state, queued, .. } = store::situation(tx, id)?;
+            if state == State::Idle && !queued {
+                return Ok(Vec::new());
+            }
+            let mut notices = Vec::new();
+            let store::Work { visible, .. } = store::work(tx, id)?;
+            for Entry { id: entry, calls, .. } in &visible {
+                for (position, progress) in calls.iter().enumerate() {
+                    let output = match progress {
+                        Progress::Done { .. } => continue,
+                        Progress::Waiting => Output::error("[没有执行：用户停止了这次运行。]"),
+                        Progress::Acting { running } => {
+                            let (output, notice) = running.abandon(&me.0.execution, tx)?;
+                            notices.push(notice);
+                            output
+                        }
+                    };
+                    store::advance(tx, *entry, position, &Progress::Done { output })?;
+                }
+            }
+            if let Some(reply) = me.unfinished_reply(id) {
+                store::append(tx, id, &Body::Reply(reply), &[])?;
+            }
+            store::take_mail(tx, id)?;
+            store::append(tx, id, &Body::Notice { text: "用户停止了这次运行。".into() }, &[])?;
+            store::set_state(tx, id, &State::Idle)?;
+            Ok(notices)
+        };
+        let me = self.clone();
+        let committed = move |notices: &Vec<crate::execution::Notice>| {
+            me.lives().remove(&id);
+            notices.iter().for_each(|n| n.send());
+        };
+        self.0.db.write_then(stop, committed).await?;
+        Ok(())
+    }
+
+    /// 生成到一半的回复，只留说出来的文字。
+    fn unfinished_reply(&self, id: SessionId) -> Option<Reply> {
+        let (model, text) = match &self.lives().get(&id)?.doing {
+            Doing::Replying { model, parts } => (model.clone(), said(parts)),
+            Doing::Compacting => return None,
+        };
+        let parts = vec![Part::Text { text: text.clone(), seal: None }];
+        (!text.is_empty()).then(|| Reply { turn: Turn { parts, sealed: None }, model, end: End::Halted })
+    }
+
+    /// 存下一步的结果，同时收起只用于展示的进展。
+    async fn settle(
+        &self,
+        id: SessionId,
+        work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let me = self.clone();
+        self.0.db.write_then(work, move |()| drop(me.lives().remove(&id))).await
+    }
+}
+
+fn panicked() -> Trouble {
+    Trouble { error: anyhow!("平台内部出错，详情见日志"), then: Did::Nothing }
+}
+
+/// 说出来的文字。
+fn said(parts: &[Part]) -> String {
+    let text = |part: &Part| match part {
+        Part::Text { text, .. } => Some(text.clone()),
+        Part::ToolCall(_) | Part::Opaque { .. } => None,
+    };
+    parts.iter().filter_map(text).collect()
+}

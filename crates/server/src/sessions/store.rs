@@ -1,0 +1,174 @@
+//! 会话领域的表，只有本领域读写。
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::Transaction;
+
+use super::{Body, Entry, Mail, Progress, SessionId, Snapshot, State};
+use crate::db::{json, now};
+use crate::models::ModelRef;
+
+pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "sessions", steps: &[include_str!("schema.sql")] };
+
+pub fn create(tx: &Transaction, id: SessionId, agent: &str, model: Option<&ModelRef>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session (id, agent, model, state, created_at) VALUES (?1, ?2, ?3, 'idle', ?4)",
+        (id.to_string(), agent, model.map(ModelRef::to_string), now()),
+    )?;
+    Ok(())
+}
+
+pub fn exists(tx: &Transaction, id: SessionId) -> Result<bool> {
+    Ok(tx.query_row("SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1)", [id.to_string()], |r| r.get(0))?)
+}
+
+/// 还有事要做的会话。
+pub fn unfinished(tx: &Transaction) -> Result<Vec<SessionId>> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM session WHERE state = 'running' OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)",
+    )?;
+    stmt.query_map([], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
+}
+
+pub fn set_state(tx: &Transaction, id: SessionId, state: &State) -> Result<()> {
+    let (state, error) = match state {
+        State::Idle => ("idle", None),
+        State::Running => ("running", None),
+        State::Failed(error) => ("failed", Some(error)),
+    };
+    let n = tx.execute("UPDATE session SET state = ?2, error = ?3 WHERE id = ?1", (id.to_string(), state, error))?;
+    ensure!(n == 1, "no session {id}");
+    Ok(())
+}
+
+fn head(tx: &Transaction, id: SessionId) -> Result<(String, Option<ModelRef>, State)> {
+    type Row = (String, Option<String>, String, Option<String>);
+    let (agent, model, state, error): Row = tx
+        .query_row("SELECT agent, model, state, error FROM session WHERE id = ?1", [id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .with_context(|| format!("session {id}"))?;
+    let state = match (state.as_str(), error) {
+        ("idle", None) => State::Idle,
+        ("running", None) => State::Running,
+        ("failed", Some(error)) => State::Failed(error),
+        (other, error) => anyhow::bail!("session {id} is in an impossible state: {other} {error:?}"),
+    };
+    let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
+    Ok((agent, model, state))
+}
+
+/// 决定下一步要看的。
+pub struct Situation {
+    pub state: State,
+    /// 有没做完的工具调用
+    pub open_calls: bool,
+    pub queued: bool,
+}
+
+pub fn situation(tx: &Transaction, id: SessionId) -> Result<Situation> {
+    let (_, _, state) = head(tx, id)?;
+    let (open_calls, queued) = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = ?1 AND open),
+                EXISTS (SELECT 1 FROM mail WHERE session_id = ?1)",
+        [id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Situation { state, open_calls, queued })
+}
+
+// ---- 消息 ----
+
+pub fn enqueue(tx: &Transaction, id: SessionId, mail: &Mail) -> Result<()> {
+    tx.execute(
+        "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, ?3)",
+        (id.to_string(), serde_json::to_string(mail)?, now()),
+    )?;
+    Ok(())
+}
+
+fn queued(tx: &Transaction, id: SessionId) -> Result<Vec<Mail>> {
+    let mut stmt = tx.prepare("SELECT mail FROM mail WHERE session_id = ?1 ORDER BY id")?;
+    stmt.query_map([id.to_string()], |r| r.get::<_, String>(0))?.map(|mail| json(&mail?)).collect()
+}
+
+/// 把排着队的消息移进时间线。
+pub fn take_mail(tx: &Transaction, id: SessionId) -> Result<()> {
+    for mail in queued(tx, id)? {
+        append(tx, id, &Body::Mail(mail), &[])?;
+    }
+    tx.execute("DELETE FROM mail WHERE session_id = ?1", [id.to_string()])?;
+    Ok(())
+}
+
+// ---- 时间线 ----
+
+/// 在末尾加一条；`calls` 是回复里各个工具调用现在的情况。
+pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) -> Result<()> {
+    tx.execute(
+        "INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, ?3, ?4)",
+        (id.to_string(), serde_json::to_string(body)?, matches!(body, Body::Summary { .. }), now()),
+    )?;
+    let entry = tx.last_insert_rowid();
+    for (position, progress) in calls.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, ?4)",
+            (entry, position, serde_json::to_string(progress)?, progress.is_open()),
+        )?;
+    }
+    Ok(())
+}
+
+/// 一个工具调用有了进展。
+pub fn advance(tx: &Transaction, entry: i64, position: usize, progress: &Progress) -> Result<()> {
+    let n = tx.execute(
+        "UPDATE tool_call SET progress = ?3, open = ?4 WHERE entry_id = ?1 AND position = ?2 AND open",
+        (entry, position, serde_json::to_string(progress)?, progress.is_open()),
+    )?;
+    ensure!(n == 1, "tool call {position} of entry {entry} is already done");
+    Ok(())
+}
+
+/// 从第几条起模型还看得到：最近的压缩点，没压缩过就是开头。
+fn visible_from(tx: &Transaction, id: SessionId) -> Result<i64> {
+    let last = "SELECT coalesce(max(id), 0) FROM entry WHERE session_id = ?1 AND summary";
+    Ok(tx.query_row(last, [id.to_string()], |r| r.get(0))?)
+}
+
+fn entries(tx: &Transaction, id: SessionId, from: i64) -> Result<Vec<Entry>> {
+    let mut entries =
+        tx.prepare("SELECT id, created_at, body FROM entry WHERE session_id = ?1 AND id >= ?2 ORDER BY id")?;
+    let mut calls = tx.prepare("SELECT progress FROM tool_call WHERE entry_id = ?1 ORDER BY position")?;
+    let rows = entries.query_map((id.to_string(), from), |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?;
+    rows.map(|row| {
+        let (id, at, body) = row?;
+        let calls = calls.query_map([id], |r| r.get::<_, String>(0))?.map(|p| json(&p?)).collect::<Result<_>>()?;
+        Ok(Entry { id, at, body: json(&body)?, calls })
+    })
+    .collect()
+}
+
+pub fn snapshot(tx: &Transaction, id: SessionId) -> Result<Snapshot> {
+    let (agent, model, state) = head(tx, id)?;
+    Ok(Snapshot { agent, model, state, entries: entries(tx, id, 0)?, queued: queued(tx, id)? })
+}
+
+/// 做下一步要用的：哪个 agent、指定的模型、模型看得到的时间线。
+pub struct Work {
+    pub agent: String,
+    pub model: Option<ModelRef>,
+    pub visible: Vec<Entry>,
+}
+
+pub fn work(tx: &Transaction, id: SessionId) -> Result<Work> {
+    let (agent, model, _) = head(tx, id)?;
+    Ok(Work { agent, model, visible: entries(tx, id, visible_from(tx, id)?)? })
+}
+
+/// 用户亲手发的全部消息，从新到旧。
+pub fn user_messages(tx: &Transaction, id: SessionId) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT body ->> '$.text' FROM entry
+         WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' AND body ->> '$.source.kind' = 'user' ORDER BY id DESC",
+    )?;
+    Ok(stmt.query_map([id.to_string()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}

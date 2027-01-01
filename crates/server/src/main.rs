@@ -3,8 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use muliao_server::Config;
 use muliao_server::execution::{self, Execution, Reveal, RevealError, SecretRef, SecretSource};
+use muliao_server::models::Models;
+use muliao_server::sessions::{Agents, ProfileOf, Sessions};
+use muliao_server::{Config, tools};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server client add <config.toml> <name>";
@@ -15,6 +17,16 @@ struct NoVault;
 impl SecretSource for NoVault {
     fn reveal(&self, _: BTreeMap<String, SecretRef>) -> Reveal {
         Box::pin(async { Err(RevealError::Denied("this server has no secrets yet".into())) })
+    }
+}
+
+/// agent 的资料还没做：建不了会话。
+struct NoAgents;
+
+impl Agents for NoAgents {
+    fn profile(&self, name: &str) -> ProfileOf {
+        let name = name.to_string();
+        Box::pin(async move { bail!("this server has no agents yet, so no {name}") })
     }
 }
 
@@ -45,7 +57,11 @@ async fn main() -> Result<()> {
 
 async fn serve(config: Config) -> Result<()> {
     let Some(lock) = config.lock()? else { bail!("another muliao-server is using {}", config.data_dir.display()) };
-    let execution = Execution::start(config.migrate_db(&lock)?, Arc::new(NoVault)).await?;
+    let db = config.migrate_db(&lock)?;
+    let models = Models::new(config.models)?;
+    let execution = Execution::start(db.clone(), Arc::new(NoVault)).await?;
+    let _sessions =
+        Sessions::start(db, execution.clone(), models, Arc::new(NoAgents), tools::builtin(), config.sessions).await?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端

@@ -365,7 +365,7 @@ fn random_failures_never_repeat_or_misreport() {
                 });
             }
             let holding: Vec<_> = held.iter().copied().collect();
-            let life = Duration::from_millis(if calm { 2000 } else { 5 + random(90) });
+            let life = Duration::from_millis(5 + random(90));
             let connection = server.block(async {
                 let end = tokio::time::Instant::now() + life;
                 let join = Fake::join_as(server.address, &token, journal, Attempt(nth), &holding, last);
@@ -375,7 +375,10 @@ fn random_failures_never_repeat_or_misreport() {
                         me.say(finished(call)).await;
                     }
                 }
-                while let Ok(message) = tokio::time::timeout_at(end, me.hear()).await {
+                loop {
+                    // 收尾要多久看磁盘多快，所以等到安静下来为止
+                    let until = if calm { tokio::time::Instant::now() + Duration::from_secs(2) } else { end };
+                    let Ok(message) = tokio::time::timeout_at(until, me.hear()).await else { break };
                     match message.expect("the server keeps the connection") {
                         ToClient::Start { call, seq, .. } => {
                             assert!(started.insert(call), "{call} started twice (seed {seed})");

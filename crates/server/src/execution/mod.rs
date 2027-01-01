@@ -1,11 +1,13 @@
 //! 执行领域：把要在客户端上做的事存库、派发、收结局。协议与不变量见 docs/rewrite.md「执行协议」。
 //!
-//! 别的领域这样用，中途在哪里退出都不会重复执行、也不会丢结局：
-//! 1. 临提交前把 [`Call`] 的编号连同整个 [`Request`] 存进自己的表，再 [`Execution::submit`]；
-//! 2. [`Execution::wait`] 等结局，和自己的数据一起存好；
-//! 3. [`Execution::release`]。
+//! 别的领域和它在同一个库里，所以把自己的改动和对它的调用放进**同一个写事务**，中途在哪里退出都不会重复执行、也不会
+//! 丢结局：
+//! 1. 记下编号，同时 [`Execution::submit`]；
+//! 2. [`Execution::wait`] 等结局（重启后接着等就是）；
+//! 3. 存好结局，同时 [`release`]。中途不要了就 [`Execution::abandon`]，也和自己的改动一起。
 //!
-//! 重启后，在开始 [`crate::serve`] 之前，把没有结局的原样重新 `submit` 一遍：同一个编号只算一次。
+//! 提交后要让它马上知道的，由返回的 [`Notice`] 在事务提交之后送出。
+//! 读文件没有副作用，用 [`Execution::read`]，不必存编号。
 
 mod link;
 mod store;
@@ -17,7 +19,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, ensure};
-use muliao_protocol::{Attempt, CallId, Done, Epoch, Failure, JournalId, MAX_REQUEST, Primitive, Secrets};
+use muliao_protocol::{
+    Attempt, CallId, Done, Epoch, Failure, FileChunk, JournalId, MAX_REQUEST, Primitive, ReadFile, Secrets,
+};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,7 +78,7 @@ impl<P> Clone for Call<P> {
 impl<P> Copy for Call<P> {}
 
 /// 要做的一件事。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request<P> {
     pub client: ClientId,
     /// 工作目录，不存在就建
@@ -91,9 +95,6 @@ pub enum SubmitError {
     TooLarge(usize),
     #[error("no such client")]
     NoSuchClient,
-    /// 编号用过了，而且不是同一件事
-    #[error("execution {0} already exists with a different request")]
-    Conflict(CallId),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -131,10 +132,13 @@ pub enum WhyUnknown {
     Lost,
     /// 客户端报上来的是另一种操作的结果
     Mismatched,
+    /// 已要求结束，没等它的结局
+    Abandoned,
 }
 
 impl Settled {
-    fn of<P: Primitive>(self) -> Result<Settled<P::Done>> {
+    /// 认定是这种操作的结局；不是就是错误。
+    pub fn of<P: Primitive>(self) -> Result<Settled<P::Done>> {
         Ok(match self {
             Self::Done(done) => Settled::Done(P::done(done).context("this execution is of another kind")?),
             Self::Failed(failure) => Settled::Failed(failure),
@@ -204,7 +208,11 @@ pub struct Execution(Arc<Inner>);
 impl Execution {
     /// 开始新的任期。
     pub async fn start(db: Db, secrets: Arc<dyn SecretSource>) -> Result<Self> {
-        let epoch = db.write(store::next_epoch).await?;
+        let begin = |tx: &Transaction| {
+            store::abandon_orphans(tx)?;
+            store::next_epoch(tx)
+        };
+        let epoch = db.write(begin).await?;
         Ok(Self(Arc::new(Inner {
             db,
             epoch,
@@ -236,23 +244,76 @@ impl Execution {
         self.clients().get(&id).is_some_and(|s| s.online.is_some())
     }
 
-    /// 存下来并尽快派发；客户端不在线就等它连上。返回时已经落盘。同一个编号、同样的请求再提交一次什么也不做。
-    pub async fn submit<P: Primitive>(&self, call: Call<P>, request: Request<P>) -> Result<(), SubmitError> {
+    /// 在调用方的写事务里提交：存下来，提交后尽快派发；客户端不在线就等它连上。返回错误时什么也没写。
+    pub fn submit<P: Primitive>(
+        &self,
+        tx: &Transaction,
+        call: Call<P>,
+        request: Request<P>,
+    ) -> Result<Notice, SubmitError> {
+        self.insert(tx, call, request, store::WantedBy::Owner)
+    }
+
+    fn insert<P: Primitive>(
+        &self,
+        tx: &Transaction,
+        call: Call<P>,
+        request: Request<P>,
+        wanted_by: store::WantedBy,
+    ) -> Result<Notice, SubmitError> {
         let Request { client, cwd, secrets, operation } = request;
-        let (id, entry) = (call.id(), store::Entry::new(client, cwd, &secrets, &operation.into())?);
+        let entry = store::Entry::new(client, cwd, &secrets, &operation.into())?;
         let size = entry.size();
         if size > MAX_REQUEST {
             return Err(SubmitError::TooLarge(size));
         }
-        self.change(move |tx| store::insert(tx, id, &entry), move |me, _| me.wake(client)).await?
+        if !store::is_usable(tx, client)? {
+            return Err(SubmitError::NoSuchClient);
+        }
+        store::insert(tx, call.id(), &entry, wanted_by)?;
+        Ok(Notice { execution: self.clone(), client: Some(client) })
     }
 
-    /// 调用方已经把结局存好：忘掉它。还没有结局的不能忘；已经忘掉的什么也不做。
-    pub async fn release(&self, id: CallId) -> Result<()> {
-        self.0.db.write(move |tx| store::release(tx, id)).await
+    /// 读一段文件并等到结果。没有副作用，所以编号不用存：中途不等了或者重启，它就作废，再读一次就是。
+    pub async fn read(&self, request: Request<ReadFile>) -> Result<Settled<FileChunk>, SubmitError> {
+        let (me, call) = (self.clone(), Call::new());
+        let (mut reply, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let work = async {
+                let insert = {
+                    let me = me.clone();
+                    move |tx: &Transaction| Ok(me.insert(tx, call, request, store::WantedBy::Process))
+                };
+                me.0.db.write(insert).await??.send();
+                Ok(me.wait(call).await?)
+            };
+            let done = tokio::select! {
+                done = work => Some(done),
+                () = reply.closed() => None,
+            };
+            let forget = {
+                let me = me.clone();
+                move |tx: &Transaction| me.abandon(tx, call.id())
+            };
+            match me.0.db.write(forget).await {
+                Ok((_, notice)) => notice.send(),
+                Err(e) => tracing::error!("forget a read: {e:#}"),
+            }
+            if let Some(done) = done {
+                let _ = reply.send(done);
+            }
+        });
+        result.await.context("the read panicked")?
     }
 
-    /// 要求结束。已经有结局的不变。
+    /// 在调用方的写事务里说不要了，不论走到哪一步：要求结束，以后有了结局自动忘掉。返回现在知道的：已经有的结局，
+    /// 肯定没执行，或说不准。
+    pub fn abandon(&self, tx: &Transaction, id: CallId) -> Result<(Settled, Notice)> {
+        let (settled, client) = store::abandon(tx, id)?;
+        Ok((settled, Notice { execution: self.clone(), client }))
+    }
+
+    /// 要求结束，结局照样等得到。已经有结局的不变。
     pub async fn cancel(&self, id: CallId) -> Result<()> {
         let committed = move |me: &Self, client: &ClientId| {
             me.0.settled.notify_waiters();
@@ -314,6 +375,27 @@ impl Execution {
     fn live(&self) -> MutexGuard<'_, HashMap<CallId, Live>> {
         self.0.live.lock().expect("no code panics while holding the output")
     }
+}
+
+/// 事务里改了执行，提交之后要告诉在等的和负责派发的。不送出去也不会错，只是要等客户端重连才处理。
+#[must_use = "commit the transaction, then send it"]
+pub struct Notice {
+    execution: Execution,
+    client: Option<ClientId>,
+}
+
+impl Notice {
+    pub fn send(&self) {
+        self.execution.0.settled.notify_waiters();
+        if let Some(client) = self.client {
+            self.execution.wake(client);
+        }
+    }
+}
+
+/// 在调用方的写事务里：结局已经和自己的数据一起存好，忘掉它。还没有结局的不能忘；已经忘掉的什么也不做。
+pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
+    store::release(tx, id)
 }
 
 /// 登记一个客户端，返回它的令牌。库里只存哈希，令牌只在这里出现一次。服务在跑时也可以从别的进程调。
