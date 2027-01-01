@@ -1,11 +1,13 @@
 //! 手里的全部执行。连接断不断与它无关：连接只来取进度和结局。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
-use muliao_protocol::{CallId, Epoch, Machine, Operation, Outcome, Seq, ToServer, VERSION};
+use muliao_protocol::{
+    CallId, Done, Effect, Epoch, Failure, Hello, Machine, Operation, Outcome, Secrets, Seq, ToServer, VERSION,
+};
 use tokio::sync::{Notify, watch};
 
 use crate::files;
@@ -14,7 +16,7 @@ use crate::output::Live;
 use crate::shell::{self, Stop};
 
 enum Held {
-    Running { stop: watch::Sender<Option<Stop>>, live: Live },
+    Running { stop: watch::Sender<Option<Stop>>, live: Arc<Mutex<Live>> },
     Finished(Outcome),
 }
 
@@ -41,8 +43,8 @@ impl Runner {
     }
 
     /// 又连上了，说第一句。
-    pub fn hello(&self, machine: Machine) -> ToServer {
-        ToServer::Hello {
+    pub fn hello(&self, machine: Machine) -> Hello {
+        Hello {
             version: VERSION,
             journal: self.journal.id(),
             attempt: self.journal.attempt(),
@@ -53,28 +55,25 @@ impl Runner {
     }
 
     /// 开始执行；认识的编号忽略。
-    pub fn start(
-        self: &Arc<Self>,
-        call: CallId,
-        seq: Seq,
-        cwd: String,
-        secrets: BTreeMap<String, String>,
-        operation: Operation,
-    ) {
+    pub fn start(self: &Arc<Self>, call: CallId, seq: Seq, cwd: String, secrets: Secrets, operation: Operation) {
         let (stop, stopped) = watch::channel(None);
+        let live = Arc::new(Mutex::new(Live::default()));
         {
             let mut calls = self.calls();
             if calls.contains_key(&call) {
                 return;
             }
-            calls.insert(call, Held::Running { stop, live: Live::default() });
+            calls.insert(call, Held::Running { stop, live: live.clone() });
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let worker = tokio::spawn(me.clone().execute(call, seq, cwd, secrets, operation, stopped));
+            let worker = tokio::spawn(me.clone().execute(call, seq, cwd, secrets, operation, stopped, live));
             let outcome = worker.await.unwrap_or_else(|e| {
                 tracing::error!(%call, "the execution panicked: {e}");
-                Outcome::Interrupted
+                Outcome::Failed(Failure {
+                    effect: Effect::Unknown,
+                    message: "the client crashed while doing it".into(),
+                })
             });
             let keeper = me.clone();
             let outcome = tokio::task::spawn_blocking(move || {
@@ -91,54 +90,45 @@ impl Runner {
         });
     }
 
+    #[allow(clippy::too_many_arguments)] // 就是一条 Start 的内容，加上两个与外面相连的句柄
     async fn execute(
         self: Arc<Self>,
         call: CallId,
         seq: Seq,
         cwd: String,
-        secrets: BTreeMap<String, String>,
+        secrets: Secrets,
         operation: Operation,
         stop: watch::Receiver<Option<Stop>>,
+        live: Arc<Mutex<Live>>,
     ) -> Outcome {
-        let prepare = {
-            let me = self.clone();
-            tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-                me.journal.begin(call, seq).context("not executed, could not record it")?;
-                let cwd = files::resolve(&me.home, &me.home, &cwd);
-                std::fs::create_dir_all(&cwd).with_context(|| format!("create {}", cwd.display()))?;
-                Ok(cwd)
-            })
+        let me = self.clone();
+        let prepared = blocking(move || -> Result<PathBuf> {
+            me.journal.begin(call, seq).context("could not record it before starting")?;
+            let cwd = files::resolve(&me.home, &me.home, &cwd);
+            std::fs::create_dir_all(&cwd).with_context(|| format!("create {}", cwd.display()))?;
+            Ok(cwd)
+        });
+        let cwd = match prepared.await {
+            Ok(cwd) => cwd,
+            Err(e) => return failed(nothing_done(e)),
         };
-        let result = match prepare.await.expect("preparing does not panic") {
-            Err(e) => Err(e),
-            Ok(cwd) => match operation {
-                Operation::Shell(op) => {
-                    shell::run(&op, &cwd, &self.home, &secrets, stop, |bytes| self.show(call, bytes)).await
-                }
-                Operation::ReadFile(op) => self.blocking(move |home| files::read(&cwd, home, &op)).await,
-                Operation::WriteFiles(op) => self.blocking(move |home| files::write(&cwd, home, &op)).await,
-            },
-        };
-        result.unwrap_or_else(|e| {
-            let mut message = format!("{e:#}");
-            // 说明文字也要有界，结局才一定发得出去
-            message.truncate(message.floor_char_boundary(16 << 10));
-            Outcome::Failed { message }
-        })
-    }
-
-    async fn blocking(
-        &self,
-        work: impl FnOnce(&std::path::Path) -> Result<Outcome> + Send + 'static,
-    ) -> Result<Outcome> {
         let home = self.home.clone();
-        tokio::task::spawn_blocking(move || work(&home)).await?
-    }
-
-    fn show(&self, call: CallId, bytes: &[u8]) {
-        match self.calls().get_mut(&call) {
-            Some(Held::Running { live, .. }) => live.push(bytes),
-            Some(Held::Finished(_)) | None => unreachable!("a running call is held as running"),
+        match operation {
+            Operation::Shell(op) => {
+                let show = |bytes: &[u8]| lock(&live).push(bytes);
+                match shell::run(&op, &cwd, &home, &secrets, stop, show).await {
+                    Outcome::Failed(failure) => failed(failure),
+                    other @ (Outcome::Done(_) | Outcome::Interrupted) => other,
+                }
+            }
+            Operation::ReadFile(op) => match blocking(move || files::read(&cwd, &home, &op)).await {
+                Ok(chunk) => Outcome::Done(Done::ReadFile(chunk)),
+                Err(e) => failed(nothing_done(e)),
+            },
+            Operation::WriteFiles(op) => match blocking(move || files::write(&cwd, &home, &op)).await {
+                Ok(()) => Outcome::Done(Done::WriteFiles),
+                Err(failure) => failed(failure),
+            },
         }
     }
 
@@ -172,7 +162,7 @@ impl Runner {
     pub fn rewind(&self) {
         for held in self.calls().values_mut() {
             match held {
-                Held::Running { live, .. } => live.rewind(),
+                Held::Running { live, .. } => lock(live).rewind(),
                 Held::Finished(_) => {}
             }
         }
@@ -183,7 +173,7 @@ impl Runner {
         let mut calls = self.calls();
         let new = calls.iter_mut().filter_map(|(call, held)| match held {
             Held::Running { live, .. } => {
-                live.take().map(|p| ToServer::Progress { call: *call, from: p.from, to: p.to, text: p.text })
+                lock(live).take().map(|p| ToServer::Progress { call: *call, from: p.from, to: p.to, text: p.text })
             }
             Held::Finished(_) => None,
         });
@@ -219,6 +209,28 @@ impl Runner {
             self.finished.notified().await;
         }
     }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        // 让外层按「执行途中出错」报告
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+fn lock(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
+    live.lock().expect("no code panics while holding the output")
+}
+
+fn nothing_done(e: anyhow::Error) -> Failure {
+    Failure { effect: Effect::Nothing, message: format!("{e:#}") }
+}
+
+/// 说明文字也要有界，结局才一定发得出去。
+fn failed(mut failure: Failure) -> Outcome {
+    failure.message.truncate(failure.message.floor_char_boundary(16 << 10));
+    Outcome::Failed(failure)
 }
 
 /// 先来的理由算数。

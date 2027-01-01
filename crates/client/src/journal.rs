@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use muliao_protocol::{Attempt, CallId, Epoch, JournalId, Outcome, Seq};
 
-use crate::disk;
+use crate::disk::{self, Target};
 
 pub struct Journal {
     dir: PathBuf,
@@ -47,7 +47,7 @@ impl Journal {
             Ok(s) => s.trim().parse().with_context(|| format!("bad journal id in {}", id_file.display()))?,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let id = JournalId::new();
-                disk::replace(&id_file, id.to_string().as_bytes(), None)?;
+                disk::replace(&id_file, id.to_string().as_bytes(), Target::Any, None)?;
                 id
             }
             Err(e) => return Err(e.into()),
@@ -84,7 +84,11 @@ impl Journal {
                 }
                 (Some(call), Some("json")) => {
                     let text = fs::read(&path)?;
-                    let outcome = serde_json::from_slice(&text).with_context(|| format!("read {}", path.display()))?;
+                    // 读不懂（换过客户端版本）：做没做成不知道，不能因此整个客户端起不来
+                    let outcome = serde_json::from_slice(&text).unwrap_or_else(|e| {
+                        tracing::error!(%call, "unreadable outcome, reporting it as interrupted: {e}");
+                        Outcome::Interrupted
+                    });
                     calls.insert(call, outcome);
                 }
                 // 写结局时留下的临时文件
@@ -100,7 +104,7 @@ impl Journal {
         let mut latest = self.attempt.lock().expect("no code panics while holding the attempt");
         *latest = Attempt(now.max(latest.0 + 1));
         // 存不下也照样连：只有时钟随后又倒退、并且重启过，才用得上它
-        if let Err(e) = disk::replace(&self.dir.join("attempt"), latest.0.to_string().as_bytes(), None) {
+        if let Err(e) = disk::replace(&self.dir.join("attempt"), latest.0.to_string().as_bytes(), Target::Any, None) {
             tracing::warn!("could not save the connection number: {e}");
         }
         *latest
@@ -117,14 +121,14 @@ impl Journal {
         disk::sync_dir(&self.dir.join("calls"))?;
         let mut last = self.last.lock().expect("no code panics while holding the last seq");
         if seq > *last {
-            disk::replace(&self.dir.join("last"), seq.0.to_string().as_bytes(), None)?;
+            disk::replace(&self.dir.join("last"), seq.0.to_string().as_bytes(), Target::Any, None)?;
             *last = seq;
         }
         Ok(())
     }
 
     pub fn finish(&self, call: CallId, outcome: &Outcome) -> Result<()> {
-        Ok(disk::replace(&self.outcome(call), &serde_json::to_vec(outcome)?, None)?)
+        Ok(disk::replace(&self.outcome(call), &serde_json::to_vec(outcome)?, Target::Any, None)?)
     }
 
     /// 服务端已存好结局。删到一半掉电只会让它再报一次，服务端会再确认。
@@ -142,7 +146,7 @@ impl Journal {
             bail!("the server is at epoch {}, but a newer one ({seen}) has already taken over", epoch.0);
         }
         if epoch.0 > seen {
-            disk::replace(&file, epoch.0.to_string().as_bytes(), None)?;
+            disk::replace(&file, epoch.0.to_string().as_bytes(), Target::Any, None)?;
         }
         Ok(())
     }
@@ -160,6 +164,20 @@ fn number(file: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muliao_protocol::Done;
+
+    const DONE: Outcome = Outcome::Done(Done::WriteFiles);
+
+    #[test]
+    fn an_unreadable_outcome_does_not_stop_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = Journal::open(dir.path()).unwrap();
+        let call = CallId::new();
+        journal.begin(call, Seq(1)).unwrap();
+        fs::write(journal.outcome(call), r#"{"kind":"from another version"}"#).unwrap();
+        drop(journal);
+        assert_eq!(Journal::open(dir.path()).unwrap().1, [(call, Outcome::Interrupted)]);
+    }
 
     #[test]
     fn survives_reopening() {
@@ -172,8 +190,8 @@ mod tests {
             journal.begin(call, Seq(seq)).unwrap();
         }
         assert!(journal.begin(a, Seq(4)).is_err(), "a call begins once");
-        journal.finish(b, &Outcome::Written).unwrap();
-        journal.finish(c, &Outcome::Written).unwrap();
+        journal.finish(b, &DONE).unwrap();
+        journal.finish(c, &DONE).unwrap();
         journal.forget(c).unwrap();
         journal.accept(Epoch(5)).unwrap();
         let (id, attempt) = (journal.id(), journal.attempt());
@@ -181,7 +199,7 @@ mod tests {
 
         let (journal, mut left) = Journal::open(dir.path()).unwrap();
         left.sort_by_key(|(id, _)| *id != a);
-        assert_eq!(left, [(a, Outcome::Interrupted), (b, Outcome::Written)]);
+        assert_eq!(left, [(a, Outcome::Interrupted), (b, DONE)]);
         assert_eq!((journal.id(), journal.last(), journal.attempt() > attempt), (id, Seq(3), true));
         assert!(journal.accept(Epoch(4)).is_err());
         journal.accept(Epoch(5)).unwrap();

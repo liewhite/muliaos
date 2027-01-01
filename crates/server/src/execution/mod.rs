@@ -1,16 +1,23 @@
 //! 执行领域：把要在客户端上做的事存库、派发、收结局。协议与不变量见 docs/rewrite.md「执行协议」。
 //!
-//! 别的领域只管 [`Execution::submit`] 之后 [`Execution::wait`]；断线、重连、服务端重启都在里面。
+//! 别的领域这样用，中途在哪里退出都不会重复执行、也不会丢结局：
+//! 1. 临提交前把 [`Call`] 的编号连同整个 [`Request`] 存进自己的表，再 [`Execution::submit`]；
+//! 2. [`Execution::wait`] 等结局，和自己的数据一起存好；
+//! 3. [`Execution::release`]。
+//!
+//! 重启后，在开始 [`crate::serve`] 之前，把没有结局的原样重新 `submit` 一遍：同一个编号只算一次。
 
 mod link;
 mod store;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Result, ensure};
-use muliao_protocol::{Attempt, CallId, Epoch, JournalId, MAX_CONTENT, MAX_REQUEST, Operation, Outcome};
+use anyhow::{Context, Result, ensure};
+use muliao_protocol::{Attempt, CallId, Done, Epoch, Failure, JournalId, MAX_REQUEST, Primitive, Secrets};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,34 +45,124 @@ impl std::str::FromStr for ClientId {
     }
 }
 
+/// 一次执行的编号，带着它是哪种操作。
+#[derive(Debug)]
+pub struct Call<P>(CallId, PhantomData<fn() -> P>);
+
+impl<P> Call<P> {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self::restore(CallId::new())
+    }
+
+    /// 从自己存下的编号恢复。种类说错了，等结局时会报错。
+    pub fn restore(id: CallId) -> Self {
+        Self(id, PhantomData)
+    }
+
+    pub fn id(self) -> CallId {
+        self.0
+    }
+}
+
+impl<P> Clone for Call<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for Call<P> {}
+
 /// 要做的一件事。
 #[derive(Debug, Clone)]
-pub struct Request {
+pub struct Request<P> {
     pub client: ClientId,
     /// 工作目录，不存在就建
     pub cwd: String,
-    /// 作为环境变量注入的 secret 的名字
-    pub secrets: BTreeSet<String>,
-    pub operation: Operation,
+    /// 环境变量名 → 注入哪个 secret
+    pub secrets: BTreeMap<String, SecretRef>,
+    pub operation: P,
+}
+
+/// 没能提交。
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitError {
+    #[error("too large for one execution: {0} bytes encoded, at most {MAX_REQUEST}")]
+    TooLarge(usize),
+    #[error("no such client")]
+    NoSuchClient,
+    /// 编号用过了，而且不是同一件事
+    #[error("execution {0} already exists with a different request")]
+    Conflict(CallId),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
 }
 
 /// 一次执行最后怎么样了。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
-pub enum Settled {
-    /// 客户端报上来的
-    Finished(Outcome),
-    /// 还没开始就取消了，肯定没执行
-    Canceled,
-    /// 派发之前就失败了，肯定没执行
-    NotStarted(String),
-    /// 派发过，但结局不得而知（客户端重装、被移除，或这边的数据库从备份恢复过）：可能已经生效
-    Lost,
+pub enum Settled<T = Done> {
+    Done(T),
+    /// 没做成；改动了什么看 [`Failure::effect`]
+    Failed(Failure),
+    /// 肯定没执行
+    NotExecuted(WhyNot),
+    /// 说不准：可能已经生效，先核实再决定要不要重做
+    Unknown(WhyUnknown),
 }
 
-/// 派发那一刻按名字取 secret 的值。应当很快：同一客户端后面的派发等着它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum WhyNot {
+    /// 还没开始就取消了
+    Canceled,
+    /// 不让用要的 secret
+    SecretDenied(String),
+    /// 存下的请求读不出来
+    Unreadable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyUnknown {
+    /// 客户端中途退出过，命令甚至可能还在跑
+    Interrupted,
+    /// 派发过，但客户端重装、被移除，或这边的数据库从备份恢复过
+    Lost,
+    /// 客户端报上来的是另一种操作的结果
+    Mismatched,
+}
+
+impl Settled {
+    fn of<P: Primitive>(self) -> Result<Settled<P::Done>> {
+        Ok(match self {
+            Self::Done(done) => Settled::Done(P::done(done).context("this execution is of another kind")?),
+            Self::Failed(failure) => Settled::Failed(failure),
+            Self::NotExecuted(why) => Settled::NotExecuted(why),
+            Self::Unknown(why) => Settled::Unknown(why),
+        })
+    }
+}
+
+/// 指着 vault 里的一个 secret，连同谁被准许用它。由 vault 签发和解释，这里只存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretRef(pub String);
+
+/// 派发那一刻取 secret 的值：客户端可能离线很久，准不准用以那时为准。
 pub trait SecretSource: Send + Sync {
-    fn reveal(&self, names: &BTreeSet<String>) -> Result<BTreeMap<String, String>>;
+    /// 环境变量名 → 引用，换成环境变量名 → 值。同一客户端后面的派发等着它，等几秒还没有就当作一时取不到。
+    fn reveal(&self, refs: BTreeMap<String, SecretRef>) -> Reveal;
+}
+
+pub type Reveal = Pin<Box<dyn Future<Output = Result<Secrets, RevealError>> + Send>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealError {
+    /// 没有、没授权：这次执行就此作罢
+    Denied(String),
+    /// 一时取不到：留着，稍后再试
+    Unavailable(String),
 }
 
 /// 一个客户端正连着的那条连接。
@@ -123,7 +220,7 @@ impl Execution {
         link::router(self.clone())
     }
 
-    /// 移除客户端并断开它：没派发过的执行取消，派发过的记为 [`Settled::Lost`]。它机器上在跑的命令不受影响，接着跑完。
+    /// 移除客户端并断开它：没派发过的执行取消，派发过的记为 [`WhyUnknown::Lost`]。它机器上在跑的命令不受影响，接着跑完。
     pub async fn remove_client(&self, id: ClientId) -> Result<()> {
         let committed = move |me: &Self, settled: &Vec<CallId>| {
             if let Some(online) = me.clients().get_mut(&id).and_then(|s| s.online.take()) {
@@ -139,19 +236,20 @@ impl Execution {
         self.clients().get(&id).is_some_and(|s| s.online.is_some())
     }
 
-    /// 存下来并尽快派发；客户端不在线就等它连上。返回时已经落盘。
-    pub async fn submit(&self, request: Request) -> Result<CallId> {
-        let size = serde_json::to_string(&request.operation)?.len() + serde_json::to_string(&request.cwd)?.len();
-        ensure!(size <= MAX_REQUEST, "too large for one execution: {size} bytes encoded, at most {MAX_REQUEST}");
-        let back = match &request.operation {
-            Operation::Shell(op) => op.output_limit,
-            Operation::ReadFile(op) => op.limit,
-            Operation::WriteFiles(_) => 0,
-        };
-        ensure!(back <= MAX_CONTENT, "one execution returns at most {MAX_CONTENT} bytes, not {back}");
-        let (id, client) = (CallId::new(), request.client);
-        self.change(move |tx| store::insert(tx, id, &request), move |me, ()| me.wake(client)).await?;
-        Ok(id)
+    /// 存下来并尽快派发；客户端不在线就等它连上。返回时已经落盘。同一个编号、同样的请求再提交一次什么也不做。
+    pub async fn submit<P: Primitive>(&self, call: Call<P>, request: Request<P>) -> Result<(), SubmitError> {
+        let Request { client, cwd, secrets, operation } = request;
+        let (id, entry) = (call.id(), store::Entry::new(client, cwd, &secrets, &operation.into())?);
+        let size = entry.size();
+        if size > MAX_REQUEST {
+            return Err(SubmitError::TooLarge(size));
+        }
+        self.change(move |tx| store::insert(tx, id, &entry), move |me, _| me.wake(client)).await?
+    }
+
+    /// 调用方已经把结局存好：忘掉它。还没有结局的不能忘；已经忘掉的什么也不做。
+    pub async fn release(&self, id: CallId) -> Result<()> {
+        self.0.db.write(move |tx| store::release(tx, id)).await
     }
 
     /// 要求结束。已经有结局的不变。
@@ -164,14 +262,15 @@ impl Execution {
         Ok(())
     }
 
-    /// 等到有结局。不再等不影响执行。
-    pub async fn wait(&self, id: CallId) -> Result<Settled> {
+    /// 等到有结局。不再等不影响执行。没提交过的编号是错误。
+    pub async fn wait<P: Primitive>(&self, call: Call<P>) -> Result<Settled<P::Done>> {
+        let id = call.id();
         loop {
             let mut changed = std::pin::pin!(self.0.settled.notified());
             // 先登记再查，查完到开始等之间的变化才不会漏
             changed.as_mut().enable();
             if let Some(settled) = self.0.db.read(move |tx| store::settled(tx, id)).await? {
-                return Ok(settled);
+                return settled.of::<P>();
             }
             changed.await;
         }

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use muliao_server::Config;
-use muliao_server::execution::{self, Execution, SecretSource};
+use muliao_server::execution::{self, Execution, Reveal, RevealError, SecretRef, SecretSource};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server client add <config.toml> <name>";
@@ -13,9 +13,8 @@ const USAGE: &str = "usage: muliao-server serve <config.toml>
 struct NoVault;
 
 impl SecretSource for NoVault {
-    fn reveal(&self, names: &BTreeSet<String>) -> Result<BTreeMap<String, String>> {
-        ensure!(names.is_empty(), "this server has no secrets yet");
-        Ok(BTreeMap::new())
+    fn reveal(&self, _: BTreeMap<String, SecretRef>) -> Reveal {
+        Box::pin(async { Err(RevealError::Denied("this server has no secrets yet".into())) })
     }
 }
 
@@ -29,7 +28,14 @@ async fn main() -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["serve", config] => serve(Config::load(Path::new(config))?).await,
         ["client", "add", config, name] => {
-            let (id, token) = execution::add_client(&Config::load(Path::new(config))?.open_db()?, name).await?;
+            let config = Config::load(Path::new(config))?;
+            // 服务端在跑就用它的库，没在跑就自己占住
+            let lock = config.lock()?;
+            let db = match &lock {
+                Some(lock) => config.migrate_db(lock)?,
+                None => config.open_db()?,
+            };
+            let (id, token) = execution::add_client(&db, name).await?;
             println!("client {id}\ntoken = \"{token}\"");
             Ok(())
         }
@@ -38,8 +44,8 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(config: Config) -> Result<()> {
-    let _lock = config.lock()?;
-    let execution = Execution::start(config.open_db()?, Arc::new(NoVault)).await?;
+    let Some(lock) = config.lock()? else { bail!("another muliao-server is using {}", config.data_dir.display()) };
+    let execution = Execution::start(config.migrate_db(&lock)?, Arc::new(NoVault)).await?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端

@@ -587,6 +587,7 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 
@@ -603,6 +604,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
  "tokio",
  "toml",
  "tracing",

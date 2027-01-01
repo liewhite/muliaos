@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{Server, shell, until};
+use common::{Server, request, shell, until};
 use muliao_protocol::*;
-use muliao_server::execution::{ClientId, Request, Settled};
+use muliao_server::execution::{Call, ClientId, Settled, SubmitError, WhyNot, WhyUnknown};
 
 struct Client(Child);
 
@@ -70,7 +70,7 @@ impl World {
         Client::start(&self.dir.path().join("state"), self.server.address, &self.token)
     }
 
-    fn submit(&self, operation: Operation) -> CallId {
+    fn submit<P: Primitive>(&self, operation: P) -> Call<P> {
         self.server.submit(self.id, &self.work(), operation)
     }
 
@@ -86,12 +86,23 @@ impl World {
     }
 }
 
-fn ended(settled: &Settled) -> (ShellEnd, &str) {
+fn ended(settled: &Settled<ShellDone>) -> (ShellEnd, &str) {
     match settled {
-        Settled::Finished(Outcome::Shell { end, output }) => (*end, std::str::from_utf8(&output.head.0).unwrap()),
+        Settled::Done(ShellDone { end, output }) => (*end, std::str::from_utf8(&output.head.0).unwrap()),
         other => panic!("{other:?}"),
     }
 }
+
+fn read(path: &str) -> ReadFile {
+    ReadFile { path: path.into(), offset: 0, limit: Limit::MAX }
+}
+
+fn create(path: &str, content: Vec<u8>) -> WriteFiles {
+    WriteFiles { files: vec![WriteFile { path: path.into(), content: Bytes(content), expect: Expect::Absent }] }
+}
+
+const LOST: Settled<ShellDone> = Settled::Unknown(WhyUnknown::Lost);
+const INTERRUPTED: Settled<ShellDone> = Settled::Unknown(WhyUnknown::Interrupted);
 
 const OK: ShellEnd = ShellEnd::Exited { code: 0 };
 
@@ -103,22 +114,23 @@ fn runs_commands_and_moves_files() {
     assert_eq!(ended(&w.server.wait(call)), (OK, &*format!("[secret:TOKEN] {}\n", w.work().display())));
 
     let missing = w.server.submit_with(w.id, &w.work(), shell("touch never"), &["MISSING"]);
-    assert_eq!(w.server.wait(missing), Settled::NotStarted("no secret MISSING".into()));
+    assert_eq!(w.server.wait(missing), Settled::NotExecuted(WhyNot::SecretDenied("no secret MISSING".into())));
     assert!(!w.work().join("never").exists());
 
-    let content = Bytes(vec![7; MAX_CONTENT]);
-    let file = WriteFile { path: "a/b".into(), content: content.clone(), expect: Expect::Absent };
-    let write = w.submit(Operation::WriteFiles(WriteFiles { files: vec![file] }));
-    assert_eq!(w.server.wait(write), Settled::Finished(Outcome::Written));
-    let read = w.submit(Operation::ReadFile(ReadFile { path: "a/b".into(), offset: 0, limit: MAX_CONTENT }));
-    let expected = Outcome::File { content, size: MAX_CONTENT as u64 };
-    assert!(w.server.wait(read) == Settled::Finished(expected));
+    let content = vec![7; MAX_CONTENT];
+    assert_eq!(w.server.wait(w.submit(create("a/b", content.clone()))), Settled::Done(()));
+    let chunk = FileChunk { content: Bytes(content), size: MAX_CONTENT as u64 };
+    assert!(w.server.wait(w.submit(read("a/b"))) == Settled::Done(chunk));
+    match w.server.wait(w.submit(read("missing"))) {
+        Settled::Failed(failure) => assert_eq!(failure.effect, Effect::Nothing),
+        other => panic!("{other:?}"),
+    }
 
     let slow = w.submit(shell("echo first; sleep 30"));
-    until("live output arrives", || w.server.execution.recent_output(slow).as_deref() == Some("first\n"));
-    w.server.block(w.server.execution.cancel(slow)).unwrap();
+    until("live output arrives", || w.server.execution.recent_output(slow.id()).as_deref() == Some("first\n"));
+    w.server.block(w.server.execution.cancel(slow.id())).unwrap();
     assert_eq!(ended(&w.server.wait(slow)), (ShellEnd::Canceled, "first\n"));
-    assert_eq!(w.server.execution.recent_output(slow), None);
+    assert_eq!(w.server.execution.recent_output(slow.id()), None);
 }
 
 #[test]
@@ -143,7 +155,7 @@ fn a_client_that_dies_reports_interruption_and_never_repeats() {
     until("it runs", || w.lines("crashed") == 1);
     client.crash();
     let client = w.client();
-    assert_eq!(w.server.wait(crashed), Settled::Finished(Outcome::Interrupted));
+    assert_eq!(w.server.wait(crashed), INTERRUPTED);
 
     let quit = w.submit(shell("echo $$ >> quit; exec sleep 60"));
     until("it runs", || w.lines("quit") == 1);
@@ -152,7 +164,7 @@ fn a_client_that_dies_reports_interruption_and_never_repeats() {
     // SAFETY: 信号 0 只查进程在不在
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "a clean exit takes its commands along");
     let _client = w.client();
-    assert_eq!(w.server.wait(quit), Settled::Finished(Outcome::Interrupted));
+    assert_eq!(w.server.wait(quit), INTERRUPTED);
     assert_eq!((w.lines("crashed"), w.lines("quit")), (1, 1));
 }
 
@@ -160,8 +172,9 @@ fn a_client_that_dies_reports_interruption_and_never_repeats() {
 fn work_waits_for_an_offline_client_unless_canceled() {
     let w = World::new();
     let (run, drop) = (w.submit(shell("echo ran")), w.submit(shell("touch dropped")));
-    w.server.block(w.server.execution.cancel(drop)).unwrap();
-    assert_eq!(w.server.wait(drop), Settled::Canceled);
+    assert!(w.server.block(w.server.execution.release(run.id())).is_err(), "it is not over yet");
+    w.server.block(w.server.execution.cancel(drop.id())).unwrap();
+    assert_eq!(w.server.wait(drop), Settled::NotExecuted(WhyNot::Canceled));
     let _client = w.client();
     assert_eq!(ended(&w.server.wait(run)), (OK, "ran\n"));
     assert!(!w.work().join("dropped").exists());
@@ -176,12 +189,12 @@ fn losing_the_journal_or_the_client_settles_as_lost() {
     client.crash();
     fs::remove_dir_all(w.dir.path().join("state")).unwrap();
     let _client = w.client();
-    assert_eq!(w.server.wait(wiped), Settled::Lost);
+    assert_eq!(w.server.wait(wiped), LOST);
 
     let removed = w.submit(shell("echo x >> removed; sleep 20"));
     until("it runs", || w.lines("removed") == 1);
     w.server.block(w.server.execution.remove_client(w.id)).unwrap();
-    assert_eq!(w.server.wait(removed), Settled::Lost);
+    assert_eq!(w.server.wait(removed), LOST);
     until("it is disconnected", || !w.server.execution.is_online(w.id));
     assert_eq!((w.lines("wiped"), w.lines("removed")), (1, 1));
 }
@@ -192,14 +205,12 @@ fn large_messages_flow_both_ways_at_once() {
     let w = World::new();
     fs::create_dir_all(w.work()).unwrap();
     fs::write(w.work().join("big"), vec![7; MAX_CONTENT]).unwrap();
-    let read = || Operation::ReadFile(ReadFile { path: "big".into(), offset: 0, limit: MAX_CONTENT });
-    let write = |n| WriteFile { path: format!("o{n}"), content: Bytes(vec![1; MAX_CONTENT]), expect: Expect::Absent };
-    let calls: Vec<_> = (0..4)
-        .flat_map(|n| [w.submit(read()), w.submit(Operation::WriteFiles(WriteFiles { files: vec![write(n)] }))])
-        .collect();
+    let calls: Vec<_> =
+        (0..4).map(|n| (w.submit(read("big")), w.submit(create(&format!("o{n}"), vec![1; MAX_CONTENT])))).collect();
     let _client = w.client();
-    for call in calls {
-        assert!(matches!(w.server.wait(call), Settled::Finished(Outcome::File { .. } | Outcome::Written)));
+    for (read, write) in calls {
+        assert!(matches!(w.server.wait(read), Settled::Done(chunk) if chunk.content.0.len() == MAX_CONTENT));
+        assert_eq!(w.server.wait(write), Settled::Done(()));
     }
 }
 
@@ -209,19 +220,101 @@ fn awkward_sizes_do_not_poison_the_connection() {
     let w = World::new();
     let _client = w.client();
     let command = format!("head -c {MAX_CONTENT} /dev/zero");
-    let zeros = Shell { command, timeout_ms: None, output_limit: MAX_CONTENT, log: None };
-    let zeros = w.submit(Operation::Shell(zeros));
+    let zeros = Shell { command, timeout_ms: None, output_limit: Limit::MAX, log: None };
+    let zeros = w.submit(zeros);
     assert!(ended(&w.server.wait(zeros)) == (OK, &*"\0".repeat(MAX_CONTENT)));
 
-    let refused = |operation| {
-        let request = Request { client: w.id, cwd: "/tmp".into(), secrets: Default::default(), operation };
-        w.server.block(w.server.execution.submit(request)).is_err()
-    };
-    assert!(refused(shell(&"\u{1}".repeat(2 << 20))));
-    assert!(refused(Operation::ReadFile(ReadFile { path: "a".into(), offset: 0, limit: MAX_CONTENT + 1 })));
+    let swollen = request(w.id, &w.work(), shell(&"\u{1}".repeat(2 << 20)), &[]);
+    let refused = w.server.block(w.server.execution.submit(Call::new(), swollen));
+    assert!(matches!(refused, Err(SubmitError::TooLarge(_))));
     let huge = w.server.submit_with(w.id, &w.work(), shell("true"), &["HUGE"]);
-    assert_eq!(w.server.wait(huge), Settled::NotStarted("the secrets are too large".into()));
+    assert_eq!(w.server.wait(huge), Settled::NotExecuted(WhyNot::SecretDenied("the secrets are too large".into())));
     assert_eq!(ended(&w.server.wait(w.submit(shell("echo ok")))), (OK, "ok\n"));
+}
+
+/// 调用方存下编号、提交、等结局、释放，中途重启就从头再来：只做一次。
+#[test]
+fn submitting_again_after_a_restart_runs_once() {
+    let w = World::new();
+    let _client = w.client();
+    let call = Call::<Shell>::new();
+    let again = || request(w.id, &w.work(), shell("echo x >> ran; echo done"), &[]);
+    let submit = |server: &Server, call, request| server.block(server.execution.submit(call, request));
+    let asked = [again(), again(), again()];
+    let other = request(w.id, &w.work(), shell("echo other"), &[]);
+    let [first, second, third] = asked;
+    submit(&w.server, call, first).unwrap();
+    submit(&w.server, call, second).unwrap();
+    let w = w.restart_server(|| ());
+    submit(&w.server, call, third).unwrap();
+    assert!(matches!(submit(&w.server, call, other), Err(SubmitError::Conflict(_))));
+    assert_eq!(ended(&w.server.wait(call)), (OK, "done\n"));
+    assert_eq!(w.lines("ran"), 1);
+
+    let release = || w.server.block(w.server.execution.release(call.id()));
+    release().unwrap();
+    release().unwrap();
+    assert!(w.server.block(w.server.execution.wait(call)).is_err(), "it is forgotten");
+}
+
+/// secret 一时取不到不算失败，也不耽误后面的。
+#[test]
+fn unavailable_secrets_are_tried_again() {
+    let w = World::new();
+    let _client = w.client();
+    let flaky = w.server.submit_with(w.id, &w.work(), shell("test -n \"$FLAKY\" && ls"), &["FLAKY"]);
+    let next = w.submit(shell("touch next"));
+    assert_eq!(ended(&w.server.wait(next)).0, OK);
+    assert_eq!(ended(&w.server.wait(flaky)), (OK, "next\n"));
+}
+
+/// vault 没有回音：要 secret 的等着，别的照跑，连接也不断。
+#[test]
+fn a_stuck_vault_does_not_block_the_client() {
+    let w = World::new();
+    let _client = w.client();
+    let stuck = [(); 3].map(|()| w.server.submit_with(w.id, &w.work(), shell("touch never"), &["STUCK"]));
+    let begun = std::time::Instant::now();
+    assert_eq!(ended(&w.server.wait(w.submit(shell("echo ok")))), (OK, "ok\n"));
+    assert!(begun.elapsed() < Duration::from_secs(9), "only one of them was waited for");
+    for call in stuck {
+        w.server.block(w.server.execution.cancel(call.id())).unwrap();
+        assert_eq!(w.server.wait(call), Settled::NotExecuted(WhyNot::Canceled));
+    }
+    assert!(!w.work().join("never").exists());
+}
+
+/// 备份里调用方已存下编号、执行领域还没有：恢复后先重新提交、再让客户端连上，就不会再做一遍。
+#[test]
+fn resubmitting_before_clients_connect_survives_a_restore() {
+    let w = World::new();
+    let client = w.client();
+    let restored = w.dir.path().join("restored");
+    fs::create_dir(&restored).unwrap();
+    let live = rusqlite::Connection::open(w.data.join("muliao.db")).unwrap();
+    live.execute("VACUUM INTO ?1", [restored.join("muliao.db").to_str().unwrap()]).unwrap();
+    drop(live);
+    let call = w.submit(shell("echo x >> ran"));
+    assert_eq!(ended(&w.server.wait(call)).0, OK);
+    client.quit();
+    let w = World { data: restored, ..w }.restart_server(|| ());
+    let again = request(w.id, &w.work(), shell("echo x >> ran"), &[]);
+    w.server.block(w.server.execution.submit(call, again)).unwrap();
+    let _client = w.client();
+    assert_eq!(w.server.wait(call), LOST);
+    assert_eq!(w.lines("ran"), 1);
+}
+
+/// 库里有一行读不出来（换过版本）：只耽误它自己。
+#[test]
+fn an_unreadable_request_does_not_block_the_others() {
+    let w = World::new();
+    let (bad, good) = (w.submit(shell("echo bad")), w.submit(shell("echo good")));
+    let db = rusqlite::Connection::open(w.data.join("muliao.db")).unwrap();
+    db.execute(r#"UPDATE execution SET operation = '{"kind":"old"}' WHERE id = ?1"#, [bad.id().to_string()]).unwrap();
+    let _client = w.client();
+    assert_eq!(ended(&w.server.wait(good)), (OK, "good\n"));
+    assert!(matches!(w.server.wait(bad), Settled::NotExecuted(WhyNot::Unreadable(_))));
 }
 
 /// 派发之后备份，做完之后恢复：库里它还没结局，但不能再做一遍。
@@ -240,7 +333,7 @@ fn restoring_a_backup_does_not_repeat_commands() {
     assert_eq!(ended(&w.server.wait(call)), (OK, ""));
     until("the client forgets it", || fs::read_dir(w.dir.path().join("state/calls")).unwrap().count() == 0);
     let w = World { data: restored, ..w }.restart_server(|| ());
-    assert_eq!(w.server.wait(call), Settled::Lost);
+    assert_eq!(w.server.wait(call), LOST);
     assert_eq!(ended(&w.server.wait(w.submit(shell("echo next")))), (OK, "next\n"));
     assert_eq!(w.lines("ran"), 1);
 }

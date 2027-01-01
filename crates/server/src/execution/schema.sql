@@ -17,15 +17,18 @@ CREATE TABLE client (
 );
 CREATE UNIQUE INDEX client_name ON client (name) WHERE token_hash IS NOT NULL;
 
--- 一次执行。
+-- 一次执行。编号由提交的一方定；它存好结局后释放，这一行就删掉。
 -- journal、seq：最近一次派发给了哪份执行记录、用的序号；空表示从没派发过。在发 Start 之前写。
 -- canceled：要求取消了。settled：结局（JSON），空表示还没有；写上就不再变。
--- secrets：要注入的 secret 的名字（JSON 数组），值不进库。
+-- secrets：环境变量名 → vault 签发的引用（JSON），值不进库。
+-- kind：operation 是哪种（JSON），结局要对得上；单独存，读不懂 operation 时也能核对。
+-- operation、settled 存的是 JSON；改这些类型时要加一步迁移，把旧行转成新写法。
 CREATE TABLE execution (
   id         TEXT PRIMARY KEY,
   client_id  TEXT NOT NULL REFERENCES client (id),
   cwd        TEXT NOT NULL,
   secrets    TEXT NOT NULL,
+  kind       TEXT NOT NULL,
   operation  TEXT NOT NULL,
   journal    TEXT,
   seq        INTEGER,

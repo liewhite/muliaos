@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::{Server, shell};
 use futures_util::{SinkExt, StreamExt};
 use muliao_protocol::*;
-use muliao_server::execution::{ClientId, Settled};
+use muliao_server::execution::{Call, ClientId, Settled, WhyNot, WhyUnknown};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -35,23 +35,27 @@ impl Fake {
         held: &[CallId],
         last: Seq,
     ) -> Option<(Self, Epoch)> {
-        let mut request = format!("ws://{server}{PATH}").into_client_request().unwrap();
-        request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-        let mut me = Self(connect_async(request).await.ok()?.0);
+        let mut me = Self::connect(server, token).await?;
         let machine = Machine { os: "test".into(), arch: "test".into(), home: "/".into() };
-        me.say(ToServer::Hello { version: VERSION, journal, attempt, machine, held: held.to_vec(), last }).await;
+        me.say(Hello { version: VERSION, journal, attempt, machine, held: held.to_vec(), last }).await;
         match me.hear().await? {
-            ToClient::Welcome { epoch } => Some((me, epoch)),
-            other => panic!("{other:?}"),
+            Reply::Welcome { epoch } => Some((me, epoch)),
+            Reply::Refused { .. } => None,
         }
     }
 
-    async fn say(&mut self, message: ToServer) {
+    async fn connect(server: SocketAddr, token: &str) -> Option<Self> {
+        let mut request = format!("ws://{server}{PATH}").into_client_request().unwrap();
+        request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        Some(Self(connect_async(request).await.ok()?.0))
+    }
+
+    async fn say(&mut self, message: impl serde::Serialize) {
         self.0.send(Message::text(serde_json::to_string(&message).unwrap())).await.unwrap();
     }
 
     /// 下一条；断开是 None。
-    async fn hear(&mut self) -> Option<ToClient> {
+    async fn hear<T: serde::de::DeserializeOwned>(&mut self) -> Option<T> {
         loop {
             match self.0.next().await?.ok()? {
                 Message::Text(t) => return Some(serde_json::from_str(&t).unwrap()),
@@ -69,8 +73,19 @@ impl Fake {
     }
 
     async fn silent(&mut self) -> bool {
-        tokio::time::timeout(Duration::from_millis(400), self.hear()).await.is_err()
+        tokio::time::timeout(Duration::from_millis(400), self.hear::<ToClient>()).await.is_err()
     }
+}
+
+const LOST: Settled<ShellDone> = Settled::Unknown(WhyUnknown::Lost);
+
+fn ran() -> ShellDone {
+    ShellDone { end: ShellEnd::Exited { code: 0 }, output: Output::default() }
+}
+
+/// 这里提交的都是命令。
+fn settled(server: &Server, call: CallId) -> Settled<ShellDone> {
+    server.wait(Call::<Shell>::restore(call))
 }
 
 fn world() -> (tempfile::TempDir, Server, ClientId, String) {
@@ -84,8 +99,8 @@ fn world() -> (tempfile::TempDir, Server, ClientId, String) {
 fn reconnecting_follows_the_table() {
     let (dir, server, id, token) = world();
     let (at, journal) = (server.address, JournalId::new());
-    let undelivered = server.submit(id, dir.path(), shell("a"));
-    let held = server.submit(id, dir.path(), shell("b"));
+    let undelivered = server.submit(id, dir.path(), shell("a")).id();
+    let held = server.submit(id, dir.path(), shell("b")).id();
     let (mut c, _) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
     server.block(async {
         c.expect_start(undelivered).await;
@@ -105,12 +120,16 @@ fn reconnecting_follows_the_table() {
     // 不认识的结局也确认，客户端才忘得掉；重复上报不改结局
     let report = |call, outcome| ToServer::Finished { call, outcome };
     server.block(async {
-        for (call, outcome) in [(stranger, Outcome::Written), (held, Outcome::Written), (held, Outcome::Interrupted)] {
+        for (call, outcome) in [
+            (stranger, Outcome::Done(Done::Shell(ran()))),
+            (held, Outcome::Done(Done::Shell(ran()))),
+            (held, Outcome::Interrupted),
+        ] {
             c.say(report(call, outcome)).await;
             assert_eq!(c.hear().await, Some(ToClient::Ack { call }));
         }
     });
-    assert_eq!(server.wait(held), Settled::Finished(Outcome::Written));
+    assert_eq!(settled(&server, held), Settled::Done(ran()));
 
     // 没送到就被取消：肯定没执行，不再派发
     drop(c);
@@ -118,17 +137,17 @@ fn reconnecting_follows_the_table() {
     server.block(server.execution.cancel(undelivered)).unwrap();
     let (mut c, _) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
     assert!(server.block(c.silent()));
-    assert_eq!(server.wait(undelivered), Settled::Canceled);
+    assert_eq!(settled(&server, undelivered), Settled::NotExecuted(WhyNot::Canceled));
 
     // 换了执行记录：派发过的说不准了
-    let lost = server.submit(id, dir.path(), shell("c"));
+    let lost = server.submit(id, dir.path(), shell("c")).id();
     server.block(c.expect_start(lost));
     assert!(server.block(Fake::join(at, &token, JournalId::new(), &[])).is_none(), "a copied token is refused");
     drop(c);
     common::until("it is offline", || !server.execution.is_online(id));
     let (mut c, _) = server.block(Fake::join(at, &token, JournalId::new(), &[])).unwrap();
     assert!(server.block(c.silent()));
-    assert_eq!(server.wait(lost), Settled::Lost);
+    assert_eq!(settled(&server, lost), LOST);
 }
 
 #[test]
@@ -138,12 +157,45 @@ fn a_new_connection_replaces_the_old_one_and_epochs_grow() {
     assert!(server.block(Fake::join(at, "wrong", journal, &[])).is_none());
     let (mut old, first) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
     let (mut new, _) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
-    assert_eq!(server.block(old.hear()), None, "the old connection is closed");
-    let call = server.submit(id, dir.path(), shell("a"));
+    assert_eq!(server.block(old.hear::<ToClient>()), None, "the old connection is closed");
+    let call = server.submit(id, dir.path(), shell("a")).id();
     server.block(new.expect_start(call));
     let server = Server::start(dir.path(), Some(server.kill()));
     let (_, second) = server.block(Fake::join(at, &token, journal, &[call])).unwrap();
     assert!(second > first);
+}
+
+/// 拒绝时说明原因，别的版本也读得懂；报上来的结果种类不对，就是说不准。
+#[test]
+fn refusals_say_why_and_results_must_match() {
+    let (dir, server, id, token) = world();
+    let (at, journal) = (server.address, JournalId::new());
+    let (mut c, _) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
+    for (hello, reason) in [
+        (r#"{"version":99}"#.to_string(), Refusal::Version { client: 99 }),
+        (hello(journal, 0), Refusal::Superseded),
+        (hello(JournalId::new(), 1), Refusal::InUse),
+    ] {
+        let reply = server.block(async {
+            let mut other = Fake::connect(at, &token).await.unwrap();
+            other.0.send(Message::text(hello)).await.unwrap();
+            other.hear().await
+        });
+        assert_eq!(reply, Some(Reply::Refused { message: reason.to_string() }));
+    }
+    let call = server.submit(id, dir.path(), shell("a")).id();
+    server.block(async {
+        c.expect_start(call).await;
+        c.say(ToServer::Finished { call, outcome: Outcome::Done(Done::WriteFiles) }).await;
+        assert_eq!(c.hear().await, Some(ToClient::Ack { call }));
+    });
+    assert_eq!(settled(&server, call), Settled::Unknown(WhyUnknown::Mismatched));
+}
+
+fn hello(journal: JournalId, attempt: u64) -> String {
+    let machine = Machine { os: "test".into(), arch: "test".into(), home: "/".into() };
+    let attempt = Attempt(attempt);
+    serde_json::to_string(&Hello { version: VERSION, journal, attempt, machine, held: vec![], last: Seq(0) }).unwrap()
 }
 
 /// 迟到的旧连接说的是过时的情况，不能顶掉新的。
@@ -154,7 +206,7 @@ fn a_late_hello_is_refused() {
     let join = |nth| server.block(Fake::join_as(at, &token, journal, Attempt(nth), &[], Seq(0))).map(|(fake, _)| fake);
     let mut current = join(5).unwrap();
     assert!(join(4).is_none() && join(5).is_none());
-    let call = server.submit(id, dir.path(), shell("a"));
+    let call = server.submit(id, dir.path(), shell("a")).id();
     server.block(current.expect_start(call));
 }
 
@@ -164,7 +216,7 @@ fn a_restored_database_never_repeats_what_was_delivered() {
     let (dir, server, id, token) = world();
     let (at, journal) = (server.address, JournalId::new());
     let join = |nth, last| server.block(Fake::join_as(at, &token, journal, Attempt(nth), &[], Seq(last))).unwrap().0;
-    let [delivered, undelivered] = [(); 2].map(|()| server.submit(id, dir.path(), shell("a")));
+    let [delivered, undelivered] = [(); 2].map(|()| server.submit(id, dir.path(), shell("a")).id());
     let mut c = join(1, 0);
     server.block(async {
         c.expect_start(delivered).await;
@@ -173,15 +225,15 @@ fn a_restored_database_never_repeats_what_was_delivered() {
     // 派发用了序号 1、2，客户端只记下过 1
     let mut c = join(2, 1);
     server.block(c.expect_start(undelivered));
-    assert_eq!(server.wait(delivered), Settled::Lost);
+    assert_eq!(settled(&server, delivered), LOST);
 
     // 客户端见过的比库里用过的还大：没派发过的也说不准。之后的照常
     drop(c);
     common::until("it is offline", || !server.execution.is_online(id));
-    let unknown = server.submit(id, dir.path(), shell("b"));
+    let unknown = server.submit(id, dir.path(), shell("b")).id();
     let mut c = join(3, 50);
-    assert_eq!((server.wait(unknown), server.wait(undelivered)), (Settled::Lost, Settled::Lost));
-    let next = server.submit(id, dir.path(), shell("c"));
+    assert_eq!((settled(&server, unknown), settled(&server, undelivered)), (LOST, LOST));
+    let next = server.submit(id, dir.path(), shell("c")).id();
     match server.block(c.hear()) {
         Some(ToClient::Start { call, seq, .. }) => assert_eq!((call, seq), (next, Seq(51))),
         other => panic!("{other:?}"),
@@ -196,7 +248,7 @@ fn undelivered_work_survives_repeated_disconnects() {
     let join = |nth, held: &[CallId], last| {
         server.block(Fake::join_as(at, &token, journal, Attempt(nth), held, Seq(last))).unwrap().0
     };
-    let calls: Vec<_> = (0..20).map(|_| server.submit(id, dir.path(), shell("a"))).collect();
+    let calls: Vec<_> = (0..20).map(|_| server.submit(id, dir.path(), shell("a")).id()).collect();
     let mut c = join(1, &[], 0);
     server.block(async {
         for call in &calls {
@@ -222,7 +274,7 @@ fn undelivered_work_survives_repeated_disconnects() {
 fn an_interrupted_reconciliation_forgets_nothing() {
     let (dir, server, id, token) = world();
     let (at, journal) = (server.address, JournalId::new());
-    let calls: Vec<_> = (0..40).map(|_| server.submit(id, dir.path(), shell("a"))).collect();
+    let calls: Vec<_> = (0..40).map(|_| server.submit(id, dir.path(), shell("a")).id()).collect();
     for nth in 1..=10 {
         let (token, attempt) = (token.clone(), Attempt(nth));
         let join = server.spawn(async move { Fake::join_as(at, &token, journal, attempt, &[], Seq(99)).await });
@@ -232,7 +284,7 @@ fn an_interrupted_reconciliation_forgets_nothing() {
     let (mut c, _) = server.block(Fake::join_as(at, &token, journal, Attempt(11), &[], Seq(99))).unwrap();
     assert!(server.block(c.silent()), "nothing is dispatched again");
     for call in calls {
-        assert_eq!(server.wait(call), Settled::Lost);
+        assert_eq!(settled(&server, call), LOST);
     }
 }
 
@@ -241,14 +293,14 @@ fn an_interrupted_reconciliation_forgets_nothing() {
 fn held_work_unknown_to_the_database_can_still_be_canceled() {
     let (dir, server, id, token) = world();
     let (at, journal) = (server.address, JournalId::new());
-    let call = server.submit(id, dir.path(), shell("a"));
+    let call = server.submit(id, dir.path(), shell("a")).id();
     let attempt = Attempt(1);
     let (mut c, _) = server.block(Fake::join_as(at, &token, journal, attempt, &[call], Seq(7))).unwrap();
     assert!(server.block(c.silent()));
     server.block(server.execution.cancel(call)).unwrap();
     assert_eq!(server.block(c.hear()), Some(ToClient::Cancel { call }));
     server.block(server.execution.remove_client(id)).unwrap();
-    assert_eq!(server.wait(call), Settled::Lost);
+    assert_eq!(settled(&server, call), LOST);
 }
 
 /// 写结局的事务还没完成时连接就被顶掉：等结局的人照样要被叫醒。
@@ -257,29 +309,29 @@ fn a_waiter_hears_an_outcome_written_by_a_replaced_connection() {
     let (dir, server, id, token) = world();
     let (at, journal) = (server.address, JournalId::new());
     let (mut old, _) = server.block(Fake::join(at, &token, journal, &[])).unwrap();
-    let call = server.submit(id, dir.path(), shell("a"));
+    let call = server.submit(id, dir.path(), shell("a")).id();
     server.block(old.expect_start(call));
     let execution = server.execution.clone();
-    let waiter = server.spawn(async move { execution.wait(call).await.unwrap() });
+    let waiter = server.spawn(async move { execution.wait(Call::<Shell>::restore(call)).await.unwrap() });
 
     let blocker = rusqlite::Connection::open(dir.path().join("muliao.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     server.block(async {
-        old.say(ToServer::Finished { call, outcome: Outcome::Written }).await;
+        old.say(ToServer::Finished { call, outcome: Outcome::Done(Done::Shell(ran())) }).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     let (token, held) = (token.clone(), [call]);
     let new = server.spawn(async move { Fake::join(at, &token, journal, &held).await.is_some() });
-    assert_eq!(server.block(old.hear()), None, "the old connection is closed");
+    assert_eq!(server.block(old.hear::<ToClient>()), None, "the old connection is closed");
     blocker.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(server.block(waiter).unwrap(), Settled::Finished(Outcome::Written));
+    assert_eq!(server.block(waiter).unwrap(), Settled::Done(ran()));
     assert!(server.block(new).unwrap());
 }
 
 /// 随机断线、顶替、取消、重启服务端之后：没有一个派发过两次，每个都有结局，而且说法属实。
 #[test]
 fn random_failures_never_repeat_or_misreport() {
-    let finished = |call| ToServer::Finished { call, outcome: Outcome::Written };
+    let finished = |call| ToServer::Finished { call, outcome: Outcome::Done(Done::Shell(ran())) };
     for seed in [7932, 15851] {
         let mut state: u64 = seed;
         let mut random = move |below: u64| {
@@ -297,7 +349,7 @@ fn random_failures_never_repeat_or_misreport() {
             // 最后一次不捣乱，让一切收尾
             let calm = nth == ROUNDS;
             if !calm {
-                all.extend((0..random(5)).map(|_| server.submit(id, dir.path(), shell("x"))));
+                all.extend((0..random(5)).map(|_| server.submit(id, dir.path(), shell("x")).id()));
             }
             if random(9) == 0 {
                 abandoned.clear();
@@ -336,7 +388,6 @@ fn random_failures_never_repeat_or_misreport() {
                         }
                         ToClient::Ack { call } => assert!(held.remove(&call)),
                         ToClient::Cancel { .. } => {}
-                        ToClient::Welcome { .. } => panic!("a second welcome"),
                     }
                 }
                 me
@@ -347,9 +398,9 @@ fn random_failures_never_repeat_or_misreport() {
             }
         }
         for call in all {
-            match server.wait(call) {
-                Settled::Finished(_) => assert!(started.contains(&call)),
-                Settled::Canceled => assert!(canceled.contains(&call) && !started.contains(&call)),
+            match settled(&server, call) {
+                Settled::Done(_) => assert!(started.contains(&call)),
+                Settled::NotExecuted(WhyNot::Canceled) => assert!(canceled.contains(&call) && !started.contains(&call)),
                 other => panic!("{other:?}"),
             }
         }
@@ -380,10 +431,14 @@ async fn the_client_refuses_an_older_server() {
             seq: Seq(1),
             cwd: dir.path().to_str().unwrap().into(),
             secrets: Default::default(),
-            operation: shell(&format!("touch {}", marker.display())),
+            operation: shell(&format!("touch {}", marker.display())).into(),
         };
-        for message in [ToClient::Welcome { epoch: Epoch(epoch) }, start.clone(), start] {
-            let _ = ws.send(Message::text(serde_json::to_string(&message).unwrap())).await;
+        let (welcome, start) = (
+            serde_json::to_string(&Reply::Welcome { epoch: Epoch(epoch) }).unwrap(),
+            serde_json::to_string(&start).unwrap(),
+        );
+        for message in [&welcome, &start, &start] {
+            let _ = ws.send(Message::text(message)).await;
         }
         let finished = async {
             while let Some(Ok(message)) = ws.next().await {

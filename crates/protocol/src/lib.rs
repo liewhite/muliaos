@@ -86,6 +86,77 @@ pub struct Attempt(pub u64);
 #[serde(transparent)]
 pub struct Seq(pub u64);
 
+/// 一个结局最多带回多少字节内容，不超过 [`MAX_CONTENT`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "usize", into = "usize")]
+pub struct Limit(usize);
+
+impl Limit {
+    pub const MAX: Self = Self(MAX_CONTENT);
+
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl TryFrom<usize> for Limit {
+    type Error = String;
+    fn try_from(bytes: usize) -> Result<Self, String> {
+        if bytes <= MAX_CONTENT { Ok(Self(bytes)) } else { Err(format!("{bytes} is over the limit of {MAX_CONTENT}")) }
+    }
+}
+
+impl From<Limit> for usize {
+    fn from(limit: Limit) -> usize {
+        limit.0
+    }
+}
+
+/// 内容的 sha256，写成十六进制。
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Sha256([u8; 32]);
+
+impl Sha256 {
+    pub fn of(content: &[u8]) -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::digest(content).into())
+    }
+}
+
+impl fmt::Display for Sha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl fmt::Debug for Sha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<Sha256> for String {
+    fn from(hash: Sha256) -> String {
+        hash.to_string()
+    }
+}
+
+impl TryFrom<String> for Sha256 {
+    type Error = String;
+    fn try_from(hex: String) -> Result<Self, String> {
+        let bad = || format!("not a sha256: {hex}");
+        let bytes = hex.as_bytes().chunks(2).map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .filter(|_| pair.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|p| u8::from_str_radix(p, 16).ok())
+        });
+        let bytes: Vec<u8> = bytes.collect::<Option<_>>().ok_or_else(bad)?;
+        if hex.len() == 64 { bytes.try_into().map(Self).map_err(|_| bad()) } else { Err(bad()) }
+    }
+}
+
 /// 客户端所在的机器，写进给 agent 的说明。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
@@ -103,6 +174,90 @@ pub enum Operation {
     WriteFiles(WriteFiles),
 }
 
+/// 做成了的结果，与 [`Operation`] 一一对应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Done {
+    Shell(ShellDone),
+    ReadFile(FileChunk),
+    WriteFiles,
+}
+
+/// 哪一种操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Shell,
+    ReadFile,
+    WriteFiles,
+}
+
+impl Operation {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Shell(_) => Kind::Shell,
+            Self::ReadFile(_) => Kind::ReadFile,
+            Self::WriteFiles(_) => Kind::WriteFiles,
+        }
+    }
+}
+
+impl Done {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Shell(_) => Kind::Shell,
+            Self::ReadFile(_) => Kind::ReadFile,
+            Self::WriteFiles => Kind::WriteFiles,
+        }
+    }
+}
+
+/// 一种操作和它的结果类型：提交什么，就只会等到什么。
+pub trait Primitive: Into<Operation> {
+    type Done;
+    /// 不是这种操作的结果就是 None。
+    fn done(done: Done) -> Option<Self::Done>;
+}
+
+impl Primitive for Shell {
+    type Done = ShellDone;
+    fn done(done: Done) -> Option<ShellDone> {
+        if let Done::Shell(done) = done { Some(done) } else { None }
+    }
+}
+
+impl Primitive for ReadFile {
+    type Done = FileChunk;
+    fn done(done: Done) -> Option<FileChunk> {
+        if let Done::ReadFile(chunk) = done { Some(chunk) } else { None }
+    }
+}
+
+impl Primitive for WriteFiles {
+    type Done = ();
+    fn done(done: Done) -> Option<()> {
+        matches!(done, Done::WriteFiles).then_some(())
+    }
+}
+
+impl From<Shell> for Operation {
+    fn from(op: Shell) -> Self {
+        Self::Shell(op)
+    }
+}
+
+impl From<ReadFile> for Operation {
+    fn from(op: ReadFile) -> Self {
+        Self::ReadFile(op)
+    }
+}
+
+impl From<WriteFiles> for Operation {
+    fn from(op: WriteFiles) -> Self {
+        Self::WriteFiles(op)
+    }
+}
+
 /// 在工作目录里跑一条命令。前台与后台对客户端没有区别：后台只是服务端不等它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shell {
@@ -110,7 +265,7 @@ pub struct Shell {
     /// 到时结束整组进程；不给就不限时。断线期间照样计时。
     pub timeout_ms: Option<u64>,
     /// 结果里最多带多少字节的输出，超出的从中间省略。
-    pub output_limit: usize,
+    pub output_limit: Limit,
     /// 完整输出另写进这个文件。
     pub log: Option<String>,
 }
@@ -120,8 +275,7 @@ pub struct Shell {
 pub struct ReadFile {
     pub path: String,
     pub offset: u64,
-    /// 最多 [`MAX_CONTENT`]。
-    pub limit: usize,
+    pub limit: Limit,
 }
 
 /// 写一批文件：先核对全部前提，有一个不符就一个都不写。逐个替换，写到一半机器掉电时可能只写了前几个。
@@ -143,29 +297,51 @@ pub struct WriteFile {
 pub enum Expect {
     Anything,
     Absent,
-    /// 内容的 sha256（小写十六进制）
-    Content(String),
+    Content(Sha256),
 }
 
-/// 一次执行的结局。
+/// 客户端报上来的结局。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Outcome {
-    Shell {
-        end: ShellEnd,
-        output: Output,
-    },
-    File {
-        content: Bytes,
-        size: u64,
-    },
-    Written,
-    /// 没做成；留下了部分改动的话 `message` 里写明。
-    Failed {
-        message: String,
-    },
+    Done(Done),
+    Failed(Failure),
     /// 客户端在执行途中退出过：可能已经生效，崩溃的话命令甚至可能还在跑。没有重新执行。
     Interrupted,
+}
+
+/// 没做成。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub effect: Effect,
+    pub message: String,
+}
+
+/// 没做成的时候已经改动了什么：决定能不能直接重试。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "files", rename_all = "snake_case")]
+pub enum Effect {
+    /// 什么都没改
+    Nothing,
+    /// 写好了这些文件（请求里的写法），其余没动
+    Wrote(Vec<String>),
+    /// 已经动手，改了什么不知道
+    Unknown,
+}
+
+/// 命令跑过了，不论退出码是什么。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellDone {
+    pub end: ShellEnd,
+    pub output: Output,
+}
+
+/// 读到的一段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChunk {
+    pub content: Bytes,
+    /// 整个文件多大
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,38 +367,100 @@ pub struct Output {
     pub tail: Bytes,
 }
 
-/// 服务端 → 客户端。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 注入命令的环境变量。值不进日志。
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secrets(pub BTreeMap<String, String>);
+
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+// ---- 握手：客户端说 Hello，服务端回 Reply，之后才是 ToClient / ToServer ----
+
+/// 客户端连上后的第一条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u32,
+    pub journal: JournalId,
+    pub attempt: Attempt,
+    pub machine: Machine,
+    /// 接过、还没被确认的执行（在跑的与已结束的）
+    pub held: Vec<CallId>,
+    /// 记下过的最大序号
+    pub last: Seq,
+}
+
+impl Hello {
+    /// 先只看版本：别的版本的其余字段不一定认得。
+    pub fn parse(text: &str) -> serde_json::Result<Result<Self, Refusal>> {
+        #[derive(Deserialize)]
+        struct Versioned {
+            version: u32,
+        }
+        let Versioned { version } = serde_json::from_str(text)?;
+        if version == VERSION {
+            serde_json::from_str(text).map(Ok)
+        } else {
+            Ok(Err(Refusal::Version { client: version }))
+        }
+    }
+}
+
+/// 服务端的第一条。各版本的客户端都要读得懂，所以已有的写法不能改。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reply {
+    Welcome {
+        epoch: Epoch,
+    },
+    /// 只带说明文字：以后多了新的原因，旧客户端也显示得出来
+    Refused {
+        message: String,
+    },
+}
+
+/// 为什么拒绝。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// 两边协议版本不同
+    Version { client: u32 },
+    /// 更晚的连接已经来过
+    Superseded,
+    /// 同一个令牌正在另一份安装上用着
+    InUse,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Version { client } => {
+                write!(f, "the server speaks protocol {VERSION}, the client {client}; upgrade the older one")
+            }
+            Self::Superseded => f.write_str("a newer connection of this client was already there"),
+            Self::InUse => f.write_str("this token is in use by another installation; give each machine its own"),
+        }
+    }
+}
+
+/// 服务端 → 客户端，握手之后。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToClient {
-    /// 回应 [`ToServer::Hello`]。
-    Welcome { epoch: Epoch },
     /// 执行。`secrets` 作为环境变量注入并在输出里打码，不落盘。
-    Start { call: CallId, seq: Seq, cwd: String, secrets: BTreeMap<String, String>, operation: Operation },
+    Start { call: CallId, seq: Seq, cwd: String, secrets: Secrets, operation: Operation },
     /// 结束它；已结束或不认识的忽略。
     Cancel { call: CallId },
     /// 结局已存进数据库，客户端可以忘掉它。
     Ack { call: CallId },
 }
 
-// 手写 Debug：secret 的值不能进日志
-impl fmt::Debug for ToClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Welcome { epoch } => write!(f, "Welcome({})", epoch.0),
-            Self::Start { call, .. } => write!(f, "Start({call})"),
-            Self::Cancel { call } => write!(f, "Cancel({call})"),
-            Self::Ack { call } => write!(f, "Ack({call})"),
-        }
-    }
-}
-
-/// 客户端 → 服务端。
+/// 客户端 → 服务端，握手之后。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToServer {
-    /// 每次连上的第一条。`held`：接过、还没被确认的执行（在跑的与已结束的）；`last`：记下过的最大序号。
-    Hello { version: u32, journal: JournalId, attempt: Attempt, machine: Machine, held: Vec<CallId>, last: Seq },
     /// 在跑的命令的新输出，只用于展示，可能丢、可能从中间开始。`from`、`to` 是这段在全部输出里的字节位置。
     Progress { call: CallId, from: u64, to: u64, text: String },
     /// 结局；没收到 [`ToClient::Ack`] 就在下次连上时再发。
@@ -264,23 +502,46 @@ mod tests {
             call: CallId::new(),
             seq: Seq(1),
             cwd: "~/w".into(),
-            secrets: BTreeMap::from([("TOKEN".into(), "hunter2".into())]),
+            secrets: Secrets(BTreeMap::from([("TOKEN".into(), "hunter2".into())])),
             operation: Operation::WriteFiles(WriteFiles {
                 files: vec![WriteFile {
                     path: "a".into(),
                     content: Bytes(vec![0, 255]),
-                    expect: Expect::Content("ab".into()),
+                    expect: Expect::Content(Sha256::of(b"a")),
                 }],
             }),
         };
         let json = serde_json::to_string(&start).unwrap();
         assert_eq!(serde_json::from_str::<ToClient>(&json).unwrap(), start);
         assert!(!format!("{start:?}").contains("hunter2"));
-        let done = ToServer::Finished {
-            call: CallId::new(),
-            outcome: Outcome::Shell { end: ShellEnd::Exited { code: 1 }, output: Output::default() },
-        };
-        let json = serde_json::to_string(&done).unwrap();
-        assert_eq!(serde_json::from_str::<ToServer>(&json).unwrap(), done);
+        let shell = ShellDone { end: ShellEnd::Exited { code: 1 }, output: Output::default() };
+        for outcome in [
+            Outcome::Done(Done::Shell(shell)),
+            Outcome::Done(Done::WriteFiles),
+            Outcome::Failed(Failure { effect: Effect::Wrote(vec!["a".into()]), message: "no".into() }),
+            Outcome::Interrupted,
+        ] {
+            let done = ToServer::Finished { call: CallId::new(), outcome };
+            let json = serde_json::to_string(&done).unwrap();
+            assert_eq!(serde_json::from_str::<ToServer>(&json).unwrap(), done);
+        }
+    }
+
+    #[test]
+    fn limits_and_hashes_are_checked_when_read() {
+        assert!(serde_json::from_str::<Limit>(&MAX_CONTENT.to_string()).is_ok());
+        assert!(serde_json::from_str::<Limit>(&(MAX_CONTENT + 1).to_string()).is_err());
+        let hash = Sha256::of(b"a");
+        let upper = format!("\"{}\"", hash.to_string().to_uppercase());
+        assert_eq!(serde_json::from_str::<Sha256>(&upper).unwrap(), hash);
+        for bad in ["\"ab\"", "\"+1\"", "\"é\""] {
+            assert!(serde_json::from_str::<Sha256>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn another_version_is_recognized_before_anything_else() {
+        let refused = Hello::parse(r#"{"version": 99, "something": "new"}"#).unwrap();
+        assert_eq!(refused, Err(Refusal::Version { client: 99 }));
     }
 }

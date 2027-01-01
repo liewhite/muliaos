@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
-use muliao_protocol::{MAX_MESSAGE, Machine, PING, SILENCE, ToClient, ToServer};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use muliao_protocol::{MAX_MESSAGE, Machine, PING, Reply, SILENCE, ToClient};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
 use tokio::time::{interval, sleep, timeout};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::Config;
@@ -33,19 +34,31 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub async fn keep(config: &Config, runner: &Arc<Runner>, machine: &Machine) {
     let mut wait = RETRY_FIRST;
     loop {
-        let welcomed = Notify::new();
         let connection = async {
-            let (tx, rx) = connect(config).await?.split();
+            let mut socket = connect(config).await?;
+            shake_hands(&mut socket, runner, machine).await?;
+            tracing::info!("connected");
+            wait = RETRY_FIRST;
+            let (tx, rx) = socket.split();
             // 收和发各走各的，收永远不等发：两边都在发大消息、又都不收，就会互相卡死
             tokio::select! {
-                end = send(tx, runner.hello(machine.clone()), runner, &welcomed) => end,
-                end = receive(rx, runner, &welcomed, &mut wait) => end,
+                end = send(tx, runner) => end,
+                end = receive(rx, runner) => end,
             }
         };
-        let Err(e) = connection.await;
+        let end: Result<Infallible> = connection.await;
+        let Err(e) = end;
         tracing::warn!("disconnected: {e:#}; retrying in {wait:?}");
         sleep(wait).await;
         wait = (wait * 2).min(RETRY_MAX);
+    }
+}
+
+async fn shake_hands(socket: &mut Socket, runner: &Runner, machine: &Machine) -> Result<()> {
+    send_one(socket, encode(&runner.hello(machine.clone()))?).await?;
+    match receive_one(socket).await? {
+        Reply::Welcome { epoch } => runner.accept(epoch),
+        Reply::Refused { message } => bail!("the server refused: {message}"),
     }
 }
 
@@ -60,14 +73,7 @@ async fn connect(config: &Config) -> Result<Socket> {
     Ok(socket)
 }
 
-async fn send(
-    mut tx: SplitSink<Socket, Message>,
-    hello: ToServer,
-    runner: &Runner,
-    welcomed: &Notify,
-) -> Result<Infallible> {
-    send_one(&mut tx, encode(&hello)?).await?;
-    welcomed.notified().await;
+async fn send(mut tx: SplitSink<Socket, Message>, runner: &Runner) -> Result<Infallible> {
     runner.rewind();
     let mut reported = HashSet::new();
     let (mut ping, mut show) = (interval(PING), interval(PROGRESS));
@@ -85,44 +91,33 @@ async fn send(
     }
 }
 
-async fn send_one(tx: &mut SplitSink<Socket, Message>, message: Message) -> Result<()> {
-    Ok(timeout(SILENCE, tx.send(message)).await.context("sending timed out")??)
-}
-
-/// 被接纳后把 `wait` 恢复成最短。
-async fn receive(
-    mut rx: SplitStream<Socket>,
-    runner: &Arc<Runner>,
-    welcomed: &Notify,
-    wait: &mut Duration,
-) -> Result<Infallible> {
-    let mut accepted = false;
+async fn receive(mut rx: SplitStream<Socket>, runner: &Arc<Runner>) -> Result<Infallible> {
     loop {
-        let message = timeout(SILENCE, rx.next()).await.context("the server went silent")?;
-        let text = match message.context("the server closed the connection")?? {
-            Message::Text(text) => text,
-            Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Close(frame) => bail!("the server closed the connection: {frame:?}"),
-            Message::Binary(_) | Message::Frame(_) => bail!("unexpected binary message"),
-        };
-        match (serde_json::from_str(&text).context("unreadable message from the server")?, accepted) {
-            (ToClient::Welcome { epoch }, false) => {
-                runner.accept(epoch)?;
-                accepted = true;
-                *wait = RETRY_FIRST;
-                welcomed.notify_one();
-                tracing::info!("connected");
-            }
-            (ToClient::Start { call, seq, cwd, secrets, operation }, true) => {
-                runner.start(call, seq, cwd, secrets, operation)
-            }
-            (ToClient::Cancel { call }, true) => runner.cancel(call),
-            (ToClient::Ack { call }, true) => runner.forget(call),
-            (message, _) => bail!("the server sent {message:?} out of order"),
+        match receive_one(&mut rx).await? {
+            ToClient::Start { call, seq, cwd, secrets, operation } => runner.start(call, seq, cwd, secrets, operation),
+            ToClient::Cancel { call } => runner.cancel(call),
+            ToClient::Ack { call } => runner.forget(call),
         }
     }
 }
 
-fn encode(message: &ToServer) -> Result<Message> {
+async fn send_one(tx: &mut (impl Sink<Message, Error = Error> + Unpin), message: Message) -> Result<()> {
+    Ok(timeout(SILENCE, tx.send(message)).await.context("sending timed out")??)
+}
+
+/// 下一条，心跳跳过。
+async fn receive_one<T: DeserializeOwned>(rx: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Result<T> {
+    loop {
+        let message = timeout(SILENCE, rx.next()).await.context("the server went silent")?;
+        match message.context("the server closed the connection")?? {
+            Message::Text(text) => return serde_json::from_str(&text).context("unreadable message from the server"),
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Close(frame) => bail!("the server closed the connection: {frame:?}"),
+            Message::Binary(_) | Message::Frame(_) => bail!("unexpected binary message"),
+        }
+    }
+}
+
+fn encode(message: &impl Serialize) -> Result<Message> {
     Ok(Message::text(serde_json::to_string(message)?))
 }

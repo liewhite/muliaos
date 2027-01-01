@@ -1,16 +1,15 @@
 //! 读一段文件、按前提写一批文件。都是阻塞的。
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
-use muliao_protocol::{Bytes, Expect, MAX_CONTENT, Outcome, ReadFile, WriteFiles};
-use sha2::{Digest, Sha256};
+use muliao_protocol::{Bytes, Effect, Expect, Failure, FileChunk, ReadFile, Sha256, WriteFile, WriteFiles};
 
-use crate::disk::{self, ReplaceError};
+use crate::disk::{self, ReplaceError, Target};
 
 /// 绝对路径、`~` 开头的，或相对 `cwd` 的。
 pub fn resolve(cwd: &Path, home: &Path, path: &str) -> PathBuf {
@@ -21,7 +20,7 @@ pub fn resolve(cwd: &Path, home: &Path, path: &str) -> PathBuf {
     }
 }
 
-pub fn read(cwd: &Path, home: &Path, op: &ReadFile) -> Result<Outcome> {
+pub fn read(cwd: &Path, home: &Path, op: &ReadFile) -> Result<FileChunk> {
     let path = resolve(cwd, home, &op.path);
     let context = || path.display().to_string();
     // 先看种类：打开命名管道会一直等
@@ -30,91 +29,127 @@ pub fn read(cwd: &Path, home: &Path, op: &ReadFile) -> Result<Outcome> {
     let mut file = File::open(&path).with_context(context)?;
     file.seek(SeekFrom::Start(op.offset))?;
     let mut content = Vec::new();
-    file.take(op.limit.min(MAX_CONTENT) as u64).read_to_end(&mut content).with_context(context)?;
-    Ok(Outcome::File { content: Bytes(content), size: meta.len() })
+    file.take(op.limit.get() as u64).read_to_end(&mut content).with_context(context)?;
+    Ok(FileChunk { content: Bytes(content), size: meta.len() })
 }
 
 /// 同时来的两批各自「核对再写」不能交错，否则前提白核对。
 static WRITING: Mutex<()> = Mutex::new(());
 
-pub fn write(cwd: &Path, home: &Path, op: &WriteFiles) -> Result<Outcome> {
+pub fn write(cwd: &Path, home: &Path, op: &WriteFiles) -> Result<(), Failure> {
     let _turn = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = HashSet::new();
-    let mut ready = Vec::new();
-    for f in &op.files {
-        let named = resolve(cwd, home, &f.path);
-        // 符号链接要写到它指的文件，不是换掉链接
-        let path = match fs::canonicalize(&named) {
-            Ok(p) => p,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                ensure!(fs::symlink_metadata(&named).is_err(), "{} is a broken symbolic link", f.path);
-                named
-            }
-            Err(e) => return Err(e).with_context(|| f.path.clone()),
-        };
-        ensure!(seen.insert(path.clone()), "{} is listed twice", f.path);
-        check(&path, &f.path, &f.expect)?;
-        ready.push((path, f));
-    }
-    for (n, (path, f)) in ready.iter().enumerate() {
-        if let Err(e) = put(path, &f.content.0) {
-            let written = match e.downcast_ref() {
-                Some(ReplaceError::Unconfirmed(_)) => n + 1,
-                Some(ReplaceError::Untouched(_)) | None => n,
+    let ready = prepare(cwd, home, op).map_err(|e| Failure { effect: Effect::Nothing, message: format!("{e:#}") })?;
+    for (n, (file, place)) in ready.into_iter().enumerate() {
+        put(place, &file.content.0).map_err(|e| {
+            let written = match e {
+                ReplaceError::Untouched(_) => n,
+                ReplaceError::Unconfirmed(_) => n + 1,
             };
-            let changed: Vec<_> = op.files[..written].iter().map(|f| f.path.as_str()).collect();
-            let changed = if changed.is_empty() { "nothing".into() } else { changed.join(", ") };
-            bail!("{}: {e:#} (changed: {changed})", f.path);
-        }
+            let wrote: Vec<_> = op.files[..written].iter().map(|f| f.path.clone()).collect();
+            let effect = if wrote.is_empty() { Effect::Nothing } else { Effect::Wrote(wrote) };
+            Failure { effect, message: format!("{}: {e}", file.path) }
+        })?;
     }
-    Ok(Outcome::Written)
+    Ok(())
 }
 
-fn check(path: &Path, name: &str, expect: &Expect) -> Result<()> {
+/// 要写到哪，那里现在有什么。
+struct Place {
+    /// 真实路径：同一个文件只有一种写法
+    path: PathBuf,
+    current: Option<Permissions>,
+}
+
+/// 核对全部前提，什么都不改。
+fn prepare<'a>(cwd: &Path, home: &Path, op: &'a WriteFiles) -> Result<Vec<(&'a WriteFile, Place)>> {
+    let mut seen = HashSet::new();
+    op.files
+        .iter()
+        .map(|f| {
+            let path = real(&resolve(cwd, home, &f.path)).with_context(|| f.path.clone())?;
+            ensure!(seen.insert(path.clone()), "{} is listed twice", f.path);
+            let current = check(&path, &f.path, &f.expect)?;
+            Ok((f, Place { path, current }))
+        })
+        .collect()
+}
+
+/// 把 `..` 和符号链接都走到底，还不存在的部分照原样接上。符号链接要写到它指的文件，不是换掉链接。
+fn real(path: &Path) -> io::Result<PathBuf> {
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => real.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::Normal(name) => {
+                let next = real.join(name);
+                real = match fs::symlink_metadata(&next) {
+                    Ok(_) => match fs::canonicalize(&next) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            let message = format!("{} is a broken symbolic link", next.display());
+                            return Err(io::Error::new(e.kind(), message));
+                        }
+                        found => found?,
+                    },
+                    Err(e) if e.kind() == ErrorKind::NotFound => next,
+                    Err(e) => return Err(e),
+                };
+            }
+        }
+    }
+    Ok(real)
+}
+
+/// 前提符合就交出文件现在的权限，没有这个文件是 None。
+fn check(path: &Path, name: &str, expect: &Expect) -> Result<Option<Permissions>> {
     let current = match fs::metadata(path) {
-        Ok(m) if m.is_file() => Some(()),
+        Ok(m) if m.is_file() => Some(m.permissions()),
         Ok(_) => bail!("{name} is not a regular file"),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| name.to_string()),
     };
-    match (expect, current) {
-        (Expect::Anything, _) | (Expect::Absent, None) => Ok(()),
-        (Expect::Absent, Some(())) => bail!("{name} already exists"),
+    match (expect, &current) {
+        (Expect::Anything, _) | (Expect::Absent, None) => {}
+        (Expect::Absent, Some(_)) => bail!("{name} already exists"),
         (Expect::Content(_), None) => bail!("{name} no longer exists"),
-        (Expect::Content(sha), Some(())) => {
+        (Expect::Content(expected), Some(_)) => {
             let content = fs::read(path).with_context(|| name.to_string())?;
-            ensure!(format!("{:x}", Sha256::digest(&content)) == *sha, "{name} changed since it was read");
-            Ok(())
+            ensure!(Sha256::of(&content) == *expected, "{name} changed since it was read");
         }
     }
+    Ok(current)
 }
 
-fn put(path: &Path, content: &[u8]) -> Result<()> {
-    fs::create_dir_all(path.parent().context("no parent directory")?)?;
-    let permissions = match fs::metadata(path) {
-        Ok(m) => Some(m.permissions()),
-        Err(e) if e.kind() == ErrorKind::NotFound => new_file_permissions(),
-        Err(e) => return Err(e.into()),
-    };
-    Ok(disk::replace(path, content, permissions)?)
+fn put(Place { path, current }: Place, content: &[u8]) -> Result<(), ReplaceError> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(ReplaceError::Untouched)?;
+    }
+    match current {
+        Some(permissions) => disk::replace(&path, content, Target::Any, Some(permissions)),
+        // 「什么都行」也不覆盖刚冒出来的：可能是这一批里只差大小写的另一个名字
+        None => disk::replace(&path, content, Target::New, new_file_permissions()),
+    }
 }
 
 /// 临时文件默认只有自己能读；新建的普通文件用常见的 644。
 #[cfg(unix)]
-fn new_file_permissions() -> Option<fs::Permissions> {
+fn new_file_permissions() -> Option<Permissions> {
     use std::os::unix::fs::PermissionsExt;
-    Some(fs::Permissions::from_mode(0o644))
+    Some(Permissions::from_mode(0o644))
 }
 
 #[cfg(not(unix))]
-fn new_file_permissions() -> Option<fs::Permissions> {
+fn new_file_permissions() -> Option<Permissions> {
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use muliao_protocol::WriteFile;
+    use muliao_protocol::Limit;
 
     fn file(path: &str, content: &str, expect: Expect) -> WriteFile {
         WriteFile { path: path.into(), content: Bytes(content.into()), expect }
@@ -128,14 +163,37 @@ mod tests {
         w(vec![file("sub/a", "one", Expect::Absent), file("~/b", "two", Expect::Anything)]).unwrap();
         assert_eq!((text("sub/a"), text("b")), ("one".into(), "two".into()));
 
-        let sha = format!("{:x}", Sha256::digest("one"));
-        let stale = w(vec![file("sub/a", "new", Expect::Content(sha.clone())), file("b", "new", Expect::Absent)]);
-        assert!(stale.unwrap_err().to_string().contains("already exists"));
+        let sha = Sha256::of(b"one");
+        let stale = w(vec![file("sub/a", "new", Expect::Content(sha)), file("b", "new", Expect::Absent)]);
+        assert!(stale.unwrap_err().message.contains("already exists"));
         assert_eq!(text("sub/a"), "one");
         assert!(w(vec![file("b", "x", Expect::Anything), file("~/b", "y", Expect::Anything)]).is_err());
 
-        w(vec![file("sub/a", "new", Expect::Content(sha.clone()))]).unwrap();
+        w(vec![file("sub/a", "new", Expect::Content(sha))]).unwrap();
         assert!(w(vec![file("sub/a", "x", Expect::Content(sha))]).is_err(), "changed since it was read");
+    }
+
+    /// 同一个新文件换几种写法，也不能后写的盖掉先写的还说成功。
+    #[test]
+    fn one_new_file_under_two_names_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub", dir.path().join("link")).unwrap();
+        let both = |a: &str, b: &str| {
+            let files = vec![file(a, "first", Expect::Absent), file(b, "second", Expect::Absent)];
+            write(dir.path(), dir.path(), &WriteFiles { files })
+        };
+        for (a, b) in [("new", "sub/../new"), ("new", "gone/../new"), ("sub/new", "link/new"), ("x/y", "./x/z/../y")] {
+            let failure = both(a, b).unwrap_err();
+            assert!(failure.effect == Effect::Nothing && failure.message.contains("listed twice"), "{failure:?}");
+        }
+        // 只差大小写：看文件系统。算同一个文件就在写第二份时失败，并说清楚写了哪个
+        match both("case", "CASE") {
+            Ok(()) => assert_eq!(fs::read_to_string(dir.path().join("CASE")).unwrap(), "second"),
+            Err(failure) => assert_eq!(failure.effect, Effect::Wrote(vec!["case".into()])),
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("case")).unwrap(), "first");
     }
 
     /// 换上之后才失败的，不能说成没改。
@@ -150,19 +208,19 @@ mod tests {
         };
         let fails = |paths: &[&str]| {
             let files = paths.iter().map(|p| file(p, "new", Expect::Anything)).collect();
-            write(dir.path(), dir.path(), &WriteFiles { files }).unwrap_err().to_string()
+            write(dir.path(), dir.path(), &WriteFiles { files }).unwrap_err()
         };
         mode("unlistable", 0o300);
         mode("closed", 0o500);
         let (unconfirmed, untouched) = (fails(&["a", "unlistable/f"]), fails(&["closed/f"]));
-        assert!(unconfirmed.ends_with("(changed: a, unlistable/f)"), "{unconfirmed}");
-        assert!(untouched.ends_with("(changed: nothing)"), "{untouched}");
+        assert_eq!(unconfirmed.effect, Effect::Wrote(vec!["a".into(), "unlistable/f".into()]));
+        assert_eq!(untouched.effect, Effect::Nothing);
         mode("unlistable", 0o700);
         mode("closed", 0o700);
         assert_eq!(fs::read_to_string(dir.path().join("unlistable/f")).unwrap(), "new");
 
         std::os::unix::fs::symlink("nowhere", dir.path().join("dangling")).unwrap();
-        assert!(fails(&["dangling"]).contains("broken symbolic link"));
+        assert!(fails(&["dangling"]).message.contains("broken symbolic link"));
     }
 
     #[cfg(unix)]
@@ -184,10 +242,12 @@ mod tests {
     fn reads_a_range() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("f"), "0123456789").unwrap();
-        let r =
-            |path: &str, offset, limit| read(dir.path(), dir.path(), &ReadFile { path: path.into(), offset, limit });
-        assert_eq!(r("f", 3, 4).unwrap(), Outcome::File { content: Bytes("3456".into()), size: 10 });
-        assert_eq!(r("f", 20, 4).unwrap(), Outcome::File { content: Bytes::default(), size: 10 });
+        let r = |path: &str, offset, limit| {
+            let limit = Limit::try_from(limit).unwrap();
+            read(dir.path(), dir.path(), &ReadFile { path: path.into(), offset, limit })
+        };
+        assert_eq!(r("f", 3, 4).unwrap(), FileChunk { content: Bytes("3456".into()), size: 10 });
+        assert_eq!(r("f", 20, 4).unwrap(), FileChunk { content: Bytes::default(), size: 10 });
         assert!(r(".", 0, 1).is_err() && r("missing", 0, 1).is_err());
     }
 }

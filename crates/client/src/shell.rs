@@ -1,14 +1,13 @@
 //! 跑一条命令：自成进程组，到时、被取消或客户端退出时整组结束。
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use muliao_protocol::{Outcome, Shell, ShellEnd};
+use anyhow::{Context, Result};
+use muliao_protocol::{Done, Effect, Failure, Outcome, Secrets, Shell, ShellDone, ShellEnd};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
@@ -39,71 +38,100 @@ enum Cause {
     Timeout,
 }
 
-/// `show` 收到打过码的输出。返回错误表示没跑起来，除非错误里另有说明。
+/// 跑到哪一步了。
+enum Phase {
+    Running,
+    /// 已经要它结束；到 `kill_at` 还没走就强杀，强杀过了是 None
+    Stopping {
+        cause: Cause,
+        kill_at: Option<Instant>,
+    },
+    /// 主进程走了，再收一会儿输出
+    Draining {
+        cause: Option<Cause>,
+        status: ExitStatus,
+        until: Instant,
+    },
+}
+
+/// `show` 收到打过码的输出。
 pub async fn run(
     op: &Shell,
     cwd: &Path,
     home: &Path,
-    secrets: &BTreeMap<String, String>,
+    secrets: &Secrets,
     mut stop: watch::Receiver<Option<Stop>>,
     show: impl Fn(&[u8]),
-) -> Result<Outcome> {
-    let mut sink = Sink {
-        masker: Masker::new(secrets),
-        capture: Capture::new(op.output_limit),
-        log: op.log.as_deref().map(|p| open_log(&resolve(cwd, home, p))).transpose()?,
-        show,
+) -> Outcome {
+    let started = open_log(op, cwd, home).and_then(|log| Ok((log, spawn(op, cwd, secrets)?)));
+    let (log, (mut child, mut chunks)) = match started {
+        Ok(started) => started,
+        Err(e) => return Outcome::Failed(Failure { effect: Effect::Nothing, message: format!("{e:#}") }),
     };
-    let (mut child, mut chunks) = spawn(op, cwd, secrets)?;
+    let mut sink = Sink { masker: Masker::new(secrets), capture: Capture::new(op.output_limit.get()), log, show };
     let group = child.id().expect("a child that has not been waited for has an id");
     let deadline = op.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-
-    let mut cause = None;
-    let mut kill_at = None;
-    let mut ended: Option<(ExitStatus, Instant)> = None;
-    let mut reading = true;
-    while ended.is_none() || reading {
-        tokio::select! {
-            chunk = chunks.recv(), if reading => match chunk {
-                Some(bytes) => sink.push(&bytes),
-                None => reading = false,
-            },
-            status = child.wait(), if ended.is_none() => {
-                let status = status.or_else(|e| {
-                    signal(group, Signal::Kill);
-                    bail!("the command had started and was killed, because waiting for it failed: {e}")
-                })?;
-                ended = Some((status, Instant::now() + DRAIN));
-                // 要它结束的：主进程走了，组里可能还有别的
-                if cause.is_some() {
-                    signal(group, Signal::Kill);
-                }
-            }
-            why = stopped(&mut stop), if ended.is_none() && cause.is_none() => {
-                cause = Some(Cause::Stop(why));
-                kill_at = Some(Instant::now() + GRACE);
-                signal(group, Signal::Terminate);
-            }
-            () = at(deadline), if ended.is_none() && cause.is_none() => {
-                cause = Some(Cause::Timeout);
-                kill_at = Some(Instant::now() + GRACE);
-                signal(group, Signal::Terminate);
-            }
-            () = at(kill_at), if ended.is_none() && kill_at.is_some() => {
-                kill_at = None;
-                signal(group, Signal::Kill);
-            }
-            () = at(ended.map(|(_, until)| until)), if ended.is_some() => break,
+    let stopping = |cause| {
+        signal(group, Signal::Terminate);
+        Phase::Stopping { cause, kill_at: Some(Instant::now() + GRACE) }
+    };
+    let draining = |cause: Option<Cause>, status: std::io::Result<ExitStatus>| {
+        // 要它结束的：主进程走了，组里可能还有别的
+        if cause.is_some() || status.is_err() {
+            signal(group, Signal::Kill);
         }
-    }
+        status.map(|status| Phase::Draining { cause, status, until: Instant::now() + DRAIN })
+    };
+
+    let mut phase = Phase::Running;
+    let (cause, status) = loop {
+        let next = match phase {
+            Phase::Running => tokio::select! {
+                bytes = output(&mut chunks) => { sink.push(&bytes); Ok(Phase::Running) }
+                status = child.wait() => draining(None, status),
+                why = stopped(&mut stop) => Ok(stopping(Cause::Stop(why))),
+                () = at(deadline) => Ok(stopping(Cause::Timeout)),
+            },
+            Phase::Stopping { cause, kill_at } => tokio::select! {
+                bytes = output(&mut chunks) => { sink.push(&bytes); Ok(Phase::Stopping { cause, kill_at }) }
+                status = child.wait() => draining(Some(cause), status),
+                () = at(kill_at) => {
+                    signal(group, Signal::Kill);
+                    Ok(Phase::Stopping { cause, kill_at: None })
+                }
+            },
+            Phase::Draining { cause, status, until } => tokio::select! {
+                chunk = chunks.recv() => match chunk {
+                    Some(bytes) => { sink.push(&bytes); Ok(Phase::Draining { cause, status, until }) }
+                    None => break (cause, status),
+                },
+                () = sleep_until(until) => break (cause, status),
+            },
+        };
+        phase = match next {
+            Ok(phase) => phase,
+            Err(e) => {
+                let message = format!("the command was running and was killed, because waiting for it failed: {e}");
+                return Outcome::Failed(Failure { effect: Effect::Unknown, message });
+            }
+        };
+    };
     let output = sink.finish();
-    let (status, _) = ended.expect("the loop ends only after the command does");
-    Ok(match cause {
-        Some(Cause::Stop(Stop::Shutdown)) => Outcome::Interrupted,
-        Some(Cause::Stop(Stop::Canceled)) => Outcome::Shell { end: ShellEnd::Canceled, output },
-        Some(Cause::Timeout) => Outcome::Shell { end: ShellEnd::TimedOut, output },
-        None => Outcome::Shell { end: end_of(status), output },
-    })
+    let end = match cause {
+        Some(Cause::Stop(Stop::Shutdown)) => return Outcome::Interrupted,
+        Some(Cause::Stop(Stop::Canceled)) => ShellEnd::Canceled,
+        Some(Cause::Timeout) => ShellEnd::TimedOut,
+        None => end_of(status),
+    };
+    Outcome::Done(Done::Shell(ShellDone { end, output }))
+}
+
+/// 下一段输出；都关了就一直等，由别的事件往下走。
+async fn output(chunks: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    match chunks.recv().await {
+        Some(bytes) => bytes,
+        None => std::future::pending().await,
+    }
 }
 
 async fn stopped(stop: &mut watch::Receiver<Option<Stop>>) -> Stop {
@@ -122,9 +150,11 @@ async fn at(time: Option<Instant>) {
     }
 }
 
-fn open_log(path: &Path) -> Result<File> {
+fn open_log(op: &Shell, cwd: &Path, home: &Path) -> Result<Option<File>> {
+    let Some(path) = op.log.as_deref().map(|log| resolve(cwd, home, log)) else { return Ok(None) };
     fs::create_dir_all(path.parent().context("the log has no parent directory")?)?;
-    File::options().create(true).append(true).open(path).with_context(|| format!("open log {}", path.display()))
+    let log = File::options().create(true).append(true).open(&path);
+    Ok(Some(log.with_context(|| format!("open log {}", path.display()))?))
 }
 
 struct Sink<F> {
@@ -156,11 +186,7 @@ impl<F: Fn(&[u8])> Sink<F> {
     }
 }
 
-fn spawn(
-    op: &Shell,
-    cwd: &Path,
-    secrets: &BTreeMap<String, String>,
-) -> Result<(tokio::process::Child, mpsc::Receiver<Vec<u8>>)> {
+fn spawn(op: &Shell, cwd: &Path, secrets: &Secrets) -> Result<(tokio::process::Child, mpsc::Receiver<Vec<u8>>)> {
     // 两路输出写同一根管道，先后才对得上
     let (mut reader, writer) = std::io::pipe()?;
     let (tx, rx) = mpsc::channel(16);
@@ -175,7 +201,7 @@ fn spawn(
     let mut command = shell_command(&op.command);
     command
         .current_dir(cwd)
-        .envs(secrets)
+        .envs(&secrets.0)
         .env(WORKSPACE, cwd)
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
@@ -227,11 +253,17 @@ mod tests {
 
     async fn sh(command: &str, timeout_ms: Option<u64>, secrets: &[(&str, &str)]) -> (ShellEnd, String) {
         let dir = tempfile::tempdir().unwrap();
-        let op = Shell { command: command.into(), timeout_ms, output_limit: 1000, log: Some("jobs/1.log".into()) };
+        let op = Shell {
+            command: command.into(),
+            timeout_ms,
+            output_limit: 1000.try_into().unwrap(),
+            log: Some("jobs/1.log".into()),
+        };
         let secrets = secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let secrets = Secrets(secrets);
         let (_stop, rx) = watch::channel(None);
-        match run(&op, dir.path(), dir.path(), &secrets, rx, |_| ()).await.unwrap() {
-            Outcome::Shell { end, output } => {
+        match run(&op, dir.path(), dir.path(), &secrets, rx, |_| ()).await {
+            Outcome::Done(Done::Shell(ShellDone { end, output })) => {
                 assert_eq!(fs::read(dir.path().join("jobs/1.log")).unwrap(), output.head.0);
                 (end, String::from_utf8(output.head.0).unwrap())
             }
@@ -257,6 +289,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         // SAFETY: 信号 0 只查进程在不在
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the grandchild is gone too");
+    }
+
+    #[tokio::test]
+    async fn closing_its_output_early_does_not_end_a_command() {
+        assert_eq!(sh("echo a; exec >&- 2>&-; sleep 0.3; exit 4", None, &[]).await.0, ShellEnd::Exited { code: 4 });
+        assert_eq!(sh("exec >&- 2>&-; sleep 60", Some(200), &[]).await.0, ShellEnd::TimedOut);
     }
 
     #[tokio::test]

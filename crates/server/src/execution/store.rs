@@ -1,13 +1,13 @@
 //! 执行领域的表，只有本领域读写。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use muliao_protocol::{CallId, Epoch, JournalId, Machine, Operation, Seq};
+use muliao_protocol::{CallId, Epoch, JournalId, Machine, Operation, Outcome, Seq};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 
-use super::{ClientId, Request, Settled};
+use super::{ClientId, SecretRef, Settled, SubmitError, WhyNot, WhyUnknown};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "execution", steps: &[include_str!("schema.sql")] };
 
@@ -52,8 +52,8 @@ pub fn remove_client(tx: &Transaction, id: ClientId) -> Result<Vec<CallId>> {
     let open = open(tx, id)?;
     for call in &open {
         let why = match call.stage {
-            Stage::Sent { .. } => Settled::Lost,
-            Stage::Waiting => Settled::Canceled,
+            Stage::Sent { .. } => LOST,
+            Stage::Waiting => CANCELED,
         };
         settle(tx, id, call.id, &why)?;
     }
@@ -78,24 +78,81 @@ pub fn connected(tx: &Transaction, id: ClientId, machine: &Machine) -> Result<()
 
 // ---- 执行 ----
 
-pub fn insert(tx: &Transaction, id: CallId, r: &Request) -> Result<()> {
-    let usable = tx
-        .query_row("SELECT 1 FROM client WHERE id = ?1 AND token_hash IS NOT NULL", [r.client.to_string()], |_| Ok(()))
+/// 要存的请求，都已编码。
+#[derive(PartialEq, Eq)]
+pub struct Entry {
+    client: String,
+    cwd: String,
+    secrets: String,
+    kind: String,
+    operation: String,
+}
+
+impl Entry {
+    pub fn new(
+        client: ClientId,
+        cwd: String,
+        secrets: &BTreeMap<String, SecretRef>,
+        operation: &Operation,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: client.to_string(),
+            cwd,
+            secrets: serde_json::to_string(secrets)?,
+            kind: serde_json::to_string(&operation.kind())?,
+            operation: serde_json::to_string(operation)?,
+        })
+    }
+
+    /// 派发时占多少字节。
+    pub fn size(&self) -> usize {
+        serde_json::Value::from(self.cwd.as_str()).to_string().len() + self.secrets.len() + self.operation.len()
+    }
+}
+
+pub fn insert(tx: &Transaction, id: CallId, entry: &Entry) -> Result<Result<(), SubmitError>> {
+    let existing = tx
+        .query_row(
+            "SELECT client_id, cwd, secrets, kind, operation FROM execution WHERE id = ?1",
+            [id.to_string()],
+            |r| {
+                Ok(Entry {
+                    client: r.get(0)?,
+                    cwd: r.get(1)?,
+                    secrets: r.get(2)?,
+                    kind: r.get(3)?,
+                    operation: r.get(4)?,
+                })
+            },
+        )
         .optional()?;
-    ensure!(usable.is_some(), "no such client");
+    if let Some(existing) = existing {
+        return Ok(if existing == *entry { Ok(()) } else { Err(SubmitError::Conflict(id)) });
+    }
+    let usable = tx
+        .query_row("SELECT 1 FROM client WHERE id = ?1 AND token_hash IS NOT NULL", [&entry.client], |_| Ok(()))
+        .optional()?;
+    if usable.is_none() {
+        return Ok(Err(SubmitError::NoSuchClient));
+    }
     tx.execute(
-        "INSERT INTO execution (id, client_id, cwd, secrets, operation, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        (
-            id.to_string(),
-            r.client.to_string(),
-            &r.cwd,
-            serde_json::to_string(&r.secrets)?,
-            serde_json::to_string(&r.operation)?,
-            now(),
-        ),
+        "INSERT INTO execution (id, client_id, cwd, secrets, kind, operation, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (id.to_string(), &entry.client, &entry.cwd, &entry.secrets, &entry.kind, &entry.operation, now()),
     )?;
+    Ok(Ok(()))
+}
+
+pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
+    let open = tx
+        .query_row("SELECT 1 FROM execution WHERE id = ?1 AND settled IS NULL", [id.to_string()], |_| Ok(()))
+        .optional()?;
+    ensure!(open.is_none(), "execution {id} is not over yet");
+    tx.execute("DELETE FROM execution WHERE id = ?1", [id.to_string()])?;
     Ok(())
 }
+
+const CANCELED: Settled = Settled::NotExecuted(WhyNot::Canceled);
+const LOST: Settled = Settled::Unknown(WhyUnknown::Lost);
 
 /// 一次还没结局的执行。
 pub struct Open {
@@ -103,6 +160,7 @@ pub struct Open {
     pub stage: Stage,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum Stage {
     /// 没派发过。此时一取消就有结局，所以没有「没派发却已取消」
     Waiting,
@@ -133,6 +191,13 @@ pub fn open(tx: &Transaction, client: ClientId) -> Result<Vec<Open>> {
     .collect()
 }
 
+/// 客户端连上时报的情况。
+pub struct Report {
+    pub journal: JournalId,
+    pub held: HashSet<CallId>,
+    pub last: Seq,
+}
+
 /// 对账的结果。
 pub struct Reconciled {
     /// 这次有了结局的
@@ -143,65 +208,80 @@ pub struct Reconciled {
 
 /// 客户端刚连上，按 docs/rewrite.md「断线之后」的表对账。必须在一个事务里做完：只做一半的话，下次对账会被它误导。
 /// 做完之后，没结局的执行里派发过的都在客户端手里，其余的都没送到过。
-pub fn reconcile(
-    tx: &Transaction,
-    client: ClientId,
-    journal: JournalId,
-    held: &HashSet<CallId>,
-    last: Seq,
-) -> Result<Reconciled> {
+pub fn reconcile(tx: &Transaction, client: ClientId, report: &Report) -> Result<Reconciled> {
     // 客户端记下过的序号比库里用过的还大：这个库倒退过（从备份恢复）。从客户端的接着用
+    let last = report.last.0 as i64;
     let rolled_back =
-        tx.execute("UPDATE client SET seq = ?2 WHERE id = ?1 AND seq < ?2", (client.to_string(), last.0 as i64))? == 1;
+        tx.execute("UPDATE client SET seq = ?2 WHERE id = ?1 AND seq < ?2", (client.to_string(), last))? == 1;
     if rolled_back {
         tracing::warn!(%client, "the database is older than what this client has seen; it was probably restored");
     }
     let open = open(tx, client)?;
-    let strangers = held.iter().filter(|id| !open.iter().any(|call| call.id == **id)).copied().collect();
+    let strangers = report.held.iter().filter(|id| !open.iter().any(|call| call.id == **id)).copied().collect();
     let mut settled = Vec::new();
-    for call in open {
-        let why = match (held.contains(&call.id), call.stage) {
-            (true, Stage::Sent { .. }) => continue,
-            // 库倒退到了派发它之前
-            (true, Stage::Waiting) => {
+    for Open { id, stage } in open {
+        match judge(stage, report.held.contains(&id), report, rolled_back) {
+            Verdict::Keep => {}
+            Verdict::Adopt => {
                 tx.execute(
                     "UPDATE execution SET journal = ?2, seq = ?3 WHERE id = ?1",
-                    (call.id.to_string(), journal.to_string(), last.0 as i64),
+                    (id.to_string(), report.journal.to_string(), last),
                 )?;
-                continue;
             }
-            // 没送到。退回没派发过：留着旧序号的话，别的执行先送到、`last` 越过它，就会被当成送到过
-            (false, Stage::Sent { journal: to, seq, canceled }) if to == journal && seq > last => {
-                if !canceled {
-                    tx.execute("UPDATE execution SET journal = NULL, seq = NULL WHERE id = ?1", [call.id.to_string()])?;
-                    continue;
-                }
-                Settled::Canceled
+            Verdict::Requeue => {
+                tx.execute("UPDATE execution SET journal = NULL, seq = NULL WHERE id = ?1", [id.to_string()])?;
             }
-            // 换了执行记录，或者送到过、手里却没有了
-            (false, Stage::Sent { .. }) => Settled::Lost,
-            (false, Stage::Waiting) if rolled_back => Settled::Lost,
-            (false, Stage::Waiting) => continue,
-        };
-        settle(tx, client, call.id, &why)?;
-        settled.push(call.id);
+            Verdict::Settle(how) => {
+                settle(tx, client, id, &how)?;
+                settled.push(id);
+            }
+        }
     }
     Ok(Reconciled { settled, strangers })
+}
+
+/// 对账时怎么处理一个没结局的执行。
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Keep,
+    /// 记成派发过
+    Adopt,
+    /// 退回没派发过
+    Requeue,
+    Settle(Settled),
+}
+
+/// docs/rewrite.md「断线之后」的表。
+fn judge(stage: Stage, held: bool, report: &Report, rolled_back: bool) -> Verdict {
+    match (stage, held) {
+        (Stage::Sent { .. }, true) => Verdict::Keep,
+        // 库倒退到了派发它之前
+        (Stage::Waiting, true) => Verdict::Adopt,
+        // 没送到。不能留着旧序号：别的执行先送到、`last` 越过它，就会被当成送到过
+        (Stage::Sent { journal, seq, canceled }, false) if journal == report.journal && seq > report.last => {
+            if canceled { Verdict::Settle(CANCELED) } else { Verdict::Requeue }
+        }
+        // 换了执行记录，或者送到过、手里却没有了
+        (Stage::Sent { .. }, false) => Verdict::Settle(LOST),
+        (Stage::Waiting, false) if rolled_back => Verdict::Settle(LOST),
+        (Stage::Waiting, false) => Verdict::Keep,
+    }
 }
 
 /// 派发要用的内容。
 pub struct Work {
     pub cwd: String,
-    pub secrets: BTreeSet<String>,
+    pub secrets: BTreeMap<String, SecretRef>,
     pub operation: Operation,
 }
 
-pub fn work(tx: &Transaction, id: CallId) -> Result<Work> {
+/// 存下的内容读不出来是内层的错误：只耽误它自己。
+pub fn work(tx: &Transaction, id: CallId) -> Result<Result<Work>> {
     let (cwd, secrets, operation) =
         tx.query_row("SELECT cwd, secrets, operation FROM execution WHERE id = ?1", [id.to_string()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })?;
-    Ok(Work { cwd, secrets: json(&secrets)?, operation: json(&operation)? })
+    Ok(json(&secrets).and_then(|secrets| Ok(Work { cwd, secrets, operation: json(&operation)? })))
 }
 
 /// 记下要派发给 `journal`，返回这次的序号；已有结局或被取消了就是 None，不能再派发。
@@ -228,9 +308,22 @@ pub fn cancel(tx: &Transaction, id: CallId) -> Result<ClientId> {
     let client = client.parse()?;
     tx.execute("UPDATE execution SET canceled = 1 WHERE id = ?1 AND settled IS NULL", [id.to_string()])?;
     if !dispatched {
-        settle(tx, client, id, &Settled::Canceled)?;
+        settle(tx, client, id, &CANCELED)?;
     }
     Ok(client)
+}
+
+/// 写客户端报上来的结局，先核对是不是它那种操作的。
+pub fn report(tx: &Transaction, client: ClientId, id: CallId, outcome: Outcome) -> Result<()> {
+    let asked: Option<String> =
+        tx.query_row("SELECT kind FROM execution WHERE id = ?1", [id.to_string()], |r| r.get(0)).optional()?;
+    let settled = match outcome {
+        Outcome::Done(done) if asked == Some(serde_json::to_string(&done.kind())?) => Settled::Done(done),
+        Outcome::Done(_) => Settled::Unknown(WhyUnknown::Mismatched),
+        Outcome::Failed(failure) => Settled::Failed(failure),
+        Outcome::Interrupted => Settled::Unknown(WhyUnknown::Interrupted),
+    };
+    settle(tx, client, id, &settled)
 }
 
 /// 写结局；已经有了的、不是这个客户端的不动。
@@ -248,4 +341,31 @@ pub fn settled(tx: &Transaction, id: CallId) -> Result<Option<Settled>> {
         .optional()?
         .context("no such execution")?;
     text.as_deref().map(json).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 逐行核对 docs/rewrite.md「断线之后」的表。
+    #[test]
+    fn judges_by_the_table() {
+        let (ours, other) = (JournalId::new(), JournalId::new());
+        let report = Report { journal: ours, held: HashSet::new(), last: Seq(5) };
+        let sent = |journal, seq, canceled| Stage::Sent { journal, seq: Seq(seq), canceled };
+        for (stage, held, rolled_back, verdict) in [
+            (Stage::Waiting, false, false, Verdict::Keep),
+            (Stage::Waiting, false, true, Verdict::Settle(LOST)),
+            (Stage::Waiting, true, true, Verdict::Adopt),
+            (sent(ours, 3, false), true, false, Verdict::Keep),
+            (sent(ours, 9, true), true, false, Verdict::Keep),
+            (sent(ours, 6, false), false, false, Verdict::Requeue),
+            (sent(ours, 6, true), false, false, Verdict::Settle(CANCELED)),
+            (sent(ours, 5, false), false, false, Verdict::Settle(LOST)),
+            (sent(ours, 5, true), false, false, Verdict::Settle(LOST)),
+            (sent(other, 9, false), false, false, Verdict::Settle(LOST)),
+        ] {
+            assert_eq!(judge(stage, held, &report, rolled_back), verdict, "{stage:?} held={held}");
+        }
+    }
 }

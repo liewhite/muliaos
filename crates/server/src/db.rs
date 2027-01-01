@@ -26,8 +26,27 @@ pub struct Db {
 }
 
 impl Db {
-    /// 打开并把各领域的表结构升到最新（一个事务，失败整个回滚）。
+    /// 打开并把各领域的表结构升到最新（一个事务，失败整个回滚）。只有确定没有别的程序在用时才能升。
+    pub fn migrate(path: &Path, schemas: &[Schema]) -> Result<Self> {
+        Self::prepare(path, |conn| migrate(conn, schemas))
+    }
+
+    /// 打开一个可能正有别的程序在用的库：表结构必须正好是这个版本的，不去动它。
     pub fn open(path: &Path, schemas: &[Schema]) -> Result<Self> {
+        Self::prepare(path, |conn| {
+            schemas.iter().try_for_each(|s| {
+                let (found, known) = (version(conn, s.domain)?, s.steps.len());
+                ensure!(
+                    found == known,
+                    "the database is at version {found} of {}, this program at {known}; use the same version as the running server",
+                    s.domain
+                );
+                Ok(())
+            })
+        })
+    }
+
+    fn prepare(path: &Path, schema: impl FnOnce(&mut Connection) -> Result<()>) -> Result<Self> {
         let mut conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         configure(&conn)?;
         let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
@@ -35,12 +54,13 @@ impl Db {
         // 提交返回时必须已经落盘：执行协议先提交再确认，丢了提交就会丢结局或重复执行
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "fullfsync", true)?;
-        migrate(&mut conn, schemas)?;
+        schema(&mut conn)?;
 
         let (writer, jobs) = mpsc::channel::<Job>();
         std::thread::Builder::new().name("db-writer".into()).spawn(move || {
             for job in jobs {
-                job(&mut conn);
+                // 一个闭包 panic 不能带走写线程；调用方那边收不到回复就会报错
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
             }
         })?;
         Ok(Self { writer, path: Arc::new(path.to_path_buf()), readers: Arc::default() })
@@ -63,20 +83,19 @@ impl Db {
     ) -> Result<T> {
         let (reply, result) = oneshot::channel();
         let job: Job = Box::new(move |conn| {
-            let run = std::panic::AssertUnwindSafe(|| {
+            let done = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let value = work(&tx)?;
                 tx.commit()?;
-                committed(&value);
                 Ok(value)
-            });
-            // 一个闭包 panic 不能带走写线程；调用方那边收不到回复就会报错
-            if let Ok(done) = std::panic::catch_unwind(run) {
-                let _ = reply.send(done);
+            })();
+            if let Ok(value) = &done {
+                committed(value);
             }
+            let _ = reply.send(done);
         });
         self.writer.send(job).map_err(|_| anyhow!("the database writer is gone"))?;
-        result.await.context("the transaction panicked and was rolled back")?
+        result.await.context("the transaction panicked")?
     }
 
     /// 只读；闭包里的全部查询看到同一个快照。
@@ -111,14 +130,20 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 这个领域的表结构到了第几步；没有记录是 0。
+fn version(conn: &Connection, domain: &str) -> Result<usize> {
+    if !conn.table_exists(None, "schema_version")? {
+        return Ok(0);
+    }
+    let found = conn.query_row("SELECT version FROM schema_version WHERE domain = ?1", [domain], |r| r.get(0));
+    Ok(found.optional()?.unwrap_or(0))
+}
+
 fn migrate(conn: &mut Connection, schemas: &[Schema]) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (domain TEXT PRIMARY KEY, version INTEGER NOT NULL)")?;
     for s in schemas {
-        let found: Option<usize> = tx
-            .query_row("SELECT version FROM schema_version WHERE domain = ?1", [s.domain], |r| r.get(0))
-            .optional()?;
-        let found = found.unwrap_or(0);
+        let found = version(&tx, s.domain)?;
         let known = s.steps.len();
         ensure!(found <= known, "the database is newer than this program ({}: {found} > {known})", s.domain);
         for (i, step) in s.steps.iter().enumerate().skip(found) {
@@ -142,19 +167,22 @@ mod tests {
     async fn migrations_apply_once_and_roll_back_together() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
-        Db::open(&path, &[ONE]).unwrap();
-        assert!(Db::open(&path, &[TWO, BROKEN]).is_err());
-        let db = Db::open(&path, &[ONE]).unwrap();
+        Db::migrate(&path, &[ONE]).unwrap();
+        assert!(Db::migrate(&path, &[TWO, BROKEN]).is_err());
+        let db = Db::migrate(&path, &[ONE]).unwrap();
         db.write(|tx| Ok(tx.execute("INSERT INTO a VALUES (1)", [])?)).await.unwrap();
-        Db::open(&path, &[TWO]).unwrap();
-        Db::open(&path, &[TWO]).unwrap();
-        assert!(Db::open(&path, &[ONE]).is_err(), "the database is newer");
+        Db::migrate(&path, &[TWO]).unwrap();
+        Db::migrate(&path, &[TWO]).unwrap();
+        assert!(Db::migrate(&path, &[ONE]).is_err(), "the database is newer");
+
+        assert!(Db::open(&path, &[TWO]).is_ok());
+        assert!(Db::open(&path, &[ONE]).is_err() && Db::open(&path, &[TWO, BROKEN]).is_err(), "versions must match");
     }
 
     #[tokio::test]
     async fn failed_and_panicked_writes_leave_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("t.db"), &[ONE]).unwrap();
+        let db = Db::migrate(&dir.path().join("t.db"), &[ONE]).unwrap();
         let insert = |tx: &Transaction| tx.execute("INSERT INTO a VALUES (1)", []).map(|_| ());
         db.write(move |tx| insert(tx).map_err(Into::into)).await.unwrap();
         assert!(

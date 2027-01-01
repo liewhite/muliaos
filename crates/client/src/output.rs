@@ -1,8 +1,8 @@
 //! 命令输出：先打码，再分给结局、日志和实时展示。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
-use muliao_protocol::{Bytes, Output};
+use muliao_protocol::{Bytes, Output, Secrets};
 
 /// 把 secret 的值换成 `[secret:名字]`，值跨几次读到也换得掉。
 ///
@@ -17,8 +17,9 @@ pub struct Masker {
 }
 
 impl Masker {
-    pub fn new(secrets: &BTreeMap<String, String>) -> Self {
+    pub fn new(secrets: &Secrets) -> Self {
         let mut secrets: Vec<_> = secrets
+            .0
             .iter()
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (v.as_bytes().to_vec(), format!("[secret:{k}]")))
@@ -147,7 +148,7 @@ mod tests {
 
     fn masked(secrets: &[(&str, &str)], chunks: &[&str]) -> String {
         let secrets = secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let mut m = Masker::new(&secrets);
+        let mut m = Masker::new(&Secrets(secrets));
         let mut out: Vec<u8> = chunks.iter().flat_map(|c| m.push(c.as_bytes())).collect();
         out.extend(m.finish());
         String::from_utf8(out).unwrap()

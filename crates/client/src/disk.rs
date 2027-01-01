@@ -24,9 +24,22 @@ impl std::fmt::Display for ReplaceError {
 
 impl std::error::Error for ReplaceError {}
 
+/// 换到什么地方。
+pub enum Target {
+    /// 没有这个文件；换上之前别人抢先建了就失败，不覆盖
+    New,
+    /// 有没有都换上
+    Any,
+}
+
 /// 写临时文件、落盘、改名换上、再让目录项落盘。`permissions` 不给时只有本用户能读写。
-pub fn replace(path: &Path, content: &[u8], permissions: Option<Permissions>) -> Result<(), ReplaceError> {
-    let dir = prepare_and_swap(path, content, permissions).map_err(ReplaceError::Untouched)?;
+pub fn replace(
+    path: &Path,
+    content: &[u8],
+    target: Target,
+    permissions: Option<Permissions>,
+) -> Result<(), ReplaceError> {
+    let dir = prepare_and_swap(path, content, target, permissions).map_err(ReplaceError::Untouched)?;
     match sync_dir(dir) {
         // 有的文件系统（一些网络盘、FUSE）不支持对目录 fsync，那里只能做到这一步
         #[cfg(unix)]
@@ -35,7 +48,12 @@ pub fn replace(path: &Path, content: &[u8], permissions: Option<Permissions>) ->
     }
 }
 
-fn prepare_and_swap<'a>(path: &'a Path, content: &[u8], permissions: Option<Permissions>) -> io::Result<&'a Path> {
+fn prepare_and_swap<'a>(
+    path: &'a Path,
+    content: &[u8],
+    target: Target,
+    permissions: Option<Permissions>,
+) -> io::Result<&'a Path> {
     let dir = path.parent().ok_or_else(|| io::Error::other("path has no parent directory"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(content)?;
@@ -43,7 +61,17 @@ fn prepare_and_swap<'a>(path: &'a Path, content: &[u8], permissions: Option<Perm
         tmp.as_file().set_permissions(p)?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    match target {
+        Target::Any => tmp.persist(path)?,
+        Target::New => match tmp.persist_noclobber(path) {
+            Ok(file) => file,
+            // 有的文件系统做不到「不存在才换上」（没有硬链接），退而求其次：看一眼再换
+            Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists && fs::symlink_metadata(path).is_err() => {
+                e.file.persist(path)?
+            }
+            Err(e) => return Err(e.error),
+        },
+    };
     Ok(dir)
 }
 
