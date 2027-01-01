@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod model;
+pub mod world;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,6 +24,7 @@ use muliao_server::models::Models;
 use muliao_server::roster::{NewAgent, Roster};
 use muliao_server::sessions::Sessions;
 use muliao_server::vault::Vault;
+use muliao_server::web::Web;
 use muliao_server::{Config, DataLock};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -93,8 +95,9 @@ impl Server {
             let (roster, tools) = muliao_server::tools(&db, &vault, models.clone());
             let sessions = Sessions::start(db.clone(), execution.clone(), models, tools, config.sessions);
             let sessions = sessions.await.unwrap();
+            let web = Web::new(db.clone(), sessions.clone(), config.web).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            tokio::spawn(axum_serve(listener, execution.clone()));
+            tokio::spawn(axum_serve(listener, execution.clone(), web));
             (db, execution, sessions, vault, roster)
         });
         Self { runtime, db, execution, sessions, vault, roster, models, address, _lock: lock }
@@ -181,6 +184,8 @@ fn config(data: &Path, listen: SocketAddr, models: SocketAddr) -> Config {
         listen = "{listen}"
         [vault]
         key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        [web]
+        password = "open sesame"
         [sessions]
         compact_above = 10000
         [models]
@@ -201,8 +206,8 @@ pub fn request<P>(client: ClientId, cwd: &Path, operation: P, secrets: &[&str]) 
     Request { client, cwd: cwd.to_str().unwrap().into(), secrets, operation }
 }
 
-async fn axum_serve(listener: tokio::net::TcpListener, execution: Execution) {
-    muliao_server::serve(listener, &execution).await.unwrap();
+async fn axum_serve(listener: tokio::net::TcpListener, execution: Execution, web: Web) {
+    muliao_server::serve(listener, &execution, web).await.unwrap();
 }
 
 pub fn shell(command: &str) -> Shell {

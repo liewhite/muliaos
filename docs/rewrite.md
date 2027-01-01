@@ -139,7 +139,7 @@
 
 ### 这一块还没做的
 
-图片和附件；后台命令、委派、唤醒和「等待中」；向用户提问、审批；手动压缩、会话列表和删除；实时进展的订阅；MCP；用量汇总（每条回复和摘要已存下用量）；模型列表和按它校验模型名；同一工具反复出错时提示换做法。对外的 HTTP 接口随前端一起做。
+图片和附件；后台命令、委派、唤醒和「等待中」；向用户提问、审批；手动压缩、会话的搜索、未读和删除；MCP；用量汇总（每条回复和摘要已存下用量）；模型列表和按它校验模型名；同一工具反复出错时提示换做法。
 
 ## agent、资源与 secret
 
@@ -170,11 +170,47 @@ muliao-server secret set config.toml NAME <shell|scripts> <说明>     # 值从�
 
 ### 这一块还没做的
 
-- `vault_set`：值会随工具调用的参数进会话记录和模型请求，要先解决这个；`request_secret` 随前端一起做。现在 secret 只能由用户用命令行存，归平台。
+- `vault_set`：值会随工具调用的参数进会话记录和模型请求，要先解决这个；`request_secret` 还没做。现在 secret 只能由用户用命令行存，归平台。
 - passkey 加密、明文保存、密钥对与签名（SSH 证书、链上签名）。
 - skill 脚本的逐次批准：列在 `approval` 里的脚本现在一律拒绝执行。
 - 删除 agent 现在连用量一起删；需求要保留用量和工作历史，随历史那一块做。
 - 二进制的 skill 附件只能存着随脚本一起送，工具读写不了；MCP；默认 agent；改 agent 的工作目录。
+
+## 对外接口和网页
+
+服务端 `web` 领域（`crates/server/src/web/`）只做转换：登录、取数据、发消息、推变化。前端在 `web/`：React + TypeScript + Vite，样式用 HeroUI 的类和 Tailwind。
+
+- **类型只有一份**：`web/view.rs` 里的类型生成 `web/src/api/types.ts`，两边对不上时测试失败。思考块和签名不给页面。
+- **一个页面一条连接**（`GET /api/events?session=<编号>`，SSE）：连上先推会话的全部，之后只推新的条目、正在写的回复长出来的部分、命令最近的输出。条目按编号，断线重连从没推过的接着推。会话列表变了只说一声，页面自己重取。
+- 存下的条目和正在写的内容在同一个事件里，而且对得上（进展记着自己接在哪一条后面），说完的话不会闪一下或重一份。推送 80 毫秒攒一次。
+- **登录**：令牌的哈希存库，90 天；连同密码一起算的哈希对不上就失效，所以改密码等于全部退出。同一来源连错 5 次后要等，每次翻倍，最长 15 分钟。IPv6 按 /64 算一个来源。经反向代理时要把代理的地址写进 `web.proxies`，否则所有人算同一个来源，一个人连错大家都要等。开着的连接每 5 秒核对一次登录。
+- **内容安全**：页面只能加载自己的东西；回复里的图片显示成链接，HTML 照原文显示，避免外带数据。
+
+- **平台要用单独的主机名**：浏览器的 cookie 不分端口，同一主机名别的端口上的网页服务收得到登录令牌，不要在那里开 agent 起的网页。
+- 不经 HTTP/2 代理时，浏览器对一个主机最多 6 条连接，同时开的标签页别超过 5 个。
+
+服务端自己不做 HTTPS：对外要放在反向代理后面，由代理加 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
+
+跑起来：`cd web && npm install && npm run build`，配置如下，`muliao-server serve config.toml`，再在干活的机器上起 `muliao-client`。
+
+```toml
+data_dir = "/var/lib/muliao"
+listen = "127.0.0.1:1090"
+[vault]
+key = "…"                    # muliao-server key
+[web]
+password = "…"
+dir = "/opt/muliao/web/dist"
+# proxies = ["127.0.0.1"]    # 反向代理的地址
+[models]
+default = "claude:claude-opus-5-6"
+[models.providers.claude]
+protocol = "anthropic"       # 或 openai-responses
+base_url = "https://api.anthropic.com"
+api_key = "…"
+```
+
+改前端时 `npm run dev`（接口转给本机 1090 端口的服务端，可用 `MULIAO_BACKEND` 改）。
 
 ## 代码约定
 
@@ -189,5 +225,6 @@ muliao-server secret set config.toml NAME <shell|scripts> <说明>     # 值从�
 - [x] 模型接入与 agent 循环（对外接口、agent 资料随后面的做）
 - [x] agent、记忆与 skill、权限、secret（没做的见那一节）
 - [ ] 看板、触发器、通知、历史
-- [ ] 前端
+- [x] 对外接口和对话页（其余页面随各块功能做）
+- [ ] 其余页面
 - [ ] 数据迁移、打包；删除 Scala 版

@@ -267,6 +267,11 @@ impl Running {
         })
     }
 
+    /// 到现在为止的输出，只用于展示。
+    pub fn recent_output(&self, execution: &Execution) -> Option<String> {
+        execution.recent_output(self.call()).filter(|text| !text.is_empty())
+    }
+
     /// 在存下结果的那个事务里：执行领域可以忘掉它了。
     pub fn release(&self, tx: &Transaction) -> Result<()> {
         execution::release(tx, self.call())
@@ -274,7 +279,7 @@ impl Running {
 
     /// 不等了，结束它，就拿现在知道的当结果。提交事务之后送出通知。
     pub fn abandon(&self, execution: &Execution, tx: &Transaction) -> Result<(Output, Notice)> {
-        let so_far = execution.recent_output(self.call()).filter(|text| !text.is_empty());
+        let so_far = self.recent_output(execution);
         let (settled, notice) = execution.abandon(tx, self.call())?;
         let unsettled = matches!(settled, Settled::Unknown(WhyUnknown::Abandoned));
         let mut output = match self {

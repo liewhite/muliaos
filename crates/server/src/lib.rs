@@ -11,6 +11,7 @@ pub mod sessions;
 mod text;
 pub mod tools;
 pub mod vault;
+pub mod web;
 mod workspace;
 
 use std::fs::{self, File, TryLockError};
@@ -30,6 +31,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub models: models::Settings,
     pub vault: vault::Settings,
+    pub web: web::Settings,
     #[serde(default)]
     pub sessions: sessions::Settings,
 }
@@ -74,7 +76,8 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 5] = [execution::SCHEMA, agents::SCHEMA, library::SCHEMA, vault::SCHEMA, sessions::SCHEMA];
+const SCHEMAS: [db::Schema; 6] =
+    [execution::SCHEMA, agents::SCHEMA, library::SCHEMA, vault::SCHEMA, sessions::SCHEMA, web::SCHEMA];
 
 /// 平台自带的全部工具，和照着它们建 agent 的 [`roster::Roster`]。
 pub fn tools(db: &db::Db, vault: &vault::Vault, models: models::Models) -> (roster::Roster, Vec<tools::Tool>) {
@@ -85,7 +88,8 @@ pub fn tools(db: &db::Db, vault: &vault::Vault, models: models::Models) -> (rost
 /// 占着一份数据：一份数据只许一个服务端。丢弃或进程退出时释放。
 pub struct DataLock(#[allow(dead_code)] File);
 
-/// 一直对外服务，客户端从这时起连得上。
-pub async fn serve(listener: tokio::net::TcpListener, execution: &execution::Execution) -> Result<()> {
-    Ok(axum::serve(listener, execution.router()).await?)
+/// 一直对外服务，客户端和网页从这时起连得上。
+pub async fn serve(listener: tokio::net::TcpListener, execution: &execution::Execution, web: web::Web) -> Result<()> {
+    let router = execution.router().merge(web.router());
+    Ok(axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?)
 }

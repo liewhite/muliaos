@@ -8,6 +8,7 @@ use muliao_server::models::Models;
 use muliao_server::roster::NewAgent;
 use muliao_server::sessions::Sessions;
 use muliao_server::vault::{self, Secret, Vault};
+use muliao_server::web::Web;
 use muliao_server::{Config, DataLock, agents, db::Db};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
@@ -83,9 +84,10 @@ async fn serve(config: Config) -> Result<()> {
     let vault = Vault::open(db.clone(), config.vault).await?;
     let (_, tools) = muliao_server::tools(&db, &vault, models.clone());
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
-    let _sessions = Sessions::start(db, execution.clone(), models, tools, config.sessions).await?;
+    let sessions = Sessions::start(db.clone(), execution.clone(), models, tools, config.sessions).await?;
+    let web = Web::new(db, sessions, config.web)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端
-    muliao_server::serve(listener, &execution).await
+    muliao_server::serve(listener, &execution, web).await
 }

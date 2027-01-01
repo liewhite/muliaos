@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 use crate::agents::{self, AgentId};
@@ -166,11 +166,42 @@ pub struct Snapshot {
     pub state: State,
     pub entries: Vec<Entry>,
     pub queued: Vec<Mail>,
+    /// 时间线上最后一条的编号，没有就是 0
+    pub last: i64,
+}
+
+/// 列表里的一行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub id: SessionId,
+    pub agent: AgentId,
+    pub state: State,
+    /// 收到的第一条消息；还没有就是空的
+    pub first: String,
+    /// 最近一次有动静，Unix 毫秒
+    pub at: i64,
+}
+
+/// 哪个会话有了变化。随 agent 一起删掉的会话不逐个说。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct News {
+    pub session: SessionId,
+    pub what: Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changed {
+    /// 存下了什么
+    Saved,
+    /// 只是 [`Live`] 有进展
+    Live,
 }
 
 /// 没落库、只用于展示的进展。
 #[derive(Debug, Clone)]
 pub struct Live {
+    /// 接在时间线的哪一条后面
+    pub after: i64,
     pub doing: Doing,
     /// 在等着重试，因为什么
     pub retrying: Option<String>,
@@ -214,6 +245,7 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     drivers: Mutex<HashMap<SessionId, driver::Slot>>,
     live: Mutex<HashMap<SessionId, Live>>,
+    news: broadcast::Sender<News>,
 }
 
 impl Sessions {
@@ -241,22 +273,31 @@ impl Sessions {
             runtime: tokio::runtime::Handle::current(),
             drivers: Mutex::default(),
             live: Mutex::default(),
+            news: broadcast::channel(1024).0,
         }));
         unfinished.into_iter().for_each(|id| me.kick(id));
         Ok(me)
     }
 
-    /// 新建。`model` 只用于这个会话，以后不变；不给就跟着 agent。
-    pub async fn create(&self, agent: AgentId, model: Option<ModelRef>) -> Result<SessionId, SessionError> {
+    /// 新建，带着第一条消息开始。`model` 只用于这个会话，以后不变；不给就跟着 agent。
+    pub async fn create(&self, agent: AgentId, model: Option<ModelRef>, mail: Mail) -> Result<SessionId, SessionError> {
         let id = SessionId(Uuid::new_v4());
         let create = move |tx: &Transaction| {
             if agents::get(tx, agent)?.archived {
                 return Ok(Err(SessionError::Archived));
             }
             store::create(tx, id, agent, model.as_ref())?;
+            store::enqueue(tx, id, &mail)?;
             Ok(Ok(id))
         };
-        self.0.db.write(create).await?
+        let me = self.clone();
+        let committed = move |done: &Result<SessionId, SessionError>| {
+            if done.is_ok() {
+                me.tell(id, Changed::Saved);
+                me.kick(id);
+            }
+        };
+        self.0.db.write_then(create, committed).await?
     }
 
     /// 发一条消息。正在运行就在下一次请求模型时一起交给它，否则开始运行。
@@ -295,9 +336,49 @@ impl Sessions {
     }
 
     pub async fn snapshot(&self, id: SessionId) -> Result<Snapshot, SessionError> {
-        let found =
-            self.0.db.read(move |tx| if store::exists(tx, id)? { store::snapshot(tx, id).map(Some) } else { Ok(None) });
+        self.since(id, 0).await
+    }
+
+    /// 同 [`Self::snapshot`]，但只要编号不小于 `from` 的条目。
+    pub async fn since(&self, id: SessionId, from: i64) -> Result<Snapshot, SessionError> {
+        let found = self.0.db.read(move |tx| match store::exists(tx, id)? {
+            true => store::snapshot(tx, id, from).map(Some),
+            false => Ok(None),
+        });
         found.await?.ok_or(SessionError::NoSuchSession)
+    }
+
+    /// 同 [`Self::since`]，连同接在它后面的进展。
+    pub async fn watch(&self, id: SessionId, from: i64) -> Result<(Snapshot, Option<Live>), SessionError> {
+        loop {
+            let before = self.live(id).map(|l| l.after);
+            let snapshot = self.since(id, from).await?;
+            let live = self.live(id);
+            // 读的时候存下了一步，两边就对不上，重读
+            let fits = live.as_ref().is_none_or(|l| l.after == snapshot.last);
+            if fits && live.as_ref().map(|l| l.after) == before {
+                return Ok((snapshot, live));
+            }
+        }
+    }
+
+    pub async fn exists(&self, id: SessionId) -> Result<bool> {
+        self.0.db.read(move |tx| store::exists(tx, id)).await
+    }
+
+    /// 最近有动静的在前。
+    pub async fn recent(&self, limit: usize) -> Result<Vec<Line>> {
+        self.0.db.read(move |tx| store::recent(tx, limit)).await
+    }
+
+    /// 从现在起的变化。落后太多会丢，那就当作全都变了。
+    pub fn news(&self) -> broadcast::Receiver<News> {
+        self.0.news.subscribe()
+    }
+
+    /// 正在跑的那次调用最近的输出，只用于展示。
+    pub fn recent_output(&self, running: &Running) -> Option<String> {
+        running.recent_output(&self.0.execution)
     }
 
     /// 正在生成的回复等；没有就是 None。
@@ -318,10 +399,16 @@ impl Sessions {
         };
         let committed = move |done: &Result<(), SessionError>| {
             if done.is_ok() {
+                me.tell(id, Changed::Saved);
                 me.kick(id);
             }
         };
         self.0.db.write_then(work, committed).await?
+    }
+
+    /// 没人在听也没关系。
+    fn tell(&self, session: SessionId, what: Changed) {
+        let _ = self.0.news.send(News { session, what });
     }
 
     fn lives(&self) -> MutexGuard<'_, HashMap<SessionId, Live>> {

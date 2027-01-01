@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::Transaction;
 
-use super::{Body, Entry, Mail, Progress, SessionId, Snapshot, State};
+use super::{Body, Entry, Line, Mail, Progress, SessionId, Snapshot, State};
 use crate::agents::AgentId;
 use crate::db::{json, now};
 use crate::models::ModelRef;
@@ -66,6 +66,27 @@ pub fn agent(tx: &Transaction, id: SessionId) -> Result<AgentId> {
 pub fn begin(tx: &Transaction, id: SessionId, system: &str) -> Result<()> {
     tx.execute("UPDATE session SET system = ?2 WHERE id = ?1", (id.to_string(), system))?;
     set_state(tx, id, &State::Running)
+}
+
+/// 最近有动静的在前。
+pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
+    let mut stmt = tx.prepare(
+        "SELECT id, coalesce(
+           (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
+           (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''),
+           max(created_at,
+             coalesce((SELECT created_at FROM entry WHERE session_id = session.id ORDER BY id DESC LIMIT 1), 0),
+             coalesce((SELECT created_at FROM mail WHERE session_id = session.id ORDER BY id DESC LIMIT 1), 0)) AS at
+         FROM session ORDER BY at DESC, id LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.map(|row| {
+        let (id, first, at) = row?;
+        let id = id.parse()?;
+        let (agent, _, state) = head(tx, id)?;
+        Ok(Line { id, agent, state, first, at })
+    })
+    .collect()
 }
 
 /// 有会话还有事要做，或者有命令没收尾。
@@ -181,9 +202,11 @@ fn entries(tx: &Transaction, id: SessionId, from: i64) -> Result<Vec<Entry>> {
     .collect()
 }
 
-pub fn snapshot(tx: &Transaction, id: SessionId) -> Result<Snapshot> {
+pub fn snapshot(tx: &Transaction, id: SessionId, from: i64) -> Result<Snapshot> {
     let (agent, model, state) = head(tx, id)?;
-    Ok(Snapshot { agent, model, state, entries: entries(tx, id, 0)?, queued: queued(tx, id)? })
+    let last = "SELECT coalesce(max(id), 0) FROM entry WHERE session_id = ?1";
+    let last = tx.query_row(last, [id.to_string()], |r| r.get(0))?;
+    Ok(Snapshot { agent, model, state, entries: entries(tx, id, from)?, queued: queued(tx, id)?, last })
 }
 
 /// 模型看得到的时间线。

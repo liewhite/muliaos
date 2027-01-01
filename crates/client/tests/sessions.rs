@@ -4,90 +4,14 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
 
-use common::model::{Answer, FakeModel};
-use common::{Client, Server, until};
-use muliao_server::agents::AgentId;
-use muliao_server::execution::{ClientId, RevealError, SecretSource};
-use muliao_server::sessions::{Body, Mail, Progress, SessionError, SessionId, Snapshot, Source, State};
+use common::model::Answer;
+use common::until;
+use common::world::World;
+use muliao_server::execution::{RevealError, SecretSource};
+use muliao_server::sessions::{Body, Mail, Progress, SessionError, Snapshot, Source, State};
 use muliao_server::vault::{Purpose, Secret, Usage};
 use serde_json::{Value, json};
-
-struct World {
-    dir: tempfile::TempDir,
-    model: FakeModel,
-    server: Server,
-    client: ClientId,
-    agent: AgentId,
-    _client: Client,
-}
-
-impl World {
-    fn new(script: impl Fn(usize, &Value) -> Answer + Send + Sync + 'static) -> Self {
-        let (dir, model) = (tempfile::tempdir().unwrap(), FakeModel::start(script));
-        let data = dir.path().join("data");
-        let server = Server::with_models(&data, None, model.address);
-        let (id, token) = server.add_client(&data);
-        let client = Client::start(&dir.path().join("state"), server.address, &token);
-        fs::create_dir(dir.path().join("work")).unwrap();
-        // 固定说明里写着是什么机器
-        until("the client connects", || server.knows(id));
-        let work = dir.path().join("work");
-        let agent = server.add_agent(id, json!({ "name": "工人", "description": "测试", "workspace": work }));
-        Self { dir, model, server, client: id, agent, _client: client }
-    }
-
-    fn restart_server(self) -> Self {
-        let address = self.server.kill();
-        let server = Server::with_models(&self.dir.path().join("data"), Some(address), self.model.address);
-        Self { server, ..self }
-    }
-
-    fn file(&self, name: &str) -> PathBuf {
-        self.dir.path().join("work").join(name)
-    }
-
-    /// 和同事共用工作目录的另一个 agent。
-    fn add(&self, name: &str, mut more: Value) -> AgentId {
-        more["name"] = name.into();
-        more["description"] = format!("{name}的活").into();
-        more["workspace"] = self.dir.path().join("work").to_str().unwrap().into();
-        self.server.add_agent(self.client, more)
-    }
-
-    fn open(&self, text: &str) -> SessionId {
-        self.open_with(self.agent, text)
-    }
-
-    fn open_with(&self, agent: AgentId, text: &str) -> SessionId {
-        let id = self.server.block(self.server.sessions.create(agent, None)).unwrap();
-        self.send(id, text);
-        id
-    }
-
-    fn send(&self, id: SessionId, text: &str) {
-        let mail = Mail { source: Source::User, text: text.into() };
-        self.server.block(self.server.sessions.send(id, mail)).unwrap();
-    }
-
-    fn stop(&self, id: SessionId) {
-        self.server.block(self.server.sessions.stop(id)).unwrap();
-    }
-
-    fn see(&self, id: SessionId) -> Snapshot {
-        self.server.block(self.server.sessions.snapshot(id)).unwrap()
-    }
-
-    /// 等它不再运行。
-    fn rest(&self, id: SessionId) -> Snapshot {
-        until("the session rests", || {
-            let now = self.see(id);
-            now.state != State::Running && now.queued.is_empty()
-        });
-        self.see(id)
-    }
-}
 
 /// 各个工具调用的结果。
 fn outputs(snapshot: &Snapshot) -> Vec<(String, bool)> {
@@ -599,8 +523,8 @@ fn deleting_an_agent_waits_for_its_work_and_hands_over_what_others_use() {
 
     assert!(!outputs(&w.rest(w.open_with(admin, "归档")))[0].1);
     let mail = Mail { source: Source::User, text: "还在吗".into() };
-    assert!(matches!(w.server.block(w.server.sessions.send(busy, mail)), Err(SessionError::Archived)));
-    assert!(w.server.block(w.server.sessions.create(old, None)).is_err());
+    assert!(matches!(w.server.block(w.server.sessions.send(busy, mail.clone())), Err(SessionError::Archived)));
+    assert!(matches!(w.server.block(w.server.sessions.create(old, None, mail)), Err(SessionError::Archived)));
 
     assert!(!outputs(&w.rest(w.open_with(admin, "删")))[0].1);
     assert!(matches!(w.server.block(w.server.sessions.snapshot(busy)), Err(SessionError::NoSuchSession)));
@@ -673,9 +597,11 @@ fn an_agent_whose_client_is_gone_can_still_be_changed() {
 #[test]
 fn retrying_a_failed_start_starts_over() {
     let w = World::new(|_, _| Answer::Say("好"));
-    let id = w.server.block(w.server.sessions.create(w.agent, None)).unwrap();
     let db = rusqlite::Connection::open(w.dir.path().join("data/muliao.db")).unwrap();
-    db.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, '{}', 0)", [id.to_string()]).unwrap();
+    db.execute_batch("CREATE TRIGGER t AFTER INSERT ON mail BEGIN UPDATE mail SET mail = '{}' WHERE id = new.id; END")
+        .unwrap();
+    let id = w.open("读不出来的");
+    db.execute_batch("DROP TRIGGER t").unwrap();
     w.send(id, "做吧");
     let state = || -> String {
         db.query_row("SELECT state FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0)).unwrap()

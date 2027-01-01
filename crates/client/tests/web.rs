@@ -1,0 +1,238 @@
+//! 网页接口：像浏览器那样用 HTTP 登录、对话、看着它干活。
+
+mod common;
+
+use std::fs;
+
+use common::model::Answer;
+use common::until;
+use common::world::World;
+use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::{Client as Http, Method, Response, StatusCode};
+use serde_json::{Value, json};
+
+struct Page<'a> {
+    w: &'a World,
+    http: Http,
+    cookie: String,
+}
+
+impl<'a> Page<'a> {
+    fn login(w: &'a World) -> Self {
+        let mut page = Self { w, http: Http::new(), cookie: String::new() };
+        let response = page.ask(Method::POST, "login", Some(json!({ "password": "open sesame" })));
+        let cookie = response.headers()[SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
+        page.cookie = cookie.split(';').next().unwrap().into();
+        page
+    }
+
+    fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Response {
+        let url = format!("http://{}/api/{path}", self.w.server.address);
+        let request = self.http.request(method, url).header(COOKIE, &self.cookie);
+        let request = match body {
+            Some(body) => request.json(&body),
+            None => request,
+        };
+        self.w.server.block(request.send()).unwrap()
+    }
+
+    fn status(&self, method: Method, path: &str, body: Option<Value>) -> u16 {
+        self.ask(method, path, body).status().as_u16()
+    }
+
+    fn get(&self, path: &str) -> Value {
+        let response = self.ask(Method::GET, path, None);
+        assert_eq!(response.status(), StatusCode::OK);
+        self.w.server.block(response.json()).unwrap()
+    }
+
+    fn see(&self, id: &str) -> Value {
+        self.watch(&format!("session={id}")).until(|e| e["kind"] == "saved")["saved"].clone()
+    }
+
+    fn open(&self, text: &str) -> String {
+        let new = json!({ "agent": self.w.agent.to_string(), "text": text });
+        let created: Value = self.w.server.block(self.ask(Method::POST, "sessions", Some(new)).json()).unwrap();
+        created["id"].as_str().unwrap().into()
+    }
+
+    fn watch(&self, query: &str) -> Feed<'a> {
+        self.resume(query, "")
+    }
+
+    /// 断线重连，带着收到的最后一个事件编号。
+    fn resume(&self, query: &str, last: &str) -> Feed<'a> {
+        let url = format!("http://{}/api/events?{query}", self.w.server.address);
+        let request = self.http.get(url).header(COOKIE, &self.cookie).header("last-event-id", last);
+        let response = self.w.server.block(request.send()).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        Feed { w: self.w, response, buffer: Vec::new() }
+    }
+}
+
+struct Feed<'a> {
+    w: &'a World,
+    response: Response,
+    buffer: Vec<u8>,
+}
+
+impl Feed<'_> {
+    /// 一直读到要的那一条。
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            while let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") {
+                let event = String::from_utf8(self.buffer.drain(..end + 2).collect()).unwrap();
+                let Some(data) = event.lines().find_map(|l| l.strip_prefix("data: ")) else { continue };
+                let event = serde_json::from_str(data).unwrap();
+                if wanted(&event) {
+                    return event;
+                }
+            }
+            let more = self.w.server.block(self.response.chunk()).unwrap().expect("the feed goes on");
+            self.buffer.extend_from_slice(&more);
+        }
+    }
+}
+
+fn kinds(saved: &Value) -> Vec<&str> {
+    saved["items"].as_array().unwrap().iter().map(|i| i["body"]["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn nothing_is_given_away_without_a_login() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let id = w.open("秘密");
+    let stranger = Page { w: &w, http: Http::new(), cookie: "muliao_login=guess".into() };
+    let paths = ["overview", "events", &format!("events?session={id}")];
+    for path in paths {
+        assert_eq!(stranger.status(Method::GET, path, None), 401, "{path}");
+    }
+    for path in ["messages", "stop", "retry"] {
+        assert_eq!(stranger.status(Method::POST, &format!("sessions/{id}/{path}"), Some(json!({ "text": "x" }))), 401);
+    }
+    assert_eq!(stranger.status(Method::POST, "login", Some(json!({ "password": "guess" }))), 401);
+
+    let (one, other) = (Page::login(&w), Page::login(&w));
+    assert_eq!(one.status(Method::POST, "logout", None), 204);
+    assert_eq!(one.status(Method::GET, "overview", None), 401, "the token itself is dead, not just the cookie");
+    assert_eq!(other.status(Method::GET, "overview", None), 200);
+    let w2 = other.cookie.clone();
+    drop(other);
+    let w = w.restart_server();
+    assert_eq!(Page { w: &w, http: Http::new(), cookie: w2 }.status(Method::GET, "overview", None), 200);
+}
+
+#[test]
+fn a_page_sees_the_work_as_it_happens() {
+    let w = World::new(|n, _| match n {
+        0 => Answer::Call(vec![(
+            "run_shell",
+            json!({ "command": "echo 开工; until [ -e go ]; do sleep 0.05; done", "timeout": 60 }),
+        )]),
+        1 => Answer::Stall("说到一"),
+        _ => Answer::Say("好了"),
+    });
+    let page = Page::login(&w);
+    let id = page.open("\n干活\n细节");
+    let mut feed = page.watch(&format!("session={id}"));
+
+    let shown = feed.until(|e| e["kind"] == "outputs");
+    assert!(shown["outputs"][0]["output"].as_str().unwrap().contains("开工"), "{shown}");
+    let now = page.see(&id);
+    let running = now["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&shown["outputs"][0]["item"], &shown["outputs"][0]["position"]), (&running["id"], &json!(0)));
+    assert_eq!(now["next"], running["id"], "it will change, so it has to be fetched again");
+    fs::write(w.file("go"), "").unwrap();
+
+    feed.until(|e| {
+        e["live"]["doing"]["grown"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(|g| g["text"].as_str().unwrap().contains("说到一")))
+    });
+    assert_eq!(page.status(Method::POST, &format!("sessions/{id}/stop"), None), 204);
+    let stopped = feed.until(|e| e["kind"] == "saved" && e["saved"]["state"]["kind"] == "idle");
+    assert_eq!(stopped["live"], Value::Null);
+    let text = stopped["saved"].to_string();
+    assert!(text.contains("说到一") && text.contains("\"cut\""), "{text}");
+
+    assert_eq!(page.status(Method::POST, &format!("sessions/{id}/messages"), Some(json!({ "text": "接着" }))), 204);
+    feed.until(|e| e["saved"].to_string().contains("好了"));
+    w.rest(id.parse().unwrap());
+
+    let all = page.see(&id);
+    assert_eq!(kinds(&all)[..4], ["context", "mail", "reply", "reply"]);
+    assert_eq!(all["items"][2]["body"]["pieces"][0]["progress"]["kind"], "done");
+    let listed = page.get("overview");
+    assert_eq!(
+        (&listed["sessions"][0]["title"], &listed["sessions"][0]["agent_name"]),
+        (&json!("干活"), &json!("工人"))
+    );
+
+    // 断线重连：只补没看过的
+    let next = all["next"].as_i64().unwrap();
+    let again = page.resume(&format!("session={id}"), &next.to_string()).until(|e| e["kind"] == "saved");
+    assert_eq!((kinds(&again["saved"]).len(), &again["saved"]["next"]), (0, &json!(next)));
+}
+
+#[test]
+fn requests_that_make_no_sense_say_why() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let id = page.open("做");
+    w.rest(id.parse().unwrap());
+    let say = |text: &str| Some(json!({ "text": text }));
+    assert_eq!(page.status(Method::POST, &format!("sessions/{id}/messages"), say(" \n")), 400);
+    assert_eq!(page.status(Method::POST, &format!("sessions/{id}/retry"), None), 409);
+    let nobody = "00000000-0000-0000-0000-000000000000";
+    for path in [nobody, "nonsense"] {
+        assert_eq!(page.status(Method::POST, &format!("sessions/{path}/messages"), say("x")), 404);
+    }
+    assert_eq!(page.status(Method::POST, "sessions", Some(json!({ "agent": nobody, "text": "x" }))), 400);
+    assert_eq!(page.status(Method::GET, "nothing", None), 404);
+    let gone = page.watch(&format!("session={nobody}")).until(|e| e["kind"] != "overview");
+    assert_eq!(gone["kind"], "gone");
+    // 后来别处有了新会话，正开着的页面会知道
+    let mut feed = page.watch("");
+    feed.until(|e| e["kind"] == "overview");
+    page.open("又一个");
+    feed.until(|e| e["kind"] == "overview");
+    until("it is listed", || page.get("overview")["sessions"][0]["title"] == "又一个");
+}
+
+/// 开着的连接也要跟着失效：登录退出了，会话被删了。
+#[test]
+fn an_open_feed_ends_with_what_it_shows() {
+    let w = World::new(|_, request| match request.to_string().contains("动手删") {
+        true if !request.to_string().contains("tool_result") => {
+            Answer::Call(vec![("delete_agent", json!({ "agent": "工人" }))])
+        }
+        _ => Answer::Say("好"),
+    });
+    let page = Page::login(&w);
+    let id = page.open("做");
+    w.rest(id.parse().unwrap());
+    let mut feed = page.watch(&format!("session={id}"));
+    feed.until(|e| e["kind"] == "saved");
+    let admin = w.add("管家", json!({ "roles": ["admin"] }));
+    w.rest(w.open_with(admin, "动手删"));
+    feed.until(|e| e["kind"] == "gone");
+
+    let mut response = page.watch("").response;
+    assert_eq!(page.status(Method::POST, "logout", None), 204);
+    w.server.block(async { while response.chunk().await.unwrap().is_some() {} });
+}
+
+#[test]
+fn other_sites_cannot_act_for_the_user() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let url = format!("http://{}/api/overview", w.server.address);
+    for (site, status) in [("same-origin", 200), ("none", 200), ("same-site", 403), ("cross-site", 403)] {
+        let request = page.http.get(&url).header(COOKIE, &page.cookie).header("sec-fetch-site", site);
+        assert_eq!(w.server.block(request.send()).unwrap().status(), status, "{site}");
+    }
+    let huge = page.ask(Method::POST, "sessions", Some(json!({ "agent": "", "text": "x".repeat(2 << 20) })));
+    assert_eq!(huge.status(), 413);
+    assert!(w.server.block(huge.json::<Value>()).unwrap()["error"].as_str().unwrap().contains("1 MB"));
+}

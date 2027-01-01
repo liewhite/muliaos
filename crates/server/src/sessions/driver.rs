@@ -15,7 +15,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
 
 use super::timeline::{self, Open, Step};
-use super::{Body, Doing, End, Entry, Live, Progress, Reply, SessionId, Sessions, State, prompt, store};
+use super::{Body, Changed, Doing, End, Entry, Live, Progress, Reply, SessionId, Sessions, State, prompt, store};
 use crate::agents::access::{Action, Permissions};
 use crate::agents::{self, Agent};
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
@@ -161,7 +161,7 @@ impl Sessions {
             store::take_mail(tx, id)?;
             store::begin(tx, id, &system)
         };
-        self.0.db.write(begin).await
+        self.save(id, begin).await
     }
 
     /// agent 的配置和权限每次都重新看，所以改动马上生效。
@@ -182,14 +182,16 @@ impl Sessions {
             store::take_mail(tx, id)?;
             me.ready(tx, id)
         };
-        let Ready { permissions, model, system, visible, .. } = self.0.db.write(work).await?;
+        let Ready { permissions, model, system, visible, .. } = self.save(id, work).await?;
+        let after = visible.last().map_or(0, |e| e.id);
         let tools = self.0.tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
         let request = prompt::request(id, system, tools, &visible);
         if timeline::should_compact(&visible, self.0.compact_above) {
-            return self.compact(id, model, prompt::compaction(request)).await;
+            return self.compact(id, after, model, prompt::compaction(request)).await;
         }
-        let models::Reply { turn, stop, usage } =
-            self.request(id, &model, &request, || Doing::Replying { model: model.clone(), parts: Vec::new() }).await?;
+        let models::Reply { turn, stop, usage } = self
+            .request(id, after, &model, &request, || Doing::Replying { model: model.clone(), parts: Vec::new() })
+            .await?;
 
         let reply = Reply { turn, model, end: End::Model { stop: stop.clone(), usage } };
         let calls = timeline::first_progress(&reply);
@@ -205,8 +207,9 @@ impl Sessions {
         self.settle(id, save).await
     }
 
-    async fn compact(&self, id: SessionId, model: ModelRef, request: models::Request) -> Result<()> {
-        let models::Reply { turn, stop, usage } = self.request(id, &model, &request, || Doing::Compacting).await?;
+    async fn compact(&self, id: SessionId, after: i64, model: ModelRef, request: models::Request) -> Result<()> {
+        let models::Reply { turn, stop, usage } =
+            self.request(id, after, &model, &request, || Doing::Compacting).await?;
         let text = said(&turn.parts);
         match stop {
             Stop::Finished if !text.trim().is_empty() => {}
@@ -223,25 +226,28 @@ impl Sessions {
     async fn request(
         &self,
         id: SessionId,
+        after: i64,
         model: &ModelRef,
         request: &models::Request,
         doing: impl Fn() -> Doing + Send,
     ) -> Result<models::Reply> {
         let show = |retrying| {
-            self.lives().insert(id, Live { doing: doing(), retrying });
+            self.lives().insert(id, Live { after, doing: doing(), retrying });
+            self.tell(id, Changed::Live);
         };
         // 从第一次失败算起：一条回复本身就可能说上很久
         let (mut failing_since, mut pause) = (None, FIRST_RETRY);
         show(None);
         loop {
             let update = |update: models::Update| {
-                if let Some(Live { doing, retrying }) = self.lives().get_mut(&id) {
+                if let Some(Live { doing, retrying, .. }) = self.lives().get_mut(&id) {
                     *retrying = None;
                     match doing {
                         Doing::Replying { parts, .. } => update.apply(parts),
                         Doing::Compacting => {}
                     }
                 }
+                self.tell(id, Changed::Live);
             };
             let (message, wait) = match self.0.models.request(model, request, update).await {
                 Ok(reply) => return Ok(reply),
@@ -269,7 +275,7 @@ impl Sessions {
         let workspace = agent.config.workspace;
         let context = Context { agent: agent.id, workspace, execution: self.0.execution.clone() };
         let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
-        let batch = batch.into_iter().map(|open| self.call_tool(open, context.clone(), &permissions));
+        let batch = batch.into_iter().map(|open| self.call_tool(id, open, context.clone(), &permissions));
         // 一个出错，也等其余的做完
         join_all(batch).await.into_iter().collect()
     }
@@ -278,9 +284,8 @@ impl Sessions {
         self.0.tools.iter().find(|t| t.name == name)
     }
 
-    async fn call_tool(&self, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
+    async fn call_tool(&self, id: SessionId, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
         let Open { entry, position, call: ToolCall { name, args, .. }, progress } = open;
-        let db = &self.0.db;
         let finish = move |tx: &Transaction, output| store::advance(tx, entry, position, &Progress::Done { output });
         let running = match progress {
             Progress::Done { .. } => return Ok(()),
@@ -289,7 +294,7 @@ impl Sessions {
                 let usable = |tool: &&Tool| permissions.may(Action::Use, &tool.item());
                 let Some(tool) = self.tool(&name).filter(usable) else {
                     let output = Output::error(format!("没有叫 {name} 的工具，或者你不能用它"));
-                    return db.write(move |tx| finish(tx, output)).await;
+                    return self.save(id, move |tx| finish(tx, output)).await;
                 };
                 let action = match tool.prepare(&args, context).await {
                     Ok(Plan::Act(action)) => action,
@@ -298,10 +303,12 @@ impl Sessions {
                             let done = refused::attempt(tx, change)?;
                             finish(tx, done.unwrap_or_else(|Refused(why)| Output::error(why)))
                         };
-                        return db.write(commit).await;
+                        return self.save(id, commit).await;
                     }
-                    Ok(Plan::Answer(text)) => return db.write(move |tx| finish(tx, Output::ok(text))).await,
-                    Err(Problem::Rejected(why)) => return db.write(move |tx| finish(tx, Output::error(why))).await,
+                    Ok(Plan::Answer(text)) => return self.save(id, move |tx| finish(tx, Output::ok(text))).await,
+                    Err(Problem::Rejected(why)) => {
+                        return self.save(id, move |tx| finish(tx, Output::error(why))).await;
+                    }
                     Err(Problem::Internal(e)) => return Err(e.context(format!("工具 {name}"))),
                 };
                 let execution = self.0.execution.clone();
@@ -317,7 +324,9 @@ impl Sessions {
                         }
                     })
                 };
-                let submitted = db.write_then(submit, |submitted| {
+                let me = self.clone();
+                let submitted = self.0.db.write_then(submit, move |submitted| {
+                    me.tell(id, Changed::Saved);
                     if let Some((_, notice)) = submitted {
                         notice.send();
                     }
@@ -333,7 +342,7 @@ impl Sessions {
             running.release(tx)?;
             finish(tx, output)
         };
-        db.write(save).await
+        self.save(id, save).await
     }
 
     // ---- 停止 ----
@@ -372,6 +381,7 @@ impl Sessions {
         let me = self.clone();
         let committed = move |notices: &Vec<crate::execution::Notice>| {
             me.lives().remove(&id);
+            me.tell(id, Changed::Saved);
             notices.iter().for_each(|n| n.send());
         };
         self.0.db.write_then(stop, committed).await?;
@@ -395,7 +405,21 @@ impl Sessions {
         work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let me = self.clone();
-        self.0.db.write_then(work, move |()| drop(me.lives().remove(&id))).await
+        let committed = move |(): &()| {
+            me.lives().remove(&id);
+            me.tell(id, Changed::Saved);
+        };
+        self.0.db.write_then(work, committed).await
+    }
+
+    /// 改这个会话，存好就告诉在看的人。
+    async fn save<T: Send + 'static>(
+        &self,
+        id: SessionId,
+        work: impl FnOnce(&Transaction) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let me = self.clone();
+        self.0.db.write_then(work, move |_| me.tell(id, Changed::Saved)).await
     }
 }
 

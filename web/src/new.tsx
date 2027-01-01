@@ -1,0 +1,55 @@
+import { useState } from 'react'
+import * as api from './api/client'
+import type { Agent } from './api/types'
+import { go } from './route'
+import { Avatar, Composer, Link } from './ui'
+
+const LAST = 'muliao.agent'
+
+export function New({ agents }: { agents: Agent[] }) {
+  const [chosen, choose] = useState(() => localStorage.getItem(LAST))
+  const agent = agents.find((a) => a.id === chosen) ?? agents[0]
+  const start = async (text: string) => {
+    if (agent === undefined) return
+    const { id } = await api.create({ agent: agent.id, text })
+    localStorage.setItem(LAST, agent.id)
+    go({ page: 'session', id }, 'replace')
+  }
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
+        <div className="flex items-center gap-2">
+          <Link to={{ page: 'home' }} className="button button--ghost button--sm md:hidden">
+            ‹ 返回
+          </Link>
+          <h1 className="text-lg font-medium">新会话</h1>
+        </div>
+        {agent === undefined ? (
+          <p className="text-sm text-muted">还没有 agent。先在服务端用 muliao-server agent add 建一个。</p>
+        ) : (
+          <>
+            <div role="radiogroup" aria-label="交给谁" className="grid gap-2 sm:grid-cols-2">
+              {agents.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={a === agent}
+                  onClick={() => choose(a.id)}
+                  className={`flex items-center gap-3 rounded-xl border p-3 text-left ${a === agent ? 'border-accent bg-accent/5' : 'border-separator bg-surface'}`}
+                >
+                  <Avatar name={a.name} />
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium">{a.name}</span>
+                    <span className="line-clamp-2 text-xs text-muted">{a.description}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <Composer submit={start} />
+          </>
+        )}
+      </div>
+    </div>
+  )
+}

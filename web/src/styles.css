@@ -1,0 +1,20 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+@plugin "@tailwindcss/typography";
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  @apply bg-background text-foreground antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* iOS 输入框字号小于 16px 时聚焦会自动缩放页面 */
+input,
+textarea {
+  font-size: max(16px, 1em);
+}
