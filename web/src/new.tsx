@@ -8,9 +8,11 @@ import { Avatar, Composer, Link } from './ui'
 const LAST = 'muliao.agent'
 
 export function New({ agents }: { agents: Agent[] }) {
-  const [chosen, choose] = useState(() => localStorage.getItem(LAST))
+  const [chosen, choose] = useState<string | null>(null)
+  const [last] = useState(() => localStorage.getItem(LAST))
   const [model, setModel] = useState('')
-  const agent = agents.find((a) => a.id === chosen) ?? agents[0]
+  // 自己选的，默认的，上次用的，第一个
+  const agent = agents.find((a) => a.id === chosen) ?? agents.find((a) => a.default) ?? agents.find((a) => a.id === last) ?? agents[0]
   const start = async (say: Say) => {
     if (agent === undefined) return
     const { id } = await api.create({ agent: agent.id, ...say, ...(model !== '' && { model }) })
@@ -27,7 +29,12 @@ export function New({ agents }: { agents: Agent[] }) {
           <h1 className="text-lg font-medium">新会话</h1>
         </div>
         {agent === undefined ? (
-          <p className="text-sm text-muted">还没有 agent。先在服务端用 muliao-server agent add 建一个。</p>
+          <p className="text-sm text-muted">
+            还没有 agent。
+            <Link to={{ page: 'manage', at: { kind: 'newAgent' } }} className="underline">
+              建一个
+            </Link>
+          </p>
         ) : (
           <>
             <div role="radiogroup" aria-label="交给谁" className="grid gap-2 sm:grid-cols-2">

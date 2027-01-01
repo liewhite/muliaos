@@ -14,6 +14,7 @@ fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"
 futures-util.workspace = true
 globset = "0.4.22"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+hmac = "0.12"
 ipnet = "2"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 muliao-mcp.workspace = true

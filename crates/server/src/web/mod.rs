@@ -1,16 +1,23 @@
 //! 对网页的 HTTP 接口。只做转换：登录、取数据、发消息、推变化；事情都由各领域做。
 
+mod access;
+mod agents;
+mod clients;
 mod feed;
 mod files;
 mod history;
 mod issues;
+mod library;
 mod login;
 mod mcp;
 mod models;
 mod notices;
+mod raw;
+mod sites;
 mod transcribe;
 mod triggers;
 mod view;
+mod workspace;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,7 +41,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::Platform;
-use crate::agents::{self, AgentId};
+use crate::agents::{self as crew, AgentId};
 use crate::board::Board;
 use crate::db::Db;
 use crate::execution::Execution;
@@ -44,10 +51,13 @@ use crate::mcp::Mcp;
 use crate::models::Models;
 use crate::notices::Notices;
 use crate::refused::Refused;
+use crate::roster::Roster;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
+use crate::sites::Sites;
 use crate::text::title;
 use crate::transcribe::{self as speech, Transcriber};
 use crate::triggers::Triggers;
+use crate::vault::Vault;
 use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Say};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "web", steps: &[include_str!("schema.sql")] };
@@ -84,7 +94,10 @@ struct Inner {
     history: History,
     models: Models,
     mcp: Mcp,
+    roster: Roster,
+    vault: Vault,
     execution: Execution,
+    sites: Sites,
     transcriber: Option<Transcriber>,
     logins: login::Logins,
     dir: Option<PathBuf>,
@@ -111,8 +124,9 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, notices, history, files, models, mcp, .. } = platform;
+        let Platform { sessions, board, triggers, notices, history, files, models, mcp, roster, vault, .. } = platform;
         let inner = Inner {
+            sites: Sites::new(db.clone(), execution.clone()),
             db,
             sessions: sessions.clone(),
             board: board.clone(),
@@ -122,6 +136,8 @@ impl Web {
             history: history.clone(),
             models: models.clone(),
             mcp: mcp.clone(),
+            roster: roster.clone(),
+            vault: vault.clone(),
             execution: execution.clone(),
             transcriber: transcription.map(Transcriber::new).transpose()?,
             logins: login::Logins::new(password, proxies),
@@ -148,6 +164,11 @@ impl Web {
             .merge(models::routes())
             .merge(mcp::routes())
             .merge(transcribe::routes(self.0.transcriber.as_ref().map_or(0, Transcriber::max_bytes)))
+            .merge(agents::routes())
+            .merge(library::routes())
+            .merge(workspace::routes())
+            .merge(sites::routes())
+            .merge(clients::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -155,6 +176,13 @@ impl Web {
             .layer(middleware::from_fn(login::same_origin))
             .fallback(async || ApiError::new(StatusCode::NOT_FOUND, "没有这个接口"))
             .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+        // 原样给出的文件有自己的内容安全策略，也不压缩：要能只取一段
+        let raw = Router::new()
+            .merge(workspace::raw_routes())
+            .merge(library::raw_routes())
+            .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
+            .layer(middleware::from_fn(login::same_origin))
+            .merge(sites::raw_routes());
         let pages = Router::new().nest("/api", api);
         let pages = match &self.0.dir {
             // 前端自己分页面，认不得的地址都给它
@@ -174,6 +202,7 @@ impl Web {
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ))
+            .merge(raw)
             .with_state(self)
     }
 }
@@ -246,16 +275,19 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     let Inner { db, sessions, notices, .. } = &*web.0;
     let notices = notices.clone();
-    let look =
-        move |tx: &Transaction| Ok((agents::all(tx)?, sessions::cards(tx)?, notices.badge(tx)?, notices.unread(tx)?));
-    let (all, cards, badge, unread) = db.read(look).await?;
+    let look = move |tx: &Transaction| {
+        let crew = (crew::all(tx)?, crew::default_agent(tx)?);
+        Ok((crew, sessions::cards(tx)?, notices.badge(tx)?, notices.unread(tx)?))
+    };
+    let ((all, default), cards, badge, unread) = db.read(look).await?;
     let names: HashMap<_, _> = all.iter().map(|a| (a.id, a.config.name.clone())).collect();
     let sessions = sessions.recent(LISTED).await?.into_iter().map(|l| line(&all, l)).collect();
-    let agents = all.into_iter().filter(|a| !a.archived).map(|agents::Agent { id, config, .. }| Agent {
+    let agents = all.into_iter().filter(|a| !a.archived).map(|crew::Agent { id, config, .. }| Agent {
         id: id.to_string(),
         name: config.name,
         description: config.description,
         team: config.team,
+        default: default == Some(id),
     });
     let todo = |(Asked { session, agent, entry, position, at, .. }, card)| view::Todo {
         session: SessionId::to_string(&session),
@@ -269,7 +301,7 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     Ok(Json(Overview { agents: agents.collect(), sessions, todos, badge, unread }))
 }
 
-fn line(agents: &[agents::Agent], line: crate::sessions::Line) -> Line {
+fn line(agents: &[crew::Agent], line: crate::sessions::Line) -> Line {
     Line {
         id: line.id.to_string(),
         agent: line.agent.to_string(),

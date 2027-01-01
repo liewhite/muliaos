@@ -130,6 +130,10 @@ impl Runner {
             },
             Operation::McpList(op) => bounded(self.servers.list(op, cwd, secrets, stop).await),
             Operation::McpCall(op) => bounded(self.servers.call(op, cwd, secrets, stop).await),
+            Operation::ListDir(op) => match blocking(move || files::list(&cwd, &op)).await {
+                Ok(listing) => Outcome::Done(Done::ListDir(listing)),
+                Err(e) => failed(nothing_done(e)),
+            },
         }
     }
 

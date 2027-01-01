@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use ts_rs::TS;
 
 use crate::agents::access::{Action, Asset, Item, Rule, Rules};
 use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
@@ -29,7 +30,7 @@ pub struct Roster {
 }
 
 /// 新 agent 的资料。
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct NewAgent {
     /// 名字，唯一（不分大小写），不能叫 user
@@ -53,6 +54,26 @@ pub struct NewAgent {
     /// 禁止的规则，优先于一切允许，如 `use:tool:run_shell`
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// 怎么改一个 agent 的配置，只改给出的。
+#[derive(Debug, Default, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+#[ts(rename = "AgentEdit", optional_fields)]
+pub struct Patch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    /// `<服务商>:<模型>`；空的表示用默认模型
+    pub model: Option<String>,
+    /// 空的表示不分组
+    pub team: Option<String>,
+    /// 工作目录在哪个客户端上（名字）。空闲时才能换工作目录，里面的文件不会跟着搬
+    pub client: Option<String>,
+    pub workspace: Option<String>,
+    /// base 之外的全部角色
+    pub roles: Option<Vec<String>>,
+    pub allow: Option<Vec<String>>,
+    pub deny: Option<Vec<String>>,
 }
 
 /// 只改给出的。
@@ -121,7 +142,7 @@ impl NamesModel for NewAgent {
     }
 }
 
-impl NamesModel for AgentPatch {
+impl NamesModel for Patch {
     fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -170,14 +191,7 @@ impl Roster {
         let NewAgent { name, description, model: _, team, client, workspace, roles, allow, deny } = asked;
         let id = AgentId::new();
         let client = match (client, near) {
-            (Some(name), _) => {
-                let clients = execution::clients(tx)?;
-                let Some(found) = clients.iter().find(|c| c.name == name) else {
-                    let names: Vec<_> = clients.iter().map(|c| &*c.name).collect();
-                    refuse!("没有叫 {name} 的客户端。现有：{}", names.join("、"));
-                };
-                found.id
-            }
+            (Some(name), _) => client_named(tx, &name)?,
             (None, Some(near)) => near,
             (None, None) => refuse!("要写明工作目录在哪个客户端上（client）"),
         };
@@ -194,10 +208,18 @@ impl Roster {
         agents::create(tx, id, config)
     }
 
-    fn update(&self, tx: &Transaction, patch: Vetted<AgentPatch>) -> Result<Agent> {
+    /// 改配置。
+    pub fn update(&self, tx: &Transaction, id: AgentId, patch: Vetted<Patch>) -> Result<Agent> {
         let Vetted { asked, model } = patch;
-        let AgentPatch { agent, name, description, model: changed, team, roles, allow, deny, archived } = asked;
-        let Agent { id, config: before, .. } = agents::named(tx, &agent)?;
+        let Patch { name, description, model: changed, team, client, workspace, roles, allow, deny } = asked;
+        let before = agents::get(tx, id)?.config;
+        let workspace = Workspace {
+            client: client.map(|name| client_named(tx, &name)).transpose()?.unwrap_or(before.workspace.client),
+            path: workspace.unwrap_or(before.workspace.path.clone()),
+        };
+        if workspace != before.workspace {
+            sessions::require_idle(tx, id)?;
+        }
         let texts = |rules: &[Rule]| rules.iter().map(|r| r.text().to_string()).collect();
         let (allow, deny) =
             (allow.unwrap_or_else(|| texts(&before.rules.allow)), deny.unwrap_or_else(|| texts(&before.rules.deny)));
@@ -207,23 +229,42 @@ impl Roster {
             description: description.unwrap_or(before.description),
             model: if changed.is_some() { model } else { before.model },
             team: team.or(before.team).filter(|t| !t.is_empty()),
-            workspace: before.workspace,
+            workspace,
             roles: roles.unwrap_or(before.roles),
         };
-        agents::update(tx, id, config)?;
-        if let Some(archived) = archived {
-            if archived {
-                sessions::require_idle(tx, id)?;
-            }
-            agents::set_archived(tx, id, archived)?;
+        agents::update(tx, id, config)
+    }
+
+    /// 归档的不接新活；空闲时才能归档。
+    pub fn set_archived(&self, tx: &Transaction, id: AgentId, archived: bool) -> Result<()> {
+        agents::get(tx, id)?;
+        if archived {
+            sessions::require_idle(tx, id)?;
         }
-        agents::get(tx, id)
+        agents::set_archived(tx, id, archived)
+    }
+
+    /// 新建角色，或换掉已有的。
+    pub fn set_role(&self, tx: &Transaction, name: String, description: String, rules: [Vec<String>; 2]) -> Result<()> {
+        let [allow, deny] = rules;
+        let before = agents::roles(tx)?.into_iter().find(|r| r.name == name).map(|r| r.rules);
+        let rules = self.rules(tx, &allow, &deny, &before.unwrap_or_default())?;
+        agents::set_role(tx, &Role { name, description, rules })
+    }
+
+    /// 没写模型的 agent 用哪个。
+    pub fn default_model(&self) -> &ModelRef {
+        self.models.default_model()
+    }
+
+    /// 权限管的全部工具。
+    pub fn tools(&self) -> impl Iterator<Item = Item<'_>> {
+        self.tools.iter().map(|(name, admin)| Item::Tool { name, admin: *admin })
     }
 
     /// 新加的规则要指得到已有的工具或资源，免得写错了名字却以为生效；原来就有的不再查。
-    fn rules(&self, tx: &Transaction, allow: &[String], deny: &[String], before: &Rules) -> Result<Rules> {
+    pub fn rules(&self, tx: &Transaction, allow: &[String], deny: &[String], before: &Rules) -> Result<Rules> {
         let assets = assets(tx)?;
-        let tools = || self.tools.iter().map(|(name, admin)| Item::Tool { name, admin: *admin });
         let parse = |texts: &[String], before: &[Rule]| -> Result<Vec<Rule>> {
             let rule = |text: &String| {
                 let rule = match Rule::try_from(text.clone()) {
@@ -231,8 +272,8 @@ impl Roster {
                     Err(why) => refuse!("{why}"),
                 };
                 let found = || {
-                    tools().chain(assets.iter().map(Asset::item)).any(|item| rule.names(&item))
-                        || assets.iter().any(|asset| mcp::is_tool_rule(&rule, asset))
+                    self.tools().any(|t| rule.names(&t))
+                        || assets.iter().any(|a| rule.names(&a.item()) || mcp::is_tool_rule(&rule, a))
                 };
                 if !before.contains(&rule) && !found() {
                     refuse!("规则 `{text}` 现在指不到任何东西：名字写错就改正，还没建的先建好再加规则");
@@ -245,7 +286,7 @@ impl Roster {
     }
 
     /// 连同它的会话和资源；忙着就拒绝。工作目录可能是用户自己的项目，留着不动。
-    fn delete(&self, tx: &Transaction, id: AgentId) -> Result<After> {
+    pub fn delete(&self, tx: &Transaction, id: AgentId) -> Result<After> {
         sessions::require_idle(tx, id)?;
         let after = self.triggers.release_agent(tx, id)?;
         board::release_agent(tx, id)?;
@@ -253,7 +294,8 @@ impl Roster {
             notices::forget(tx, &Target::Session(session))?;
         }
         sessions::release_agent(tx, id)?;
-        let others = agents::permissions_of_others(tx, id)?;
+        let mut others = agents::permissions_of_all(tx)?;
+        others.retain(|p| p.agent() != id);
         library::release_agent(tx, id, &others)?;
         vault::release_agent(tx, id, &others)?;
         mcp::release_agent(tx, id, &others)?;
@@ -288,8 +330,19 @@ impl Roster {
     }
 }
 
+fn client_named(tx: &Transaction, name: &str) -> Result<ClientId> {
+    let clients = execution::clients(tx)?;
+    match clients.iter().find(|c| c.name == name) {
+        Some(found) => Ok(found.id),
+        None => {
+            let names: Vec<_> = clients.iter().map(|c| &*c.name).collect();
+            refuse!("没有叫 {name} 的客户端。现有：{}", names.join("、"))
+        }
+    }
+}
+
 /// 权限管的全部资源。
-fn assets(tx: &Transaction) -> Result<Vec<Asset>> {
+pub fn assets(tx: &Transaction) -> Result<Vec<Asset>> {
     Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?, mcp::assets(tx)?].concat())
 }
 
@@ -358,10 +411,16 @@ fn update_agent(roster: Roster) -> Tool {
         move |patch: AgentPatch, _| {
             let roster = roster.clone();
             async move {
+                let AgentPatch { agent, name, description, model, team, roles, allow, deny, archived } = patch;
+                let patch = Patch { name, description, model, team, roles, allow, deny, ..Patch::default() };
                 let patch = roster.vet(patch).await?;
                 Ok(Plan::commit(move |tx| {
-                    let agent = roster.update(tx, patch)?;
-                    Ok(Output::ok(pretty(&roster.view(tx, agent)?)?))
+                    let Agent { id, .. } = agents::named(tx, &agent)?;
+                    roster.update(tx, id, patch)?;
+                    if let Some(archived) = archived {
+                        roster.set_archived(tx, id, archived)?;
+                    }
+                    Ok(Output::ok(pretty(&roster.view(tx, agents::get(tx, id)?)?)?))
                 }))
             }
         },
@@ -402,10 +461,8 @@ fn set_role(roster: Roster) -> Tool {
             let roster = roster.clone();
             async move {
                 Ok(Plan::commit(move |tx| {
-                    let before = agents::roles(tx)?.into_iter().find(|r| r.name == name).map(|r| r.rules);
-                    let rules = roster.rules(tx, &allow, &deny, &before.unwrap_or_default())?;
                     let done = Output::ok(format!("角色 {name} 已存好。"));
-                    agents::set_role(tx, &Role { name, description, rules })?;
+                    roster.set_role(tx, name, description, [allow, deny])?;
                     Ok(done)
                 }))
             }

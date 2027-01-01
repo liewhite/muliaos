@@ -11,6 +11,7 @@ use fernet::Fernet;
 use muliao_protocol::Secrets;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::agents::access::{Action, Asset, Kind, Permissions, in_use};
 use crate::agents::{self, AgentId};
@@ -41,7 +42,9 @@ pub fn new_key() -> String {
 }
 
 /// 能注入到哪里。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "SecretUsage")]
 pub enum Usage {
     /// 任意命令
     Shell,
@@ -125,7 +128,13 @@ impl Vault {
     }
 
     /// 新建，或换掉已有的（归属不变）。
-    pub async fn put(&self, Secret { name, owner, description, usage, value }: Secret) -> Result<()> {
+    pub async fn put(&self, secret: Secret) -> Result<()> {
+        let me = self.clone();
+        self.db.write(move |tx| me.save(tx, secret)).await
+    }
+
+    /// 同 [`Self::put`]，在调用方的事务里。
+    pub fn save(&self, tx: &Transaction, Secret { name, owner, description, usage, value }: Secret) -> Result<()> {
         let valid = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
         if !name.starts_with(|c: char| c.is_ascii_uppercase()) || name.len() > 128 || !name.chars().all(valid) {
             refuse!("secret 名 {name} 不合法：大写字母开头，只用大写字母、数字和下划线");
@@ -134,18 +143,15 @@ impl Vault {
             refuse!("secret 的值不能为空，也不能含空字符");
         }
         let sealed = self.key.encrypt(value.as_bytes());
-        let save = move |tx: &Transaction| {
-            if let Some(owner) = owner {
-                agents::get(tx, owner)?;
-            }
-            tx.execute(
-                "INSERT INTO secret (name, owner, description, usage, sealed) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (name) DO UPDATE SET description = ?3, usage = ?4, sealed = ?5",
-                (name, owner.map(|id| id.to_string()), description.trim(), usage.label(), sealed),
-            )?;
-            Ok(())
-        };
-        self.db.write(save).await
+        if let Some(owner) = owner {
+            agents::get(tx, owner)?;
+        }
+        tx.execute(
+            "INSERT INTO secret (name, owner, description, usage, sealed) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (name) DO UPDATE SET description = ?3, usage = ?4, sealed = ?5",
+            (name, owner.map(|id| id.to_string()), description.trim(), usage.label(), sealed),
+        )?;
+        Ok(())
     }
 
     /// 签发一组引用，键是环境变量名。现在就用不了的当场拒绝；派发时还会再核对一次。
@@ -231,6 +237,51 @@ pub fn all(tx: &Transaction) -> Result<Vec<Asset>> {
         Ok(Asset { kind: Kind::Secret, name, owner: agents::owner(owner)? })
     })
     .collect()
+}
+
+/// 一个 secret 值以外的部分。
+#[derive(Debug, Clone)]
+pub struct About {
+    pub asset: Asset,
+    pub description: String,
+    pub usage: Usage,
+}
+
+/// 全部的说明，按名字。
+pub fn list(tx: &Transaction) -> Result<Vec<About>> {
+    let mut stmt = tx.prepare("SELECT name, owner, description, usage FROM secret ORDER BY name")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)))?;
+    rows.map(|row| {
+        let (name, owner, description, usage) = row?;
+        let asset = Asset { kind: Kind::Secret, name, owner: agents::owner(owner)? };
+        Ok(About { asset, description, usage: usage.parse().map_err(anyhow::Error::msg)? })
+    })
+    .collect()
+}
+
+/// 改说明和能注入到哪里，值不变。
+pub fn describe(tx: &Transaction, name: &str, description: &str, usage: Usage) -> Result<()> {
+    let change = "UPDATE secret SET description = ?2, usage = ?3 WHERE name = ?1";
+    found(name, tx.execute(change, (name, description.trim(), usage.label()))?)
+}
+
+/// 转给别的 agent；没有就是平台。
+pub fn give(tx: &Transaction, name: &str, owner: Option<AgentId>) -> Result<()> {
+    if let Some(owner) = owner {
+        agents::get(tx, owner)?;
+    }
+    found(name, tx.execute("UPDATE secret SET owner = ?2 WHERE name = ?1", (name, owner.map(|id| id.to_string())))?)
+}
+
+pub fn remove(tx: &Transaction, name: &str) -> Result<()> {
+    found(name, tx.execute("DELETE FROM secret WHERE name = ?1", [name])?)
+}
+
+fn found(name: &str, changed: usize) -> Result<()> {
+    if changed == 0 {
+        refuse!("没有 secret {name}，可能已经删除了");
+    }
+    Ok(())
 }
 
 /// agent 要删除了，`others` 是其余各个的权限：它的 secret 还有别人用的转给平台，其余删掉。

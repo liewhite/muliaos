@@ -82,6 +82,8 @@ pub struct Agent {
     pub name: String,
     pub description: String,
     pub team: Option<String>,
+    /// 新会话默认选它，至多一个
+    pub default: bool,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -422,13 +424,18 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{history::*, issues::*, mcp::*, models::*, notices::*, transcribe::*, triggers::*};
+    use super::super::{
+        access::*, agents::*, clients::*, history::*, issues::*, library::*, mcp::*, models::*, notices::*, sites::*,
+        transcribe::*, triggers::*, workspace::*,
+    };
     use super::*;
     use crate::board::{Priority, Status};
     use crate::history::Importance;
     use crate::notices::Device;
+    use crate::roster::{NewAgent, Patch};
     use crate::tools::{Choice, Question};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
+    use crate::vault::Usage;
 
     /// 生成给前端的类型。
     fn typescript() -> String {
@@ -515,6 +522,49 @@ mod tests {
             McpTry,
             McpFound,
             McpToolLine,
+            Access,
+            Usable,
+            Denied,
+            AccessItem,
+            AccessKind,
+            Via,
+            Reach,
+            RuleSource,
+            AccessUser,
+            AgentSummary,
+            AgentDetail,
+            AgentChoices,
+            NewAgent,
+            AccessDraft,
+            AgentAction,
+            Patch,
+            RoleDetail,
+            NewRole,
+            RoleAction,
+            RoleEdit,
+            Resources,
+            Memory,
+            Skill,
+            SkillDetail,
+            SkillFile,
+            SecretAbout,
+            Usage,
+            ResourceText,
+            ResourceAction,
+            NewSecret,
+            SecretAction,
+            SecretEdit,
+            Folder,
+            FolderEntry,
+            FolderEntryKind,
+            AgentSites,
+            Site,
+            SiteShare,
+            SiteLasts,
+            SiteLink,
+            ClientMachine,
+            NewClient,
+            ClientToken,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

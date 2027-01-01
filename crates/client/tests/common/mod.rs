@@ -28,6 +28,9 @@ use muliao_server::{Config, DataLock, Platform};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
+/// 向 [`TestVault`] 要过几次永远等不到的。只有一个测试要它。
+pub static STUCK: AtomicUsize = AtomicUsize::new(0);
+
 /// 引用写什么就得什么，除了几个特别的。
 #[derive(Default)]
 pub struct TestVault {
@@ -37,6 +40,7 @@ pub struct TestVault {
 impl SecretSource for TestVault {
     fn reveal(&self, refs: BTreeMap<String, SecretRef>) -> Reveal {
         if refs.values().any(|SecretRef(name)| name == "STUCK") {
+            STUCK.fetch_add(1, Ordering::SeqCst);
             return Box::pin(std::future::pending());
         }
         let first = self.asked.fetch_add(1, Ordering::SeqCst) == 0;

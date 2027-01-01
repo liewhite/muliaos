@@ -15,6 +15,7 @@ pub mod refused;
 pub mod roster;
 mod search;
 pub mod sessions;
+pub mod sites;
 mod text;
 pub mod tools;
 pub mod transcribe;
@@ -121,7 +122,7 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 12] = [
+const SCHEMAS: [db::Schema; 13] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
@@ -134,6 +135,7 @@ const SCHEMAS: [db::Schema; 12] = [
     triggers::SCHEMA,
     history::SCHEMA,
     mcp::SCHEMA,
+    sites::SCHEMA,
     web::SCHEMA,
 ];
 
@@ -147,6 +149,7 @@ pub struct Platform {
     pub roster: roster::Roster,
     pub files: files::Files,
     mcp: mcp::Mcp,
+    pub vault: vault::Vault,
     models: models::Models,
     tools: Vec<tools::Tool>,
 }
@@ -176,8 +179,8 @@ impl Platform {
             .chain([notices::notify_user(&notices)])
             .chain(config.web_tools.clone().map(web_tools::all).transpose()?.unwrap_or_default());
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        let mcp = mcp::Mcp::new(db.clone(), vault.clone());
-        Ok(Self { sessions, notices, board, triggers, history, roster, files, mcp, models, tools })
+        let (vault, mcp) = (vault.clone(), mcp::Mcp::new(db.clone(), vault.clone()));
+        Ok(Self { sessions, notices, board, triggers, history, roster, vault, files, mcp, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。

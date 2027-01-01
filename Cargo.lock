@@ -1936,6 +1936,7 @@ dependencies = [
  "fernet",
  "futures-util",
  "globset",
+ "hmac 0.12.1",
  "image",
  "ipnet",
  "jiff",

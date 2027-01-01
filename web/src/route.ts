@@ -1,11 +1,13 @@
 import { useSyncExternalStore } from 'react'
 import type { Target } from './api/types'
+import * as manage from './manage/place'
 
 export type Route =
   | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'notices' | 'history' | 'usage' | 'settings' }
   | { page: 'session' | 'trigger'; id: string }
   /** `sendBack`：一进来就写打回的理由 */
   | { page: 'issue'; id: number; sendBack?: true }
+  | { page: 'manage'; at: manage.Place }
 
 const PLAIN = {
   home: '/',
@@ -23,6 +25,7 @@ const PLAIN = {
 
 export function parse(path: string): Route {
   for (const page of Object.keys(PLAIN) as (keyof typeof PLAIN)[]) if (PLAIN[page] === path) return { page }
+  if (path.startsWith('/manage/')) return { page: 'manage', at: manage.parse(path.slice('/manage/'.length)) }
   const [, kind, id] = /^\/(s|triggers)\/([0-9a-f-]{36})$/.exec(path) ?? []
   if (id !== undefined) return { page: kind === 's' ? 'session' : 'trigger', id }
   const [, issue, sendBack] = /^\/issues\/(\d{1,15})(\/send-back)?$/.exec(path) ?? []
@@ -38,6 +41,8 @@ export function url(route: Route): string {
       return `/issues/${route.id}${route.sendBack === true ? '/send-back' : ''}`
     case 'trigger':
       return `/triggers/${route.id}`
+    case 'manage':
+      return `/manage/${manage.path(route.at)}`
     default:
       return PLAIN[route.page]
   }

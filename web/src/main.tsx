@@ -8,6 +8,8 @@ import { Todos } from './card'
 import { sync } from './device'
 import { useFeed } from './feed'
 import { HistoryPage } from './history'
+import { Manage } from './manage'
+import { Menu } from './manage/menu'
 import { New } from './new'
 import { Dot, isUnread, Notices, useSeen } from './notices'
 import { type Route, useRoute } from './route'
@@ -84,21 +86,10 @@ function Main({ signedOut }: { signedOut: () => void }) {
         <Tab to={{ page: 'issues' }} active={tab === 'board'}>
           看板
         </Tab>
-        <Tab to={{ page: 'triggers' }} active={tab === 'triggers'}>
-          触发器
-        </Tab>
+        <Menu active={MANAGED.has(tab)} />
         <Tab to={{ page: 'notices' }} active={tab === 'notices'}>
           通知
           {overview.badge > 0 && <span className="rounded-full bg-accent px-1.5 text-xs text-accent-foreground">{overview.badge > 99 ? '99+' : overview.badge}</span>}
-        </Tab>
-        <Tab to={{ page: 'history' }} active={tab === 'history'}>
-          历史
-        </Tab>
-        <Tab to={{ page: 'usage' }} active={tab === 'usage'}>
-          用量
-        </Tab>
-        <Tab to={{ page: 'settings' }} active={tab === 'settings'}>
-          设置
         </Tab>
       </nav>
       {tab === 'sessions' && (
@@ -114,11 +105,15 @@ function Main({ signedOut }: { signedOut: () => void }) {
       {tab === 'settings' && <Settings signedOut={signedOut} />}
       {tab === 'history' && <HistoryPage changes={changes} />}
       {tab === 'usage' && <Usage changes={changes} />}
+      {route.page === 'manage' && <Manage at={route.at} overview={overview} changes={changes} />}
     </div>
   )
 }
 
-const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' | 'history' | 'usage' | 'settings'> = {
+type TabName = 'sessions' | 'board' | 'triggers' | 'notices' | 'history' | 'usage' | 'settings' | 'manage'
+/** 从「管理」菜单里进的。 */
+const MANAGED = new Set<TabName>(['triggers', 'history', 'usage', 'settings', 'manage'])
+const TABS: Record<Route['page'], TabName> = {
   home: 'sessions',
   new: 'sessions',
   session: 'sessions',
@@ -133,6 +128,7 @@ const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' 
   settings: 'settings',
   history: 'history',
   usage: 'usage',
+  manage: 'manage',
 }
 
 function Tab({ to, active, children }: { to: Route; active: boolean; children: ReactNode }) {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{Client, Server, request, shell, until};
+use common::{Client, STUCK, Server, request, shell, until};
 use muliao_protocol::*;
 use muliao_server::execution::{Call, ClientId, Settled, SubmitError, WhyNot, WhyUnknown};
 
@@ -63,7 +63,7 @@ fn ended(settled: &Settled<ShellDone>) -> (ShellEnd, &str) {
 }
 
 fn read(path: &str) -> ReadFile {
-    ReadFile { path: path.into(), offset: 0, limit: Limit::MAX }
+    ReadFile { path: path.into(), within: None, offset: 0, limit: Limit::MAX }
 }
 
 fn create(path: &str, content: Vec<u8>) -> WriteFiles {
@@ -268,9 +268,8 @@ fn a_stuck_vault_does_not_block_the_client() {
     let w = World::new();
     let _client = w.client();
     let stuck = [(); 3].map(|()| w.server.submit_with(w.id, &w.work(), shell("touch never"), &["STUCK"]));
-    let begun = std::time::Instant::now();
     assert_eq!(ended(&w.server.wait(w.submit(shell("echo ok")))), (OK, "ok\n"));
-    assert!(begun.elapsed() < Duration::from_secs(9), "only one of them was waited for");
+    assert!(STUCK.load(Ordering::SeqCst) < stuck.len(), "it did not wait for them one by one");
     for call in stuck {
         w.server.block(w.server.execution.cancel(call.id())).unwrap();
         assert_eq!(w.server.wait(call), Settled::NotExecuted(WhyNot::Canceled));

@@ -229,7 +229,9 @@ fn only_those_allowed_see_it_and_it_outlives_its_owner_when_shared() {
     assert!(request.contains("MCP server shared") && !request.contains("MCP server private"), "{request}");
 
     let release = move |tx: &rusqlite::Transaction| {
-        mcp::release_agent(tx, owner, &muliao_server::agents::permissions_of_others(tx, owner)?)?;
+        let mut others = muliao_server::agents::permissions_of_all(tx)?;
+        others.retain(|p| p.agent() != owner);
+        mcp::release_agent(tx, owner, &others)?;
         mcp::all(tx)
     };
     let left = w.server.block(w.server.db.write(release)).unwrap();

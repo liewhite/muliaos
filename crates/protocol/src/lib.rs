@@ -1,6 +1,6 @@
 //! 服务端与客户端之间的执行协议。设计与不变量见 docs/rewrite.md「执行协议」。
 //!
-//! 客户端只提供几个原语（跑命令、读一段文件、按前提写一批文件、问一个 MCP 进程）；行号、唯一匹配、给模型看的格式都在服务端算，
+//! 客户端只提供几个原语（跑命令、读一段文件、按前提写一批文件、列一个目录、问一个 MCP 进程）；行号、唯一匹配、给模型看的格式都在服务端算，
 //! 所以工具怎么变，客户端一般不用升级。
 
 use std::collections::BTreeMap;
@@ -181,6 +181,7 @@ pub enum Operation {
     WriteFiles(WriteFiles),
     McpList(McpList),
     McpCall(McpCall),
+    ListDir(ListDir),
 }
 
 /// 做成了的结果，与 [`Operation`] 一一对应。
@@ -192,6 +193,8 @@ pub enum Done {
     WriteFiles,
     McpList(Vec<McpTool>),
     McpCall(McpSaid),
+    /// 没有这个目录就是 None
+    ListDir(Option<Listing>),
 }
 
 /// 哪一种操作。
@@ -203,6 +206,7 @@ pub enum Kind {
     WriteFiles,
     McpList,
     McpCall,
+    ListDir,
 }
 
 impl Operation {
@@ -213,6 +217,7 @@ impl Operation {
             Self::WriteFiles(_) => Kind::WriteFiles,
             Self::McpList(_) => Kind::McpList,
             Self::McpCall(_) => Kind::McpCall,
+            Self::ListDir(_) => Kind::ListDir,
         }
     }
 }
@@ -225,6 +230,7 @@ impl Done {
             Self::WriteFiles => Kind::WriteFiles,
             Self::McpList(_) => Kind::McpList,
             Self::McpCall(_) => Kind::McpCall,
+            Self::ListDir(_) => Kind::ListDir,
         }
     }
 }
@@ -271,6 +277,13 @@ impl Primitive for McpCall {
     }
 }
 
+impl Primitive for ListDir {
+    type Done = Option<Listing>;
+    fn done(done: Done) -> Option<Option<Listing>> {
+        if let Done::ListDir(listing) = done { Some(listing) } else { None }
+    }
+}
+
 impl From<Shell> for Operation {
     fn from(op: Shell) -> Self {
         Self::Shell(op)
@@ -301,6 +314,12 @@ impl From<McpCall> for Operation {
     }
 }
 
+impl From<ListDir> for Operation {
+    fn from(op: ListDir) -> Self {
+        Self::ListDir(op)
+    }
+}
+
 /// 在工作目录里跑一条命令。前台与后台对客户端没有区别：后台只是服务端不等它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shell {
@@ -328,9 +347,23 @@ pub enum Streams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFile {
     pub path: String,
+    /// 给了就只能读工作目录里这个目录之内的，`path` 相对它；符号链接走到底之后也要在里面。空的是工作目录自己
+    #[serde(default)]
+    pub within: Option<String>,
     pub offset: u64,
     pub limit: Limit,
 }
+
+/// 列一个目录，不往下走。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDir {
+    /// 同 [`ReadFile::within`]，一定要在里面
+    pub within: String,
+    pub path: String,
+}
+
+/// 一次最多列多少项：名字最长时编码后也远小于 [`MAX_MESSAGE`]。
+pub const MAX_LISTED: usize = 2000;
 
 /// 写一批文件：先核对全部前提，有一个不符就一个都不写。逐个替换，写到一半机器掉电时可能只写了前几个。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +480,34 @@ pub struct FileChunk {
     pub content: Bytes,
     /// 整个文件多大
     pub size: u64,
+}
+
+/// 一个目录里有什么：目录在前，各按名字。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub entries: Vec<DirEntry>,
+    /// 超过 [`MAX_LISTED`]，没列出来的有多少
+    pub omitted: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    /// Unix 毫秒；不知道就没有
+    pub modified: Option<i64>,
+}
+
+/// 符号链接算它指的那样东西。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntryKind {
+    Dir,
+    File {
+        size: u64,
+    },
+    /// 命名管道、断了的链接等
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,9 +703,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<ToClient>(&json).unwrap(), start);
         assert!(!format!("{start:?}").contains("hunter2"));
         let shell = ShellDone { end: ShellEnd::Exited { code: 1 }, output: Output::default(), errors: None };
+        let entry = DirEntry { name: "a".into(), kind: EntryKind::File { size: 1 }, modified: Some(1) };
         for outcome in [
             Outcome::Done(Done::Shell(shell)),
             Outcome::Done(Done::WriteFiles),
+            Outcome::Done(Done::ListDir(Some(Listing { entries: vec![entry], omitted: 1 }))),
+            Outcome::Done(Done::ListDir(None)),
             Outcome::Failed(Failure { effect: Effect::Wrote(vec!["a".into()]), message: "no".into() }),
             Outcome::Interrupted,
         ] {

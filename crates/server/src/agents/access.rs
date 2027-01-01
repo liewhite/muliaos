@@ -162,7 +162,33 @@ pub struct Rules {
 pub struct Permissions {
     pub(super) agent: AgentId,
     pub(super) admin: bool,
-    pub(super) rules: Vec<Rules>,
+    pub(super) rules: Vec<Layer>,
+}
+
+/// 一组规则和它的来处。
+#[derive(Debug, Clone)]
+pub struct Layer {
+    /// 哪个角色的；没有就是 agent 自己额外的
+    pub role: Option<String>,
+    pub rules: Rules,
+}
+
+/// 是哪条规则说的。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cause<'a> {
+    /// 同 [`Layer::role`]
+    pub role: Option<&'a str>,
+    pub rule: &'a Rule,
+}
+
+/// 能不能，凭什么。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict<'a> {
+    Granted(Grant<'a>),
+    /// 有规则禁止它
+    Denied(Cause<'a>),
+    /// 没有谁给过
+    Nothing,
 }
 
 impl Permissions {
@@ -171,48 +197,54 @@ impl Permissions {
     }
 
     pub fn may(&self, action: Action, item: &Item) -> bool {
-        self.grant(action, item).is_some()
+        matches!(self.judge(action, item), Verdict::Granted(_))
     }
 
-    /// 凭什么可以；不可以就是 None。
-    pub fn grant(&self, action: Action, item: &Item) -> Option<Grant> {
-        let any = |pick: fn(&Rules) -> &Vec<Rule>| self.rules.iter().flat_map(pick).any(|r| r.matches(action, item));
+    pub fn judge(&self, action: Action, item: &Item) -> Verdict<'_> {
+        let find = |pick: fn(&Rules) -> &Vec<Rule>| {
+            self.rules.iter().find_map(|Layer { role, rules }| {
+                let rule = pick(rules).iter().find(|r| r.matches(action, item))?;
+                Some(Cause { role: role.as_deref(), rule })
+            })
+        };
         let everyone = match *item {
             // 这两种不受禁止规则影响
-            Item::Asset { owner, .. } if owner == Some(self.agent) => return Some(Grant::Owner),
+            Item::Asset { owner, .. } if owner == Some(self.agent) => return Verdict::Granted(Grant::Owner),
             Item::Asset { kind: Kind::Memory, name, .. } if name == GLOBAL_MEMORY && action == Action::Use => {
-                return Some(Grant::Everyone);
+                return Verdict::Granted(Grant::Everyone);
             }
             Item::Asset { .. } => false,
             Item::Tool { admin, .. } => !admin && action == Action::Use,
         };
-        if any(|r| &r.deny) {
-            None
-        } else if any(|r| &r.allow) {
-            Some(Grant::Rule)
+        if let Some(cause) = find(|r| &r.deny) {
+            Verdict::Denied(cause)
+        } else if let Some(cause) = find(|r| &r.allow) {
+            Verdict::Granted(Grant::Rule(cause))
         } else if everyone {
-            Some(Grant::Everyone)
+            Verdict::Granted(Grant::Everyone)
+        } else if self.admin {
+            Verdict::Granted(Grant::Admin)
         } else {
-            self.admin.then_some(Grant::Admin)
+            Verdict::Nothing
         }
     }
 }
 
 /// 凭什么可以用或改。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Grant {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Grant<'a> {
     Owner,
     /// 人人都可以
     Everyone,
     /// 有规则说到它
-    Rule,
+    Rule(Cause<'a>),
     /// 只因为是 admin
     Admin,
 }
 
 /// 有没有人是专门给了权限才用它的。admin 什么都能用，不算。
 pub fn in_use(by: &[Permissions], asset: &Asset) -> bool {
-    by.iter().any(|p| p.grant(Action::Use, &asset.item()) == Some(Grant::Rule))
+    by.iter().any(|p| matches!(p.judge(Action::Use, &asset.item()), Verdict::Granted(Grant::Rule(_))))
 }
 
 #[cfg(test)]
@@ -232,7 +264,7 @@ mod tests {
     fn deny_wins_except_over_ownership() {
         let agent = AgentId::new();
         let may = |rules: Rules, admin, action, item: Item| {
-            Permissions { agent, admin, rules: vec![Rules::default(), rules] }.may(action, &item)
+            Permissions { agent, admin, rules: vec![Layer { role: None, rules }] }.may(action, &item)
         };
         let none = || rules(&[], &[]);
         assert!(!may(none(), false, Action::Use, skill("a", None)));
@@ -249,6 +281,21 @@ mod tests {
             may(none(), true, Action::Use, tool(true))
                 && !may(rules(&[], &["use:tool:t"]), false, Action::Use, tool(false))
         );
+    }
+
+    #[test]
+    fn a_verdict_names_the_rule_and_its_role() {
+        let layer = |role: Option<&str>, rules| Layer { role: role.map(Into::into), rules };
+        let layers = [layer(Some("ops"), rules(&["use:skill:a*"], &[])), layer(None, rules(&[], &["*:skill:ab"]))];
+        let who = Permissions { agent: AgentId::new(), admin: false, rules: layers.into() };
+        let told = |name| match who.judge(Action::Use, &skill(name, None)) {
+            Verdict::Granted(Grant::Rule(Cause { role, rule })) => (true, role, rule.text()),
+            Verdict::Denied(Cause { role, rule }) => (false, role, rule.text()),
+            other @ (Verdict::Granted(_) | Verdict::Nothing) => panic!("{other:?}"),
+        };
+        assert_eq!(told("aa"), (true, Some("ops"), "use:skill:a*"));
+        assert_eq!(told("ab"), (false, None, "*:skill:ab"));
+        assert_eq!(who.judge(Action::Write, &skill("aa", None)), Verdict::Nothing);
     }
 
     #[test]

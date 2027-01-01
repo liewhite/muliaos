@@ -1,8 +1,18 @@
 import type {
+  Access,
+  AccessDraft,
+  AgentAction,
+  AgentChoices,
+  AgentDetail,
+  AgentSites,
+  AgentSummary,
   AnswerCard,
+  ClientMachine,
+  ClientToken,
   Created,
-  File as Stored,
   Device,
+  File as Stored,
+  Folder,
   FoundSessions,
   Histories,
   IssueAction,
@@ -14,15 +24,28 @@ import type {
   McpServer,
   McpTry,
   Models,
+  NewAgent,
+  NewClient,
   NewIssue,
   NewMcpServer,
+  NewRole,
+  NewSecret,
   NewSession,
   NewTrigger,
   Notice,
   Overview,
   PushKey,
   ReadNotices,
+  ResourceAction,
+  Resources,
+  ResourceText,
+  RoleAction,
+  RoleDetail,
   Say,
+  SecretAction,
+  SiteLink,
+  SiteShare,
+  SkillDetail,
   Speech,
   Trigger,
   TriggerAction,
@@ -46,8 +69,11 @@ export class Unable extends Error {}
 /** 给人看的原因。 */
 export const reason = (e: unknown) => (e instanceof ApiError || e instanceof Unable ? e.message : '连不上服务端')
 
+/** Blob 自己带着 content-type。 */
 function ask(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<Response> {
-  return body === undefined ? request(path, { method }) : request(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  if (body === undefined) return request(path, { method })
+  if (body instanceof Blob) return request(path, { method, body })
+  return request(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 }
 
 const request = async (path: string, init: RequestInit) => checked(await fetch(`/api/${path}`, init))
@@ -109,7 +135,55 @@ export const createMcp = (body: NewMcpServer) => ask('POST', 'mcp', body)
 export const actOnMcp = (name: string, action: McpAction) => ask('POST', `mcp/${name}`, action)
 export const tryMcp = (name: string, body: McpTry) => json<McpFound>(ask('POST', `mcp/${name}/try`, body))
 export const voice = () => json<Voice>(ask('GET', 'transcribe'))
-/** 录音自己带着 content-type。 */
-export const transcribe = (audio: Blob) => json<Speech>(request('transcribe', { method: 'POST', body: audio }))
+export const transcribe = (audio: Blob) => json<Speech>(ask('POST', 'transcribe', audio))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)
+
+// ---- 管理 ----
+
+const q = encodeURIComponent
+export const agents = () => json<AgentSummary[]>(ask('GET', 'agents'))
+export const agent = (id: string) => json<AgentDetail>(ask('GET', `agents/${q(id)}`))
+export const agentChoices = () => json<AgentChoices>(ask('GET', 'agents/choices'))
+export const previewAgent = (draft: AccessDraft) => json<Access>(ask('POST', 'agents/preview', draft))
+export const createAgent = (body: NewAgent) => json<Created>(ask('POST', 'agents', body))
+export const actOnAgent = (id: string, action: AgentAction) => ask('POST', `agents/${q(id)}`, action)
+export const roles = () => json<RoleDetail[]>(ask('GET', 'roles'))
+export const previewRole = (draft: NewRole) => json<Access>(ask('POST', 'roles/preview', draft))
+export const createRole = (body: NewRole) => ask('POST', 'roles', body)
+export const actOnRole = (name: string, action: RoleAction) => ask('POST', `roles/${q(name)}`, action)
+export const resources = () => json<Resources>(ask('GET', 'resources'))
+export const resource = (at: string) => json<ResourceText>(ask('GET', `resource?at=${q(at)}`))
+export const actOnResource = (action: ResourceAction) => ask('POST', 'resource', action)
+export const uploadResource = (at: string, file: File, version: string | null) =>
+  ask('POST', `resource/upload?at=${q(at)}${version === null ? '' : `&version=${version}`}`, file)
+/** 原样的内容，不安全的只给下载。 */
+export const rawResource = (at: string) => `/api/resource/raw?at=${q(at)}`
+export const skill = (name: string) => json<SkillDetail>(ask('GET', `skills/${q(name)}`))
+export const createSecret = (body: NewSecret) => ask('POST', 'secrets', body)
+export const actOnSecret = (name: string, action: SecretAction) => ask('POST', `secrets/${q(name)}`, action)
+export const folder = (agent: string, path: string) => json<Folder>(ask('GET', `agents/${q(agent)}/files?path=${q(path)}`))
+export const rawFile = (agent: string, path: string, download = false) => `/api/agents/${q(agent)}/file?path=${q(path)}${download ? '&download=true' : ''}`
+export const sites = () => json<AgentSites[]>(ask('GET', 'sites'))
+export const siteLink = (body: SiteShare) => json<SiteLink>(ask('POST', 'sites/link', body))
+export const clients = () => json<ClientMachine[]>(ask('GET', 'clients'))
+export const createClient = (body: NewClient) => json<ClientToken>(ask('POST', 'clients', body))
+export const removeClient = (id: string) => ask('POST', `clients/${q(id)}/remove`)
+
+const PEEK = 256 << 10
+
+/** 取一个文件的开头当文字看；不是文字就是 null。`more`：后面还有。 */
+export async function peek(url: string): Promise<{ text: string | null; more: boolean }> {
+  const response = await fetch(url, { headers: { range: `bytes=0-${PEEK - 1}` } })
+  if (response.status === 416) return { text: '', more: false } // 空文件
+  await checked(response)
+  const bytes = await response.arrayBuffer()
+  const total = Number(response.headers.get('content-range')?.split('/')[1] ?? bytes.byteLength)
+  try {
+    // 末尾可能正好切在一个字中间
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true })
+    return { text: text.includes('\0') ? null : text, more: total > bytes.byteLength }
+  } catch {
+    return { text: null, more: false }
+  }
+}
