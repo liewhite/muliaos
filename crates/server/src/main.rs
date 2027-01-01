@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use muliao_server::execution::{self, Execution};
 use muliao_server::roster::NewAgent;
+use muliao_server::sessions::Mail;
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
 use muliao_server::{Config, DataLock, Platform, agents, db::Db, import};
@@ -15,6 +16,7 @@ const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 2
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
+       muliao-server session add <config.toml> <agent> <text>   the agent starts on it when the server next starts
        muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin
        muliao-server import <config.toml> <old home> --client <client id> [--provider <old>=<new>]...   moves the old system's data into an empty data_dir
        muliao-server import --check <config.toml>             checks the moved data, sends nothing";
@@ -59,6 +61,18 @@ async fn main() -> Result<()> {
             let new = roster.vet(new).await?;
             let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
             println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
+            Ok(())
+        }
+        ["session", "add", config, agent, text] => {
+            let config = load(config)?;
+            let (db, _lock) = open(&config)?;
+            let files = config.open_files()?;
+            let vault = Vault::open(db.clone(), config.vault.clone()).await?;
+            let Platform { sessions, .. } = Platform::new(&db, &vault, files, &config)?;
+            let (agent, mail) = (agent.to_string(), Mail::other("命令行", *text));
+            // 唤醒只在这个进程里有用，不要
+            let id = db.write(move |tx| Ok(sessions.open(tx, agents::named(tx, &agent)?.id, None, mail)?.0)).await?;
+            println!("session {id}");
             Ok(())
         }
         ["secret", "set", config, name, usage, description] => {
