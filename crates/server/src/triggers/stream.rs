@@ -13,7 +13,7 @@ use tokio::time::{Instant, sleep};
 
 use super::runner::Next;
 use super::{How, Trigger, TriggerId, Triggers, Way, blocked, store};
-use crate::agents::Workspace;
+use crate::agents::{AgentId, Workspace};
 use crate::db::After;
 use crate::execution::{self, Call, ClientId, Execution, Settled, SubmitError, WhyUnknown};
 use crate::refused;
@@ -272,6 +272,24 @@ impl Triggers {
         let pause = Duration::from_secs(1) * 2u32.saturating_pow(watch.failures.saturating_sub(1));
         watch.rest_until = Instant::now() + pause.min(LONGEST_PAUSE);
         Ok(Next::Go)
+    }
+
+    /// agent 要换工作目录了，还没换：常驻命令和它的文件在原来的地方收好，启用着的到了新地方重新起。
+    /// 已经读到的事件照样触发。
+    pub fn relocate(&self, tx: &Transaction, agent: AgentId) -> Result<After> {
+        let relocate = |mut trigger: Trigger| {
+            let pending = std::mem::take(&mut trigger.stream.pending);
+            let ended = trigger.stream.end(tx, self.execution())?;
+            let swept = self.sweep(tx, &trigger)?;
+            trigger.stream = Progress { pending, ..Progress::default() };
+            // 换一个任务照看：现在的这个可能正读着原来的输出
+            trigger.revision += 1;
+            store::save(tx, &trigger)?;
+            Ok(ended.and(swept))
+        };
+        let streams = store::of_agent(tx, agent)?.into_iter();
+        let streams = streams.filter(|t| matches!(t.how, How::Stream { .. }) || t.stream != Progress::default());
+        Ok(streams.map(relocate).collect::<Result<After>>()?.and(self.wake()))
     }
 
     /// 删掉触发器之后，它在客户端上的文件也删掉。没删成不要紧：只是占一点地方。

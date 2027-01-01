@@ -280,6 +280,33 @@ fn unreadable_output_is_not_skipped() {
     until("its files are gone", || files(&w).is_empty());
 }
 
+/// 换了工作目录，常驻命令跟着换过去：原来的结束，在新地方重新起，接着收事件。
+#[test]
+fn a_stream_follows_its_agent_to_another_directory() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let id = w.arm("流", stream("echo 第一; pwd > on; until [ -e go ]; do sleep 0.05; done; echo 第二; sleep 1000"));
+    until("the first arrives", || w.opened().len() == 1);
+    until("everything is done", || {
+        let session = w.trigger(id).last_session;
+        session.is_some_and(|s| w.see(s).state == muliao_server::sessions::State::Idle)
+    });
+    let old = files(&w);
+
+    let (roster, agent) = (w.server.platform.roster.clone(), w.agent);
+    let elsewhere = w.dir.path().join("elsewhere");
+    let patch =
+        muliao_server::roster::Patch { workspace: Some(elsewhere.to_str().unwrap().into()), ..Default::default() };
+    let patch = w.server.block(roster.vet(patch)).unwrap();
+    let moved = w.server.db.write_after(move |tx| roster.update(tx, agent, patch));
+    w.server.block(moved).unwrap();
+
+    until("it runs in the new place", || elsewhere.join("on").exists());
+    fs::write(elsewhere.join("go"), "").unwrap();
+    until("its events arrive", || w.opened().iter().any(|m| m.contains("第二")));
+    until("only the new command is left", || w.server.executions() == 1);
+    assert!(files(&w).iter().all(|(path, _)| path.contains("stderr") || !old.iter().any(|(p, _)| p == path)));
+}
+
 #[test]
 fn a_removed_client_is_a_fault() {
     let w = World::new(|_, _| Answer::Say("好"));

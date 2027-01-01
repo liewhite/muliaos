@@ -434,6 +434,10 @@ roles: Array<string>,
  */
 allow: Array<string>, deny: Array<string>, 
 /**
+ * 配置是哪一版，改的时候带上
+ */
+version: string, 
+/**
  * 最终能用什么
  */
 access: Access, };
@@ -488,7 +492,11 @@ export type AccessDraft = {
  * 改哪个 agent；新建的没有
  */
 agent: string | null, roles: Array<string>, allow: Array<string>, deny: Array<string>, };
-export type AgentAction = { "kind": "edit" } & AgentEdit | { "kind": "archive", archived: boolean, } | { "kind": "default", default: boolean, } | { "kind": "delete" };
+export type AgentAction = { "kind": "edit", 
+/**
+ * 看着哪一版改的
+ */
+version: string, change: AgentEdit, } | { "kind": "archive", archived: boolean, } | { "kind": "default", default: boolean, } | { "kind": "delete" };
 export type AgentEdit = { name?: string, description?: string, 
 /**
  * `<服务商>:<模型>`；空的表示用默认模型
@@ -508,6 +516,10 @@ client?: string, workspace?: string,
 roles?: Array<string>, allow?: Array<string>, deny?: Array<string>, };
 export type RoleDetail = { name: string, description: string, allow: Array<string>, deny: Array<string>, 
 /**
+ * 是哪一版，改的时候带上
+ */
+version: string, 
+/**
  * 内置的不能删
  */
 builtin: boolean, 
@@ -520,7 +532,11 @@ users: Array<Who>,
  */
 access: Access, };
 export type NewRole = { name: string, description: string, allow: Array<string>, deny: Array<string>, };
-export type RoleAction = { "kind": "edit" } & RoleEdit | { "kind": "delete" };
+export type RoleAction = { "kind": "edit", 
+/**
+ * 看着哪一版改的
+ */
+version: string, change: RoleEdit, } | { "kind": "delete" };
 export type RoleEdit = { description?: string, allow?: Array<string>, deny?: Array<string>, };
 export type Resources = { 
 /**
