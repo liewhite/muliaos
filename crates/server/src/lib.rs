@@ -11,6 +11,7 @@ pub mod roster;
 pub mod sessions;
 mod text;
 pub mod tools;
+pub mod transcribe;
 pub mod triggers;
 pub mod vault;
 pub mod web;
@@ -40,6 +41,8 @@ pub struct Config {
     pub sessions: sessions::Settings,
     /// 有它才有网页搜索和抓取
     pub web_tools: Option<web_tools::Settings>,
+    /// 有它才有语音输入
+    pub transcription: Option<transcribe::Settings>,
     /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
     #[serde(default)]
     pub timezone: Timezone,

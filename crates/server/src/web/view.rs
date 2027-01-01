@@ -276,7 +276,7 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{issues::*, models::*, triggers::*};
+    use super::super::{issues::*, models::*, transcribe::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
@@ -333,6 +333,8 @@ mod tests {
             TriggerDone,
             Models,
             ModelProvider,
+            Voice,
+            Speech,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

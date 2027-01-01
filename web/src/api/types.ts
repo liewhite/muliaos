@@ -209,3 +209,5 @@ models: Array<string>,
  * 为什么查不到它的列表；这时名字写什么都收
  */
 error: string | null, };
+export type Voice = { available: boolean, };
+export type Speech = { text: string, };

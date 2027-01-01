@@ -49,6 +49,7 @@ impl FakeModel {
         let router = Router::new()
             .route("/v1/messages", post(handle))
             .route("/web/v1/tools/{what}", post(web_service))
+            .route("/voice/services/aigc/multimodal-generation/generation", post(voice_service))
             .route("/v1/models", get(async || Json(json!({ "data": [{ "id": "model" }, { "id": "model-2" }] }))))
             .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -83,6 +84,17 @@ async fn web_service(Path(what): Path<String>, headers: HeaderMap, Json(body): J
         true => Json(json!({ "title": "好网页", "content": "正文" })).into_response(),
         false => (StatusCode::NOT_FOUND, Json(json!({ "error": { "message": "抓不到" } }))).into_response(),
     }
+}
+
+/// 转写服务：说收到了什么。
+async fn voice_service(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    assert_eq!(headers["authorization"], "Bearer voice key");
+    let data = body["input"]["messages"][0]["content"][0]["input_audio"]["data"].as_str().unwrap();
+    if data.ends_with(",QkFE") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "message": "bad audio" }))).into_response();
+    }
+    let text = format!(" {} {} {}字节\n", body["model"], body["parameters"], data.len());
+    Json(json!({ "output": { "text": text } })).into_response()
 }
 
 fn respond(n: usize, answer: Answer) -> Response {

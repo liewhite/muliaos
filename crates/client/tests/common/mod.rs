@@ -99,7 +99,7 @@ impl Server {
             let mut platform =
                 Platform::new(&db, &vault, config.models, config.sessions, config.timezone, config.web_tools).unwrap();
             platform.start(&execution).await.unwrap();
-            let web = Web::new(db.clone(), &platform, config.web).unwrap();
+            let web = Web::new(db.clone(), &platform, config.web, config.transcription).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             tokio::spawn(axum_serve(listener, execution.clone(), web));
             (db, execution, vault, platform)
@@ -206,6 +206,12 @@ fn config(data: &Path, listen: SocketAddr, models: SocketAddr) -> Config {
         [web_tools]
         api_key = "web key"
         base_url = "http://{models}/web"
+        [transcription]
+        api_key = "voice key"
+        model = "listens"
+        base_url = "http://{models}/voice"
+        max_bytes = 2000000
+        language_hints = ["zh"]
         "#,
         data.display()
     );

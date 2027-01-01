@@ -104,7 +104,16 @@ fn nothing_is_given_away_without_a_login() {
     let w = World::new(|_, _| Answer::Say("好"));
     let id = w.open("秘密");
     let stranger = Page { w: &w, http: Http::new(), cookie: "muliao_login=guess".into() };
-    let paths = ["overview", "events", "issues", "issues/1", "triggers", "models", &format!("events?session={id}")];
+    let paths = [
+        "overview",
+        "events",
+        "issues",
+        "issues/1",
+        "triggers",
+        "models",
+        "transcribe",
+        &format!("events?session={id}"),
+    ];
     for path in paths {
         assert_eq!(stranger.status(Method::GET, path, None), 401, "{path}");
     }
@@ -331,4 +340,34 @@ fn a_session_can_use_another_model_that_exists() {
     let asked = w.model.requests();
     assert_eq!(asked.len(), 1, "the refused one never started");
     assert_eq!(asked[0]["model"], "model-2");
+}
+
+#[test]
+fn speech_becomes_text() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    assert_eq!(page.get("transcribe"), json!({ "available": true }));
+    let say = |audio: Vec<u8>, kind: &str| {
+        let url = format!("http://{}/api/transcribe", w.server.address);
+        let request = page.http.post(url).header(COOKIE, &page.cookie).header("content-type", kind).body(audio);
+        let response = w.server.block(request.send()).unwrap();
+        (response.status().as_u16(), w.server.block(response.json::<Value>()).unwrap())
+    };
+    // 比普通消息的上限大
+    let (status, said) = say(vec![1; 1_500_000], "audio/webm;codecs=opus");
+    assert_eq!((status, said["text"].as_str().unwrap()), (200, heard(1_500_000).as_str()));
+    for (audio, kind, why) in [
+        (b"x".to_vec(), "text/plain", "不认识"),
+        (vec![], "audio/mp4", "空的"),
+        (b"BAD".to_vec(), "audio/mp4", "bad audio"),
+    ] {
+        let (status, refused) = say(audio, kind);
+        assert!(status == 400 && refused["error"].as_str().unwrap().contains(why), "{refused}");
+    }
+    assert_eq!(say(vec![1; 2_000_001], "audio/webm").0, 413);
+}
+
+fn heard(bytes: usize) -> String {
+    let data = "data:audio/webm;base64,".len() + bytes.div_ceil(3) * 4;
+    format!(r#""listens" {{"format":"webm","language_hints":["zh"]}} {data}字节"#)
 }

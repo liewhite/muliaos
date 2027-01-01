@@ -10,9 +10,11 @@ import type {
   NewTrigger,
   Overview,
   Say,
+  Speech,
   Trigger,
   TriggerAction,
   TriggerDone,
+  Voice,
 } from './types'
 
 export class ApiError extends Error {
@@ -27,12 +29,12 @@ export class ApiError extends Error {
 /** 给人看的原因。 */
 export const reason = (e: unknown) => (e instanceof ApiError ? e.message : '连不上服务端')
 
-async function ask(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
-  const response = await fetch(`/api/${path}`, {
-    method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? null : JSON.stringify(body),
-  })
+function ask(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+  return body === undefined ? request(path, { method }) : request(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+}
+
+async function request(path: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(`/api/${path}`, init)
   if (response.ok) return response
   const text = await response.text()
   throw new ApiError(response.status, errorIn(text) ?? `请求失败（${response.status}）`)
@@ -66,5 +68,8 @@ export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
 export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
 export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
 export const models = () => json<Models>(ask('GET', 'models'))
+export const voice = () => json<Voice>(ask('GET', 'transcribe'))
+/** 录音自己带着 content-type。 */
+export const transcribe = (audio: Blob) => json<Speech>(request('transcribe', { method: 'POST', body: audio }))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)
