@@ -1,6 +1,7 @@
 //! 读一段文件、按前提写一批文件、列目录。都是阻塞的。
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -25,15 +26,17 @@ pub fn resolve(cwd: &Path, home: &Path, path: &str) -> PathBuf {
 }
 
 /// `cwd` 里的 `within` 里的 `path` 真正在哪里；走到底之后不在里面就是错误，没有这样东西是 None。
+/// `within` 的每一级都要在上一级里面：`site/a` 不能是指到 `site` 外面的链接，即使还在 `cwd` 里。
 fn confine(cwd: &Path, within: &str, path: &str) -> Result<Option<PathBuf>> {
     let mut base = fs::canonicalize(cwd).with_context(|| cwd.display().to_string())?;
-    for part in [within, path] {
+    let levels = Path::new(within).components().map(|level| level.as_os_str());
+    for part in levels.chain([OsStr::new(path)]) {
         let real = match fs::canonicalize(base.join(part)) {
             Ok(real) => real,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
-            Err(e) => return Err(e).with_context(|| part.to_string()),
+            Err(e) => return Err(e).with_context(|| part.display().to_string()),
         };
-        ensure!(real.starts_with(&base), "{part} leads outside the directory");
+        ensure!(real.starts_with(&base), "{} leads outside the directory", part.display());
         base = real;
     }
     Ok(Some(base))
@@ -308,6 +311,8 @@ mod tests {
             fs::write(dir.path().join(file), "text").unwrap();
         }
         symlink(dir.path(), cwd.join("site/out")).unwrap();
+        symlink("..", cwd.join("site/work")).unwrap();
+        symlink("a", cwd.join("site/alias")).unwrap();
         symlink("../../private", cwd.join("site/a/up")).unwrap();
         symlink("index.html", cwd.join("site/a/same")).unwrap();
         symlink("nowhere", cwd.join("site/a/broken")).unwrap();
@@ -316,12 +321,13 @@ mod tests {
             let within = Some(within.to_string());
             super::read(&cwd, dir.path(), &ReadFile { path: path.into(), within, offset: 0, limit: Limit::MAX })
         };
-        assert!(read("", "private").is_ok() && read("site/a", "same").is_ok() && read("", "site/a/up").is_ok());
+        assert!(read("", "private").is_ok() && read("site/alias", "same").is_ok() && read("", "site/a/up").is_ok());
         let absolute = cwd.join("private");
         for (within, path) in [
             ("", "../secret"),
             ("..", "secret"),
             ("site/out", "secret"),
+            ("site/work", "private"),
             ("site/a", "up"),
             ("site/a", "../../private"),
             ("site/a", absolute.to_str().unwrap()),

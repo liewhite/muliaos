@@ -52,9 +52,11 @@ web-push-native = { version = "0.6.0", default-features = false }
 regex = "1.13.2"
 dom_smoothie = "0.20.0"
 encoding_rs = "0.8.44"
+html5ever = "0.40.1" # dom_smoothie 用的这一版
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

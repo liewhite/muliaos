@@ -580,7 +580,10 @@ impl Sessions {
         // 先于交结果：它们要看得出还有谁在等
         let watchers: After = self.engine().watchers.iter().map(|w| w.ended(tx, id, &end)).collect::<Result<_>>()?;
         let told = self.answer_waiters(tx, id, &output)?;
-        store::set_awaited(tx, id, false)?;
+        // 失败了还没答上，用户接着等：重试做成了要告诉他
+        if end == Ended::Finished {
+            store::set_awaited(tx, id, false)?;
+        }
         Ok(watchers.and(told))
     }
 

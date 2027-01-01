@@ -25,11 +25,17 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(30);
 /// 这么久没人用就断开。
 const IDLE: Duration = Duration::from_secs(30 * 60);
-/// 全部工具的说明和参数合起来最多多少字节：每次请求模型都要带着。
+/// 全部工具的名字、说明和参数合起来最多多少字节：每次请求模型都要带着。
 const MAX_TOOLS: usize = 1 << 20;
+/// 最多多少个工具。
+const MAX_COUNT: usize = 1000;
+/// 一次答复最多几段：再短的段，编码后也要占地方。
+const MAX_PARTS: usize = 200;
 /// 一次答复里的文字、图片最多多少字节。
 const MAX_TEXT: usize = 100_000;
 const MAX_IMAGES: usize = 2 << 20;
+/// 图片的类型最长多少，更长的不是类型。
+const MAX_MEDIA: usize = 100;
 
 /// 一个连着的 server。
 pub struct Session {
@@ -148,8 +154,8 @@ impl Pool {
             // server 自己说的，连接还好着
             Ok(Err(ServiceError::McpError(e))) => {
                 using.good = true;
-                let text = secrets.mask(&chain(&e));
-                return Ok(McpSaid { parts: vec![McpPart::Text { text }], is_error: true });
+                let text = ContentBlock::text(chain(&e));
+                return Ok(said(CallToolResult::error(vec![text]), secrets));
             }
             Ok(Err(e)) => chain(&e),
             Err(_) => format!("{} 秒没有做完，不再等它", patience.as_secs()),
@@ -204,6 +210,9 @@ pub fn chain(e: &(dyn Error + 'static)) -> String {
 }
 
 fn tools_of(tools: Vec<rmcp::model::Tool>, secrets: &Secrets) -> Result<Vec<McpTool>, String> {
+    if tools.len() > MAX_COUNT {
+        return Err(format!("工具太多了（{} 个，最多 {MAX_COUNT}）", tools.len()));
+    }
     let tool = |t: rmcp::model::Tool| {
         let parameters = secrets.mask(&Value::Object((*t.input_schema).clone()).to_string());
         Ok(McpTool {
@@ -214,21 +223,22 @@ fn tools_of(tools: Vec<rmcp::model::Tool>, secrets: &Secrets) -> Result<Vec<McpT
         })
     };
     let tools = tools.into_iter().map(tool).collect::<Result<Vec<_>, String>>()?;
-    let size: usize = tools.iter().map(|t| t.description.len() + t.parameters.to_string().len()).sum();
+    let size: usize = tools.iter().map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len()).sum();
     if size > MAX_TOOLS {
-        Err(format!("工具的说明太长了（{size} 字节，最多 {MAX_TOOLS}）"))
+        Err(format!("工具的名字和说明太长了（{size} 字节，最多 {MAX_TOOLS}）"))
     } else {
         Ok(tools)
     }
 }
 
-/// 展示不了的换成一句说明，太长的截短。
+/// 展示不了的换成一句说明，太长的截短，太多的合成一句。
 fn said(result: CallToolResult, secrets: &Secrets) -> McpSaid {
     let text = |text: String| McpPart::Text { text };
-    let is_empty = result.content.is_empty();
+    let (is_empty, more) = (result.content.is_empty(), result.content.len().saturating_sub(MAX_PARTS));
     let mut parts: Vec<McpPart> = result
         .content
         .into_iter()
+        .take(MAX_PARTS)
         .map(|block| match block {
             ContentBlock::Text(t) => text(t.text),
             ContentBlock::Image(i) => image(&i.data, i.mime_type),
@@ -257,12 +267,16 @@ fn said(result: CallToolResult, secrets: &Secrets) -> McpSaid {
                 }
                 room = room.saturating_sub(text.len());
             }
+            McpPart::Image { media, .. } if media.len() > MAX_MEDIA => {
+                *part = text("[图片的类型不对，没有给出]".into())
+            }
             McpPart::Image { media, data: Bytes(data) } => match images.checked_sub(data.len()) {
                 Some(left) => images = left,
                 None => *part = text(format!("[图片（{media}，{} 字节）太大了没有给出]", data.len())),
             },
         }
     }
+    parts.extend((more > 0).then(|| text(format!("[后面还有 {more} 段，太多了没有给出]"))));
     McpSaid { parts, is_error: result.is_error.unwrap_or(false) }
 }
 
@@ -308,4 +322,41 @@ pub fn fill(text: &str, secrets: &Secrets) -> Result<String, String> {
         },
     };
     split(text)?.into_iter().map(value).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use muliao_protocol::MAX_MESSAGE;
+
+    use super::*;
+
+    fn size(value: &McpSaid) -> usize {
+        serde_json::to_string(value).unwrap().len()
+    }
+
+    #[test]
+    fn many_small_parts_become_one_note() {
+        let many = |block: ContentBlock| said(CallToolResult::success(vec![block; 300_000]), &Secrets::default());
+        let empty = many(ContentBlock::text(""));
+        assert_eq!(empty.parts.len(), MAX_PARTS + 1);
+        let Some(McpPart::Text { text }) = empty.parts.last() else { panic!("a note comes last") };
+        assert!(text.contains("299800 段"), "{text}");
+        // 最占地方的：都要转义
+        for block in [ContentBlock::text("\u{1}".repeat(1000)), ContentBlock::image("AAAA", "x".repeat(1000))] {
+            assert!(size(&many(block)) < MAX_MESSAGE / 4);
+        }
+        let few = said(CallToolResult::success(vec![ContentBlock::text("好")]), &Secrets::default());
+        assert_eq!(few.parts, [McpPart::Text { text: "好".into() }]);
+    }
+
+    #[test]
+    fn a_list_is_bounded_by_names_and_number_too() {
+        let tools = |count: usize, name: usize| {
+            let tool = |_| rmcp::model::Tool::new("a".repeat(name), "", Map::new());
+            tools_of((0..count).map(tool).collect(), &Secrets::default())
+        };
+        assert_eq!(tools(MAX_COUNT, 10).unwrap().len(), MAX_COUNT);
+        assert!(tools(MAX_COUNT + 1, 10).unwrap_err().contains("太多"));
+        assert!(tools(2, MAX_TOOLS).unwrap_err().contains("太长"));
+    }
 }

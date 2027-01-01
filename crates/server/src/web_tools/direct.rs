@@ -8,7 +8,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
-use dom_smoothie::{Config, Readability, TextMode};
 use encoding_rs::{Encoding, UTF_8};
 use futures_util::StreamExt;
 use ipnet::{IpNet, Ipv6Net};
@@ -17,6 +16,7 @@ use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::{Url, redirect};
 
 use super::Page;
+use super::article::Reader;
 
 /// 从连接到读完。
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,6 +31,7 @@ type Policy = fn(IpAddr) -> bool;
 pub struct Direct {
     http: reqwest::Client,
     allowed: Policy,
+    reader: Reader,
 }
 
 struct Resolver(Policy);
@@ -93,7 +94,7 @@ impl Direct {
             // 不带它有的网站直接拒绝
             .user_agent("Mozilla/5.0 (compatible; web-fetch)")
             .build()?;
-        Ok(Self { http, allowed })
+        Ok(Self { http, allowed, reader: Reader::new() })
     }
 
     /// 没拿到就说为什么。
@@ -108,9 +109,7 @@ impl Direct {
         if !is_html(&media) {
             return Ok(Page { title: String::new(), content: text, note });
         }
-        // 解析大页面要一会儿，不占着别的任务
-        let read = tokio::task::spawn_blocking(move || article(&text, &url)).await;
-        let (title, content) = read.map_err(|_| "解析 HTML 时出错".to_string())??;
+        let (title, content) = self.reader.read(text, url).await?;
         Ok(Page { title, content, note })
     }
 
@@ -185,18 +184,6 @@ fn encoding(kind: &str, body: &[u8]) -> &'static Encoding {
     };
     let start = String::from_utf8_lossy(&body[..body.len().min(1024)]);
     named(kind).or_else(|| named(&start)).unwrap_or(UTF_8)
-}
-
-/// 网页的标题和正文。相对链接按网页的地址补全。
-fn article(html: &str, url: &Url) -> Result<(String, String), String> {
-    let config = Config { text_mode: TextMode::Markdown, ..Config::default() };
-    let read = Readability::new(html, Some(url.as_str()), Some(config)).and_then(|mut r| r.parse());
-    match read {
-        Ok(article) if !article.text_content.trim().is_empty() => {
-            Ok((article.title, article.text_content.trim().to_string()))
-        }
-        Ok(_) | Err(_) => Err("页面里提取不出正文，多半要靠 JavaScript 显示：改用浏览器打开".into()),
-    }
 }
 
 #[cfg(test)]

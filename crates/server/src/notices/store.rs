@@ -54,7 +54,9 @@ pub fn read_through(tx: &Transaction, id: i64) -> Result<()> {
 }
 
 fn drop_read(tx: &Transaction) -> Result<()> {
-    tx.execute("DELETE FROM push_delivery WHERE notice IN (SELECT id FROM notice WHERE NOT unread)", [])?;
+    // 从排着队的查起：通知一直留着，越攒越多
+    let read = "SELECT NOT unread FROM notice WHERE id = push_delivery.notice";
+    tx.execute(&format!("DELETE FROM push_delivery WHERE ({read})"), [])?;
     Ok(())
 }
 

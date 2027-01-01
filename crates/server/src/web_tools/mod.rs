@@ -1,6 +1,7 @@
 //! 网页搜索和抓取，配置了 `[web_tools]` 才有。用 DeepSeek 的服务（<https://api-docs.deepseek.com/zh-cn/guides/search>）；
 //! 它抓不到的页面由服务端直连再抓一次。都没有副作用，所以在准备时就做完。
 
+mod article;
 mod direct;
 
 use std::time::Duration;

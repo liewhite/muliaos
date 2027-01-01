@@ -14,6 +14,7 @@ use crate::agents::access::{Rule, Rules};
 use crate::agents::{self, AgentId, Role};
 use crate::db::After;
 use crate::execution;
+use crate::library::{self, Stale};
 use crate::refuse;
 use crate::roster::{self, NewAgent, Patch};
 
@@ -42,6 +43,8 @@ pub struct AgentDetail {
     /// 自己额外的规则
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// 配置是哪一版，改的时候带上
+    pub version: String,
     /// 最终能用什么
     pub access: Access,
 }
@@ -71,7 +74,11 @@ pub struct AccessDraft {
 #[derive(Debug, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentAction {
-    Edit(Box<Patch>),
+    Edit {
+        /// 看着哪一版改的
+        version: String,
+        change: Box<Patch>,
+    },
     Archive {
         archived: bool,
     },
@@ -88,6 +95,8 @@ pub struct RoleDetail {
     pub description: String,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// 是哪一版，改的时候带上
+    pub version: String,
     /// 内置的不能删
     pub builtin: bool,
     /// 有这个角色的 agent；base 人人都有，不列
@@ -108,7 +117,11 @@ pub struct NewRole {
 #[derive(Debug, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoleAction {
-    Edit(RoleEdit),
+    Edit {
+        /// 看着哪一版改的
+        version: String,
+        change: RoleEdit,
+    },
     Delete,
 }
 
@@ -130,6 +143,15 @@ pub fn routes() -> Router<Web> {
         .route("/roles", get(roles).post(create_role))
         .route("/roles/preview", post(preview_role))
         .route("/roles/{name}", post(act_on_role))
+}
+
+/// 角色和规则是整个换掉的，所以要看着最新的改，不然会悄悄盖掉别处刚加的禁止。
+fn version(config: &impl Serialize) -> anyhow::Result<String> {
+    Ok(library::version(&serde_json::to_vec(config)?))
+}
+
+fn check(config: &impl Serialize, seen: &str) -> anyhow::Result<Result<(), Stale>> {
+    Ok(if version(config)? == seen { Ok(()) } else { Err(Stale::Changed) })
 }
 
 fn texts(rules: &[Rule]) -> Vec<String> {
@@ -163,6 +185,7 @@ async fn detail(State(web): State<Web>, Path(id): Path<String>) -> Result<Json<A
         let Some(agent) = agents::find(tx, id)? else { return Ok(None) };
         let access = access::access(tx, &roster, &agents::permissions(tx, id)?)?;
         let summary = summary(&agent, agents::default_agent(tx)?);
+        let version = version(&agent.config)?;
         let agents::Config { model, workspace, roles, rules, .. } = agent.config;
         let client = execution::clients(tx)?.into_iter().find(|c| c.id == workspace.client);
         Ok(Some(AgentDetail {
@@ -173,6 +196,7 @@ async fn detail(State(web): State<Web>, Path(id): Path<String>) -> Result<Json<A
             roles,
             allow: texts(&rules.allow),
             deny: texts(&rules.deny),
+            version,
             access,
         }))
     };
@@ -222,28 +246,40 @@ async fn act(
     Body(action): Body<AgentAction>,
 ) -> Result<StatusCode, ApiError> {
     let (id, roster) = (agent_id(&id)?, web.0.roster.clone());
-    type Act = Box<dyn FnOnce(&Transaction) -> anyhow::Result<After> + Send>;
+    type Act = Box<dyn FnOnce(&Transaction) -> anyhow::Result<Result<After, Stale>> + Send>;
     let act: Act = match action {
-        AgentAction::Edit(patch) => {
-            let patch = roster.vet(*patch).await?;
-            Box::new(move |tx| roster.update(tx, id, patch).map(|_| After::default()))
+        AgentAction::Edit { version, change } => {
+            let change = roster.vet(*change).await?;
+            Box::new(move |tx| {
+                if let Err(stale) = check(&agents::get(tx, id)?.config, &version)? {
+                    return Ok(Err(stale));
+                }
+                let (_, after) = roster.update(tx, id, change)?;
+                Ok(Ok(after))
+            })
         }
         AgentAction::Archive { archived } => {
-            Box::new(move |tx| roster.set_archived(tx, id, archived).map(|()| After::default()))
+            Box::new(move |tx| roster.set_archived(tx, id, archived).map(|()| Ok(After::default())))
         }
         AgentAction::Default { default } => Box::new(move |tx| {
             // 取消的只能是它自己：页面上看到的可能已经换成别的了
             if default || agents::default_agent(tx)? == Some(id) {
                 agents::set_default(tx, default.then_some(id))?;
             }
-            Ok(After::default())
+            Ok(Ok(After::default()))
         }),
         AgentAction::Delete => Box::new(move |tx| {
             agents::get(tx, id)?;
-            roster.delete(tx, id)
+            roster.delete(tx, id).map(Ok)
         }),
     };
-    web.0.db.write_after(move |tx| Ok(((), act(tx)?))).await?;
+    let act = move |tx: &Transaction| {
+        Ok(match act(tx)? {
+            Ok(after) => (Ok(()), after),
+            Err(stale) => (Err(stale), After::default()),
+        })
+    };
+    web.0.db.write_after(act).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -262,12 +298,15 @@ async fn roles(State(web): State<Web>) -> Result<Json<Vec<RoleDetail>>, ApiError
     let roster = web.0.roster.clone();
     let list = move |tx: &Transaction| {
         let agents = agents::all(tx)?;
-        let role = |Role { name, description, rules }: Role| {
+        let role = |role: Role| {
+            let version = version(&role)?;
+            let Role { name, description, rules } = role;
             let users = agents.iter().filter(|a| a.config.roles.contains(&name));
             Ok(RoleDetail {
                 description,
                 allow: texts(&rules.allow),
                 deny: texts(&rules.deny),
+                version,
                 builtin: agents::is_builtin(&name),
                 users: users.map(|a| view::who(a.id, a.config.name.clone())).collect(),
                 access: role_access(tx, &roster, &name, rules)?,
@@ -314,16 +353,19 @@ async fn act_on_role(
 ) -> Result<StatusCode, ApiError> {
     let roster = web.0.roster.clone();
     let act = move |tx: &Transaction| match action {
-        RoleAction::Edit(RoleEdit { description, allow, deny }) => {
+        RoleAction::Edit { version, change: RoleEdit { description, allow, deny } } => {
             let Some(before) = agents::roles(tx)?.into_iter().find(|r| r.name == name) else {
                 refuse!("没有角色 {name}，可能已经删除了")
             };
+            if let Err(stale) = check(&before, &version)? {
+                return Ok(Err(stale));
+            }
             let (description, rules) = (description.unwrap_or(before.description), before.rules);
             let rules = [allow.unwrap_or_else(|| texts(&rules.allow)), deny.unwrap_or_else(|| texts(&rules.deny))];
-            roster.set_role(tx, name, description, rules)
+            roster.set_role(tx, name, description, rules).map(Ok)
         }
-        RoleAction::Delete => agents::remove_role(tx, &name),
+        RoleAction::Delete => agents::remove_role(tx, &name).map(Ok),
     };
-    web.0.db.write(act).await?;
+    web.0.db.write(act).await??;
     Ok(StatusCode::NO_CONTENT)
 }

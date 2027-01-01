@@ -12,12 +12,13 @@ use muliao_mcp::{Pool, Session, chain, fill};
 use muliao_protocol::{
     Done, Effect, Failure, McpCall, McpList, McpProcess, McpSaid, McpTool, Outcome, Secrets, Sha256,
 };
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
+use crate::output::Masker;
 use crate::shell::{GRACE, Signal, Stop, WORKSPACE, signal, stopped};
 
 /// 标准错误留最后多少字节，连不上时附在原因后面。
@@ -76,7 +77,7 @@ impl Servers {
             .spawn()
             .map_err(|e| format!("起不来 {command}：{e}"))?;
         let (stdin, stdout) = (child.stdin.take().expect("it is piped"), child.stdout.take().expect("it is piped"));
-        let mut words = tokio::spawn(last_words(child.stderr.take().expect("it is piped")));
+        let mut words = tokio::spawn(last_words(child.stderr.take().expect("it is piped"), Masker::new(secrets)));
         // 连接放掉时 keep 跟着放掉，进程就该结束了
         let (keep, unused) = oneshot::channel::<()>();
         let (gone, exited) = oneshot::channel::<()>();
@@ -147,12 +148,32 @@ async fn look_after(mut child: Child, unused: oneshot::Receiver<()>) {
     let _ = child.wait().await;
 }
 
-/// 一直读，不然它写满了会卡住。返回最后一点。
-async fn last_words(stderr: ChildStderr) -> String {
-    let (mut stderr, mut last, mut buffer) = (BufReader::new(stderr), Vec::new(), [0; 4096]);
-    while let Ok(n @ 1..) = stderr.read(&mut buffer).await {
-        last.extend_from_slice(&buffer[..n]);
+/// 一直读，不然它写满了会卡住。返回最后一点：先打码再截，不然截断处的半个 secret 就认不出来了。
+async fn last_words(mut stderr: impl AsyncRead + Unpin, mut masker: Masker) -> String {
+    let (mut last, mut buffer) = (Vec::new(), [0; 4096]);
+    let mut keep = |more: Vec<u8>| {
+        last.extend(more);
         last.drain(..last.len().saturating_sub(LAST_WORDS));
+    };
+    while let Ok(n @ 1..) = stderr.read(&mut buffer).await {
+        keep(masker.push(&buffer[..n]));
     }
+    keep(masker.finish());
     String::from_utf8_lossy(&last).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_secret_at_the_cut_does_not_leak() {
+        let secret = "hunter2-hunter3";
+        let secrets = Secrets([("KEY".to_string(), secret.to_string())].into());
+        for after in LAST_WORDS - secret.len()..=LAST_WORDS {
+            let said = format!("{}{secret}{}", "x".repeat(5000), "y".repeat(after));
+            let last = last_words(said.as_bytes(), Masker::new(&secrets)).await;
+            assert!(!last.contains("hunter") && last.len() <= LAST_WORDS && last.ends_with("yy"), "{last}");
+        }
+    }
 }
