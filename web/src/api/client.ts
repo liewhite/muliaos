@@ -1,5 +1,7 @@
 import type {
   Created,
+  FoundSessions,
+  Histories,
   IssueAction,
   IssueCreated,
   IssueDetail,
@@ -12,6 +14,7 @@ import type {
   Trigger,
   TriggerAction,
   TriggerDone,
+  UsageReport,
 } from './types'
 
 export class ApiError extends Error {
@@ -50,6 +53,10 @@ async function json<T>(response: Promise<Response>): Promise<T> {
   return (await (await response).json()) as T
 }
 
+/** 空的不写。 */
+const query = (fields: Record<string, string | number | undefined>) =>
+  new URLSearchParams(Object.entries(fields).flatMap(([key, value]) => (value === undefined || value === '' ? [] : [[key, `${value}`]])))
+
 export const login = (password: string) => ask('POST', 'login', { password })
 export const logout = () => ask('POST', 'logout')
 export const overview = () => json<Overview>(ask('GET', 'overview'))
@@ -64,5 +71,9 @@ export const actOnIssue = (id: number, action: IssueAction) => ask('POST', `issu
 export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
 export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
 export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
+export type HistoryFilter = { q?: string; agent?: string; importance?: string; limit: number }
+export const history = (filter: HistoryFilter) => json<Histories>(ask('GET', `history?${query(filter)}`))
+export const usage = (days: number) => json<UsageReport>(ask('GET', `usage?${query({ days })}`))
+export const findSessions = (q: string) => json<FoundSessions>(ask('GET', `sessions?${query({ q })}`))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

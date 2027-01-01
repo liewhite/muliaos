@@ -1,6 +1,7 @@
 //! 对网页的 HTTP 接口。只做转换：登录、取数据、发消息、推变化；事情都由各领域做。
 
 mod feed;
+mod history;
 mod issues;
 mod login;
 mod triggers;
@@ -29,8 +30,10 @@ use crate::Platform;
 use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::history::History;
 use crate::refused::Refused;
 use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
+use crate::text::title;
 use crate::triggers::Triggers;
 use view::{Agent, Created, Line, NewSession, Overview, Say};
 
@@ -63,6 +66,7 @@ struct Inner {
     sessions: Sessions,
     board: Board,
     triggers: Triggers,
+    history: History,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -82,10 +86,10 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, .. } = platform;
-        let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
+        let Platform { sessions, board, triggers, history, .. } = platform;
+        let (sessions, board, triggers, history) = (sessions.clone(), board.clone(), triggers.clone(), history.clone());
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, history, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -97,6 +101,7 @@ impl Web {
             .route("/sessions/{id}/retry", post(retry))
             .merge(issues::routes())
             .merge(triggers::routes())
+            .merge(history::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -194,15 +199,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     let Inner { db, sessions, .. } = &*web.0;
     let all = db.read(agents::all).await?;
-    let line = |line: crate::sessions::Line| Line {
-        id: line.id.to_string(),
-        agent: line.agent.to_string(),
-        agent_name: all.iter().find(|a| a.id == line.agent).map(|a| a.config.name.clone()).unwrap_or_default(),
-        title: title(&line.first),
-        state: line.state.into(),
-        at: line.at,
-    };
-    let sessions = sessions.recent(LISTED).await?.into_iter().map(line).collect();
+    let sessions = sessions.recent(LISTED).await?.into_iter().map(|l| line(&all, l)).collect();
     let agents = all.into_iter().filter(|a| !a.archived).map(|agents::Agent { id, config, .. }| Agent {
         id: id.to_string(),
         name: config.name,
@@ -212,10 +209,15 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     Ok(Json(Overview { agents: agents.collect(), sessions }))
 }
 
-/// 第一行有字的，截短。
-fn title(first: &str) -> String {
-    let line = first.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("（空）");
-    line.chars().take(80).collect()
+fn line(agents: &[agents::Agent], line: crate::sessions::Line) -> Line {
+    Line {
+        id: line.id.to_string(),
+        agent: line.agent.to_string(),
+        agent_name: agents.iter().find(|a| a.id == line.agent).map(|a| a.config.name.clone()).unwrap_or_default(),
+        title: title(&line.first),
+        state: line.state.into(),
+        at: line.at,
+    }
 }
 
 fn mail(text: String) -> Result<Mail, ApiError> {

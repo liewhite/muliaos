@@ -2,8 +2,10 @@
 //!
 //! 别处用 [`Sessions`] 的方法；要和别的领域一起改库的，用这里在事务里做的函数。
 
+pub mod activity;
 mod driver;
 mod prompt;
+mod search;
 mod store;
 mod timeline;
 
@@ -24,6 +26,8 @@ use crate::execution::Execution;
 use crate::models::{ModelRef, Models, Part, Stop, Turn, Usage};
 use crate::refuse;
 use crate::tools::{Output, Running, Tool};
+
+pub use search::Found;
 
 pub const SCHEMA: Schema = store::SCHEMA;
 
@@ -282,6 +286,7 @@ impl Sessions {
 
     /// 开始干活，接着做上次没做完的。只能一次。
     pub async fn start(&self, engine: Engine) -> Result<()> {
+        self.index_old_entries().await?;
         ensure!(self.0.engine.set(engine).is_ok(), "the sessions have already started");
         self.0.db.read(store::unfinished).await?.into_iter().for_each(|id| self.kick(id));
         Ok(())

@@ -11,6 +11,7 @@ pub mod tools;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
 use jiff::tz::TimeZone;
@@ -395,6 +396,34 @@ impl Board {
             events: store::history(tx, id)?,
             workers: store::workers(tx, id)?.into_iter().map(working).collect::<Result<_>>()?,
         })
+    }
+
+    /// 一段时间里对 issue 做过什么，按 issue 分开。给了 `agent` 就只要它做的，和用户在它负责、指派给它的 issue
+    /// 上做的。平台自己记的不算。
+    pub fn activity(
+        &self,
+        tx: &Transaction,
+        agent: Option<AgentId>,
+        span: Range<i64>,
+    ) -> Result<Vec<(Issue, Vec<Event>)>> {
+        let mut all = BTreeMap::<IssueId, Vec<Event>>::new();
+        for (id, event) in store::between(tx, span)? {
+            all.entry(id).or_default().push(event);
+        }
+        let mut done = Vec::new();
+        for (id, mut events) in all {
+            let issue = store::get(tx, id)?;
+            let its = |agent: AgentId| issue.owner == Some(agent) || issue.assignee == Some(Assignee::Agent(agent));
+            events.retain(|event| match &event.actor {
+                Actor::Platform => false,
+                Actor::User => agent.is_none_or(its),
+                Actor::Agent { agent: by, .. } => agent.is_none_or(|agent| agent == *by),
+            });
+            if !events.is_empty() {
+                done.push((issue, events));
+            }
+        }
+        Ok(done)
     }
 
     // ---- 改 ----

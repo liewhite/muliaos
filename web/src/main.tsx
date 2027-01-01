@@ -4,12 +4,15 @@ import * as api from './api/client'
 import type { Line } from './api/types'
 import { Board } from './board'
 import { useFeed } from './feed'
+import { HistoryPage } from './history'
 import { New } from './new'
 import { type Route, useRoute } from './route'
+import { Search } from './search'
 import { Session } from './session'
 import './styles.css'
 import { Triggers } from './triggers'
 import { Alert, Avatar, Link, Nothing, Panes, Spinner, time, useAction } from './ui'
+import { Usage } from './usage'
 
 function App() {
   const [signedIn, setSignedIn] = useState(true) // 先当作登录着，接口说没有再问密码
@@ -70,7 +73,7 @@ function Main({ signedOut }: { signedOut: () => void }) {
     <div className="flex h-full flex-col">
       {!connected && <div className="bg-warning/15 py-1 text-center text-xs">连接断开，正在重连…</div>}
       {connected && trouble !== null && <div className="bg-warning/15 py-1 text-center text-xs">会话列表没有更新：{trouble}</div>}
-      <nav aria-label="页面" className="flex items-center gap-1 border-b border-separator px-3 py-2">
+      <nav aria-label="页面" className="flex flex-wrap items-center gap-1 border-b border-separator px-3 py-2">
         <Tab to={{ page: 'home' }} active={tab === 'sessions'}>
           会话
         </Tab>
@@ -80,13 +83,19 @@ function Main({ signedOut }: { signedOut: () => void }) {
         <Tab to={{ page: 'triggers' }} active={tab === 'triggers'}>
           触发器
         </Tab>
+        <Tab to={{ page: 'history' }} active={tab === 'history'}>
+          历史
+        </Tab>
+        <Tab to={{ page: 'usage' }} active={tab === 'usage'}>
+          用量
+        </Tab>
         <button type="button" onClick={leave} className="button button--ghost button--sm ml-auto">
           退出登录
         </button>
       </nav>
       {error !== null && <Alert>{error}</Alert>}
       {tab === 'sessions' && (
-        <Panes label="会话" list={<Lines lines={overview.sessions} shown={session} />} open={route.page !== 'home'}>
+        <Panes label="会话" list={<Lines lines={overview.sessions} shown={session} changes={changes} />} open={route.page !== 'home'}>
           {route.page === 'home' && <Nothing>选一个会话，或新建一个</Nothing>}
           {route.page === 'new' && <New agents={overview.agents} />}
           {route.page === 'session' && <Session key={route.id} id={route.id} conversation={conversation} overview={overview} />}
@@ -94,11 +103,13 @@ function Main({ signedOut }: { signedOut: () => void }) {
       )}
       {tab === 'board' && <Board route={route} overview={overview} changes={changes} />}
       {tab === 'triggers' && <Triggers route={route} overview={overview} changes={changes} />}
+      {tab === 'history' && <HistoryPage changes={changes} />}
+      {tab === 'usage' && <Usage changes={changes} />}
     </div>
   )
 }
 
-const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
+const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'history' | 'usage'> = {
   home: 'sessions',
   new: 'sessions',
   session: 'sessions',
@@ -109,6 +120,8 @@ const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers'> = {
   triggers: 'triggers',
   newTrigger: 'triggers',
   trigger: 'triggers',
+  history: 'history',
+  usage: 'usage',
 }
 
 function Tab({ to, active, children }: { to: Route; active: boolean; children: string }) {
@@ -119,7 +132,8 @@ function Tab({ to, active, children }: { to: Route; active: boolean; children: s
   )
 }
 
-function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
+function Lines({ lines, shown, changes }: { lines: Line[]; shown: string | null; changes: number }) {
+  const row = (line: Line) => <Row line={line} active={line.id === shown} />
   return (
     <>
       <div className="flex justify-end px-4 py-3">
@@ -127,14 +141,14 @@ function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
           新会话
         </Link>
       </div>
-      <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
-        {lines.map((line) => (
-          <li key={line.id}>
-            <Row line={line} active={line.id === shown} />
-          </li>
-        ))}
-        {lines.length === 0 && <li className="p-4 text-center text-sm text-muted">还没有会话</li>}
-      </ul>
+      <Search changes={changes} row={row}>
+        <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+          {lines.map((line) => (
+            <li key={line.id}>{row(line)}</li>
+          ))}
+          {lines.length === 0 && <li className="p-4 text-center text-sm text-muted">还没有会话</li>}
+        </ul>
+      </Search>
     </>
   )
 }

@@ -1,6 +1,7 @@
 //! 看板领域的表，只有本领域读写。
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, Transaction};
@@ -11,7 +12,11 @@ use crate::db::{json, now};
 use crate::refuse;
 use crate::sessions::SessionId;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "board", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema = crate::db::Schema {
+    domain: "board",
+    // 按天回顾时用
+    steps: &[include_str!("schema.sql"), "CREATE INDEX activity_at ON activity (at)"],
+};
 
 const COLUMNS: &str = "id, title, description, status, priority, owner, assignee, created_at, updated_at,
    (SELECT json_group_array(upstream ORDER BY upstream) FROM upstream WHERE issue = issue.id)";
@@ -151,12 +156,23 @@ pub fn append(tx: &Transaction, id: IssueId, actor: &Actor, what: Activity) -> R
 }
 
 pub fn history(tx: &Transaction, id: IssueId) -> Result<Vec<Event>> {
-    let mut stmt = tx.prepare("SELECT id, at, actor, what FROM activity WHERE issue = ?1 ORDER BY id")?;
-    let rows =
-        stmt.query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    let events = events(tx, "issue = ?1", [id.0])?;
+    Ok(events.into_iter().map(|(_, event)| event).collect())
+}
+
+/// 一段时间里全部 issue 的动态。
+pub fn between(tx: &Transaction, span: Range<i64>) -> Result<Vec<(IssueId, Event)>> {
+    events(tx, "at >= ?1 AND at < ?2", [span.start, span.end])
+}
+
+fn events(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<(IssueId, Event)>> {
+    let mut stmt = tx.prepare(&format!("SELECT id, at, actor, what, issue FROM activity WHERE {which} ORDER BY id"))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, IssueId(r.get(4)?)))
+    })?;
     rows.map(|row| {
-        let (id, at, actor, what) = row?;
-        Ok(Event { id, at, actor: json(&actor)?, what: json(&what)? })
+        let (id, at, actor, what, issue) = row?;
+        Ok((issue, Event { id, at, actor: json(&actor)?, what: json(&what)? }))
     })
     .collect()
 }

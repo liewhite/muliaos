@@ -104,7 +104,17 @@ fn nothing_is_given_away_without_a_login() {
     let w = World::new(|_, _| Answer::Say("好"));
     let id = w.open("秘密");
     let stranger = Page { w: &w, http: Http::new(), cookie: "muliao_login=guess".into() };
-    let paths = ["overview", "events", "issues", "issues/1", "triggers", &format!("events?session={id}")];
+    let paths = [
+        "overview",
+        "events",
+        "issues",
+        "issues/1",
+        "triggers",
+        "history",
+        "usage?days=1",
+        "sessions?q=x",
+        &format!("events?session={id}"),
+    ];
     for path in paths {
         assert_eq!(stranger.status(Method::GET, path, None), 401, "{path}");
     }

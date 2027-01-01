@@ -13,6 +13,12 @@ pub fn time(at: i64, timezone: &TimeZone) -> String {
     }
 }
 
+/// 一段话当标题：第一行有字的，截短。
+pub fn title(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("（空）");
+    line.chars().take(80).collect()
+}
+
 /// serde 说类型或值不对时会带上原值，里面可能有密钥；只取「应当是什么」。别的原因是 None。
 pub fn expected(why: &str) -> Option<&str> {
     let (head, expected) = why.rsplit_once(", expected ")?;

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 
 export type Route =
-  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' }
+  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'history' | 'usage' }
   | { page: 'session' | 'trigger'; id: string }
   | { page: 'issue'; id: number }
 
@@ -13,6 +13,8 @@ const PLAIN = {
   newIssue: '/issues/new',
   triggers: '/triggers',
   newTrigger: '/triggers/new',
+  history: '/history',
+  usage: '/usage',
 } as const
 
 export function parse(path: string): Route {
