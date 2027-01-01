@@ -2,18 +2,22 @@
 
 pub mod agents;
 pub mod board;
+pub mod calendar;
 pub mod db;
 pub mod execution;
 pub mod files;
+pub mod history;
 pub mod library;
 pub mod models;
 pub mod notices;
 pub mod refused;
 pub mod roster;
+mod search;
 pub mod sessions;
 mod text;
 pub mod tools;
 pub mod triggers;
+pub mod usage;
 pub mod vault;
 pub mod web;
 mod workspace;
@@ -110,15 +114,18 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 9] = [
+const SCHEMAS: [db::Schema; 11] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
     vault::SCHEMA,
+    // 会话要往里记，升级时也要先有它
+    usage::SCHEMA,
     sessions::SCHEMA,
     notices::SCHEMA,
     board::SCHEMA,
     triggers::SCHEMA,
+    history::SCHEMA,
     web::SCHEMA,
 ];
 
@@ -128,6 +135,7 @@ pub struct Platform {
     pub notices: notices::Notices,
     pub board: board::Board,
     pub triggers: triggers::Triggers,
+    pub history: history::History,
     pub roster: roster::Roster,
     pub files: files::Files,
     models: models::Models,
@@ -155,15 +163,17 @@ impl Platform {
         let board = board::Board::new(db.clone(), sessions.clone(), notices.clone(), timezone.clone());
         let triggers =
             triggers::Triggers::new(db.clone(), sessions.clone(), notices.clone(), vault.clone(), timezone.clone());
+        let history = history::History::new(db.clone(), board.clone(), calendar::Calendar(timezone.clone()));
         let tools = workspace::tools(vault)
             .into_iter()
             .chain(sessions::tools::all(&sessions, timezone.clone()))
             .chain(library::tools::all(db, vault))
             .chain(board::tools::all(&board))
             .chain(triggers::tools::all(&triggers))
+            .chain(history::tools::all(&history))
             .chain([notices::notify_user(&notices)]);
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, notices, board, triggers, roster, files, models, tools })
+        Ok(Self { sessions, notices, board, triggers, history, roster, files, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
@@ -176,7 +186,11 @@ impl Platform {
             models: self.models.clone(),
             files: self.files.clone(),
             tools: std::mem::take(&mut self.tools),
-            watchers: vec![Box::new(self.board.clone()), Box::new(self.notices.clone())],
+            watchers: vec![
+                Box::new(self.board.clone()),
+                Box::new(self.notices.clone()),
+                Box::new(self.history.clone()),
+            ],
         };
         self.sessions.start(engine).await
     }

@@ -1,0 +1,48 @@
+//! 用量：每次模型请求用了多少 token。会话存下回复的那个事务里记一笔，所以不漏也不重。
+
+use std::ops::Range;
+
+use anyhow::Result;
+use rusqlite::Transaction;
+
+use crate::agents::AgentId;
+use crate::db::now;
+use crate::models::{ModelRef, Usage};
+use crate::sessions::SessionId;
+
+pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql")] };
+
+pub fn record(tx: &Transaction, agent: AgentId, session: SessionId, model: &ModelRef, used: &Usage) -> Result<()> {
+    let Usage { input, output, cache_read, cache_write } = *used;
+    tx.execute(
+        "INSERT INTO usage (agent, session, model, input, output, cache_read, cache_write, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (agent.to_string(), session.to_string(), model.to_string(), input, output, cache_read, cache_write, now()),
+    )?;
+    Ok(())
+}
+
+/// 一段时间里，一个 agent 用一个模型的合计。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Total {
+    pub agent: AgentId,
+    pub model: String,
+    pub requests: u64,
+    pub used: Usage,
+}
+
+pub fn totals(tx: &Transaction, span: Range<i64>) -> Result<Vec<Total>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT agent, model, count(*), sum(input), sum(output), sum(cache_read), sum(cache_write)
+         FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY agent, model ORDER BY agent, model",
+    )?;
+    let rows = stmt.query_map([span.start, span.end], |r| {
+        let used = Usage { input: r.get(3)?, output: r.get(4)?, cache_read: r.get(5)?, cache_write: r.get(6)? };
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, used))
+    })?;
+    rows.map(|row| {
+        let (agent, model, requests, used) = row?;
+        Ok(Total { agent: agent.parse()?, model, requests, used })
+    })
+    .collect()
+}

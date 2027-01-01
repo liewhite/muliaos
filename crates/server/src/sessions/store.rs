@@ -3,13 +3,21 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::{Asked, Body, Entry, Line, Mail, Progress, Reply, SessionId, Snapshot, Source, State, waits};
+use super::{Asked, Body, End, Entry, Line, Mail, Progress, Reply, SessionId, Snapshot, Source, State, search, waits};
 use crate::agents::AgentId;
 use crate::db::{json, now};
-use crate::models::ModelRef;
+use crate::models::{ModelRef, Usage};
+use crate::usage;
 
-pub const SCHEMA: crate::db::Schema =
-    crate::db::Schema { domain: "sessions", steps: &[include_str!("schema.sql"), include_str!("2-waits.sql")] };
+pub const SCHEMA: crate::db::Schema = crate::db::Schema {
+    domain: "sessions",
+    steps: &[
+        include_str!("schema.sql"),
+        include_str!("2-waits.sql"),
+        include_str!("search.sql"),
+        include_str!("past_usage.sql"),
+    ],
+};
 
 /// 存着的状态。看起来怎样见 [`state`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,16 +192,25 @@ pub fn begin(tx: &Transaction, id: SessionId, system: &str) -> Result<()> {
     set_state(tx, id, &Stored::Running)
 }
 
+const LINES: &str = "SELECT id, coalesce(
+   (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
+   (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at
+ FROM session";
+
 /// 最近有动静的在前；委派开出的在发起它的会话里看，不在这里。
 pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
-    let mut stmt = tx.prepare(
-        "SELECT id, coalesce(
-           (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
-           (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at
-         FROM session WHERE id IN (SELECT id FROM session WHERE parent IS NULL ORDER BY active_at DESC, id LIMIT ?1)
-         ORDER BY active_at DESC, id",
-    )?;
-    let rows = stmt.query_map([limit], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+    let which = "WHERE id IN (SELECT id FROM session WHERE parent IS NULL ORDER BY active_at DESC, id LIMIT ?1)
+                 ORDER BY active_at DESC, id";
+    lines(tx, which, [limit])
+}
+
+pub fn line(tx: &Transaction, id: SessionId) -> Result<Line> {
+    lines(tx, "WHERE id = ?1", [id.to_string()])?.pop().with_context(|| format!("session {id}"))
+}
+
+fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<Line>> {
+    let mut stmt = tx.prepare(&format!("{LINES} {which}"))?;
+    let rows = stmt.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
     rows.map(|row| {
         let (id, first, at) = row?;
         let id = id.parse()?;
@@ -235,6 +252,7 @@ pub fn of_agent(tx: &Transaction, agent: AgentId) -> Result<Vec<SessionId>> {
 
 pub fn remove(tx: &Transaction, id: SessionId) -> Result<()> {
     for delete in [
+        "DELETE FROM entry_text WHERE rowid IN (SELECT id FROM entry WHERE session_id = ?1)",
         "DELETE FROM tool_call WHERE entry_id IN (SELECT id FROM entry WHERE session_id = ?1)",
         "DELETE FROM entry WHERE session_id = ?1",
         "DELETE FROM mail WHERE session_id = ?1",
@@ -328,6 +346,10 @@ pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) 
         (id.to_string(), serde_json::to_string(body)?, matches!(body, Body::Summary { .. }), now()),
     )?;
     let entry = tx.last_insert_rowid();
+    search::index(tx, entry, body)?;
+    if let Some((model, used)) = used(body) {
+        usage::record(tx, agent(tx, id)?, id, model, used)?;
+    }
     for (position, progress) in calls.iter().enumerate() {
         tx.execute(
             "INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, ?4)",
@@ -346,6 +368,18 @@ pub fn active_at(tx: &Transaction, id: SessionId) -> Result<i64> {
 fn touch(tx: &Transaction, id: SessionId) -> Result<()> {
     tx.execute("UPDATE session SET active_at = ?2 WHERE id = ?1", (id.to_string(), now()))?;
     Ok(())
+}
+
+/// 这一条是请求模型得来的话，用了多少。停掉的不知道。
+fn used(body: &Body) -> Option<(&ModelRef, &Usage)> {
+    match body {
+        Body::Reply(Reply { model, end: End::Model { usage, .. }, .. }) | Body::Summary { model, usage, .. } => {
+            Some((model, usage))
+        }
+        Body::Reply(Reply { end: End::Halted, .. }) | Body::Context { .. } | Body::Mail(_) | Body::Notice { .. } => {
+            None
+        }
+    }
 }
 
 /// 一个工具调用有了进展。
@@ -427,4 +461,43 @@ pub fn user_messages(tx: &Transaction, id: SessionId) -> Result<Vec<String>> {
          WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' AND body ->> '$.source.kind' = 'user' ORDER BY id DESC",
     )?;
     Ok(stmt.query_map([id.to_string()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Db, Schema};
+    use crate::models::{Stop, Turn};
+
+    #[tokio::test]
+    async fn an_old_database_keeps_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let old = Db::migrate(&path, &[Schema { domain: "sessions", steps: &SCHEMA.steps[..3] }]).unwrap();
+        let (agent, id) = (AgentId::new(), "6b0e6a0e-5b0a-4f0e-8a55-9f8f0e1f2a3b".parse::<SessionId>().unwrap());
+        let model: ModelRef = "a:b".parse().unwrap();
+        let reply = |end| Body::Reply(Reply { turn: Turn { parts: vec![], sealed: None }, model: model.clone(), end });
+        let usage = |input| Usage { input, output: 1, cache_read: 2, cache_write: 3 };
+        let bodies = [
+            reply(End::Model { stop: Stop::Finished, usage: usage(10) }),
+            reply(End::Halted),
+            Body::Summary { text: "s".into(), model: model.clone(), usage: usage(20) },
+            Body::Notice { text: "n".into() },
+        ];
+        old.write(move |tx| {
+            create(tx, id, agent, None)?;
+            for body in bodies {
+                let row = (id.to_string(), serde_json::to_string(&body)?);
+                tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(old);
+        let new = Db::migrate(&path, &[usage::SCHEMA, SCHEMA]).unwrap();
+        let totals = new.read(|tx| usage::totals(tx, 7..8)).await.unwrap();
+        let used = Usage { input: 30, output: 2, cache_read: 4, cache_write: 6 };
+        assert_eq!(totals, [usage::Total { agent, model: "a:b".into(), requests: 2, used }]);
+    }
 }

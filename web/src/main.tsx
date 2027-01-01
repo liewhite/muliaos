@@ -7,14 +7,17 @@ import { Board } from './board'
 import { Todos } from './card'
 import { sync } from './device'
 import { useFeed } from './feed'
+import { HistoryPage } from './history'
 import { New } from './new'
 import { Dot, isUnread, Notices, useSeen } from './notices'
 import { type Route, useRoute } from './route'
+import { Search } from './search'
 import { Session } from './session'
 import { Settings } from './settings'
 import './styles.css'
 import { Triggers } from './triggers'
 import { Alert, Avatar, Link, Nothing, Panes, Spinner, time, useAction } from './ui'
+import { Usage } from './usage'
 
 function App() {
   const [signedIn, setSignedIn] = useState(true) // 先当作登录着，接口说没有再问密码
@@ -74,7 +77,7 @@ function Main({ signedOut }: { signedOut: () => void }) {
     <div className="flex h-full flex-col">
       {!connected && <div className="bg-warning/15 py-1 text-center text-xs">连接断开，正在重连…</div>}
       {connected && trouble !== null && <div className="bg-warning/15 py-1 text-center text-xs">会话列表没有更新：{trouble}</div>}
-      <nav aria-label="页面" className="flex items-center gap-1 border-b border-separator px-3 py-2">
+      <nav aria-label="页面" className="flex flex-wrap items-center gap-1 border-b border-separator px-3 py-2">
         <Tab to={{ page: 'home' }} active={tab === 'sessions'}>
           会话
         </Tab>
@@ -88,12 +91,18 @@ function Main({ signedOut }: { signedOut: () => void }) {
           通知
           {overview.badge > 0 && <span className="rounded-full bg-accent px-1.5 text-xs text-accent-foreground">{overview.badge > 99 ? '99+' : overview.badge}</span>}
         </Tab>
+        <Tab to={{ page: 'history' }} active={tab === 'history'}>
+          历史
+        </Tab>
+        <Tab to={{ page: 'usage' }} active={tab === 'usage'}>
+          用量
+        </Tab>
         <Tab to={{ page: 'settings' }} active={tab === 'settings'}>
           设置
         </Tab>
       </nav>
       {tab === 'sessions' && (
-        <Panes label="会话" list={<Lines overview={overview} shown={session} />} open={route.page !== 'home'}>
+        <Panes label="会话" list={<Lines overview={overview} shown={session} changes={changes} />} open={route.page !== 'home'}>
           {route.page === 'home' && <Nothing>选一个会话，或新建一个</Nothing>}
           {route.page === 'new' && <New agents={overview.agents} />}
           {route.page === 'session' && <Session key={route.id} id={route.id} conversation={conversation} overview={overview} />}
@@ -103,11 +112,13 @@ function Main({ signedOut }: { signedOut: () => void }) {
       {tab === 'triggers' && <Triggers route={route} overview={overview} changes={changes} />}
       {tab === 'notices' && <Notices overview={overview} changes={changes} />}
       {tab === 'settings' && <Settings signedOut={signedOut} />}
+      {tab === 'history' && <HistoryPage changes={changes} />}
+      {tab === 'usage' && <Usage changes={changes} />}
     </div>
   )
 }
 
-const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' | 'settings'> = {
+const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' | 'history' | 'usage' | 'settings'> = {
   home: 'sessions',
   new: 'sessions',
   session: 'sessions',
@@ -120,6 +131,8 @@ const TABS: Record<Route['page'], 'sessions' | 'board' | 'triggers' | 'notices' 
   trigger: 'triggers',
   notices: 'notices',
   settings: 'settings',
+  history: 'history',
+  usage: 'usage',
 }
 
 function Tab({ to, active, children }: { to: Route; active: boolean; children: ReactNode }) {
@@ -130,8 +143,9 @@ function Tab({ to, active, children }: { to: Route; active: boolean; children: R
   )
 }
 
-function Lines({ overview, shown }: { overview: Overview; shown: string | null }) {
+function Lines({ overview, shown, changes }: { overview: Overview; shown: string | null; changes: number }) {
   const lines = overview.sessions
+  const row = (line: Line) => <Row line={line} active={line.id === shown} unread={isUnread(overview, { kind: 'session', id: line.id })} />
   return (
     <>
       <div className="flex justify-end px-4 py-3">
@@ -140,14 +154,14 @@ function Lines({ overview, shown }: { overview: Overview; shown: string | null }
         </Link>
       </div>
       <Todos todos={overview.todos} className="max-h-60 overflow-y-auto border-b border-separator px-2 pb-2" />
-      <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
-        {lines.map((line) => (
-          <li key={line.id}>
-            <Row line={line} active={line.id === shown} unread={isUnread(overview, { kind: 'session', id: line.id })} />
-          </li>
-        ))}
-        {lines.length === 0 && <li className="p-4 text-center text-sm text-muted">还没有会话</li>}
-      </ul>
+      <Search changes={changes} row={row}>
+        <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+          {lines.map((line) => (
+            <li key={line.id}>{row(line)}</li>
+          ))}
+          {lines.length === 0 && <li className="p-4 text-center text-sm text-muted">还没有会话</li>}
+        </ul>
+      </Search>
     </>
   )
 }

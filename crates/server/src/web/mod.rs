@@ -2,6 +2,7 @@
 
 mod feed;
 mod files;
+mod history;
 mod issues;
 mod login;
 mod notices;
@@ -34,9 +35,11 @@ use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
 use crate::files::Files;
+use crate::history::History;
 use crate::notices::Notices;
 use crate::refused::Refused;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
+use crate::text::title;
 use crate::triggers::Triggers;
 use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Say};
 
@@ -71,6 +74,7 @@ struct Inner {
     triggers: Triggers,
     files: Files,
     notices: Notices,
+    history: History,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -90,11 +94,11 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, notices, files, .. } = platform;
+        let Platform { sessions, board, triggers, notices, history, files, .. } = platform;
         let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
-        let notices = notices.clone();
+        let (notices, history, files) = (notices.clone(), history.clone(), files.clone());
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, notices, files: files.clone(), logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, notices, history, files, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -111,6 +115,7 @@ impl Web {
             .merge(issues::routes())
             .merge(triggers::routes())
             .merge(notices::routes())
+            .merge(history::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -213,15 +218,7 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         move |tx: &Transaction| Ok((agents::all(tx)?, sessions::cards(tx)?, notices.badge(tx)?, notices.unread(tx)?));
     let (all, cards, badge, unread) = db.read(look).await?;
     let names: HashMap<_, _> = all.iter().map(|a| (a.id, a.config.name.clone())).collect();
-    let line = |line: crate::sessions::Line| Line {
-        id: line.id.to_string(),
-        agent: line.agent.to_string(),
-        agent_name: names.get(&line.agent).cloned().unwrap_or_default(),
-        title: crate::text::title(&line.first),
-        state: line.state.into(),
-        at: line.at,
-    };
-    let sessions = sessions.recent(LISTED).await?.into_iter().map(line).collect();
+    let sessions = sessions.recent(LISTED).await?.into_iter().map(|l| line(&all, l)).collect();
     let agents = all.into_iter().filter(|a| !a.archived).map(|agents::Agent { id, config, .. }| Agent {
         id: id.to_string(),
         name: config.name,
@@ -238,6 +235,17 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     };
     let todos = cards.into_iter().map(todo).collect();
     Ok(Json(Overview { agents: agents.collect(), sessions, todos, badge, unread }))
+}
+
+fn line(agents: &[agents::Agent], line: crate::sessions::Line) -> Line {
+    Line {
+        id: line.id.to_string(),
+        agent: line.agent.to_string(),
+        agent_name: agents.iter().find(|a| a.id == line.agent).map(|a| a.config.name.clone()).unwrap_or_default(),
+        title: title(&line.first),
+        state: line.state.into(),
+        at: line.at,
+    }
 }
 
 async fn mail(web: &Web, text: String, sent: Vec<view::Attached>) -> Result<Mail, ApiError> {

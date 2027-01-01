@@ -3,6 +3,8 @@ import type {
   Created,
   File as Stored,
   Device,
+  FoundSessions,
+  Histories,
   IssueAction,
   IssueCreated,
   IssueDetail,
@@ -18,6 +20,7 @@ import type {
   Trigger,
   TriggerAction,
   TriggerDone,
+  UsageReport,
 } from './types'
 
 export class ApiError extends Error {
@@ -64,6 +67,10 @@ async function json<T>(response: Promise<Response>): Promise<T> {
   return (await (await response).json()) as T
 }
 
+/** 空的不写。 */
+const query = (fields: Record<string, string | number | undefined>) =>
+  new URLSearchParams(Object.entries(fields).flatMap(([key, value]) => (value === undefined || value === '' ? [] : [[key, `${value}`]])))
+
 export const login = (password: string) => ask('POST', 'login', { password })
 export const logout = () => ask('POST', 'logout')
 export const overview = () => json<Overview>(ask('GET', 'overview'))
@@ -88,5 +95,9 @@ export const readNotices = (which: ReadNotices) => ask('POST', 'notices/read', w
 export const pushKey = () => json<PushKey>(ask('GET', 'push/key'))
 export const registerDevice = (device: Device) => ask('POST', 'push/devices', device)
 export const testPush = () => ask('POST', 'push/test')
+export type HistoryFilter = { q?: string; agent?: string; importance?: string; limit: number }
+export const history = (filter: HistoryFilter) => json<Histories>(ask('GET', `history?${query(filter)}`))
+export const usage = (days: number) => json<UsageReport>(ask('GET', `usage?${query({ days })}`))
+export const findSessions = (q: string) => json<FoundSessions>(ask('GET', `sessions?${query({ q })}`))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

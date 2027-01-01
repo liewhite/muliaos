@@ -298,3 +298,47 @@ endpoint: string,
  * 设备的公钥和口令，base64url
  */
 p256dh: string, auth: string, };
+export type Histories = { 
+/**
+ * 有关键字按相关度，没有就按日期从新到旧
+ */
+entries: Array<HistoryEntry>, 
+/**
+ * 还有没列出来的
+ */
+more: boolean, 
+/**
+ * 记过历史的全部 agent，包括已经删除的
+ */
+agents: Array<Who>, };
+export type HistoryEntry = { id: number, agent: Who, 
+/**
+ * YYYY-MM-DD
+ */
+day: string, title: string, summary: string, refs: Array<string>, importance: Importance, };
+export type Importance = "routine" | "notable" | "major";
+export type UsageReport = { 
+/**
+ * 每一天，从早到晚，没用过的也在；按服务端的时区
+ */
+days: Array<UsageDay>, };
+export type UsageDay = { 
+/**
+ * YYYY-MM-DD
+ */
+day: string, totals: Array<UsageTotal>, };
+export type UsageTotal = { agent: Who, model: string, requests: number, input: number, output: number, cache_read: number, cache_write: number, };
+export type FoundSessions = { 
+/**
+ * 最近提到的在前
+ */
+sessions: Array<FoundSession>, 
+/**
+ * 还有没列出来的
+ */
+more: boolean, };
+export type FoundSession = { line: Line, 
+/**
+ * 最近一次提到的地方
+ */
+excerpt: string, };

@@ -99,7 +99,7 @@ impl Render {
         (text, None)
     }
 
-    fn event(&self, Event { at, actor, what, .. }: &Event) -> String {
+    pub fn event(&self, Event { at, actor, what, .. }: &Event) -> String {
         let (text, body) = self.activity(what);
         let head = format!("- [{}] {} {text}", time(*at, &self.timezone), self.actor(actor));
         match body {

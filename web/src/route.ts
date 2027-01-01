@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react'
 import type { Target } from './api/types'
 
 export type Route =
-  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'notices' | 'settings' }
+  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'notices' | 'history' | 'usage' | 'settings' }
   | { page: 'session' | 'trigger'; id: string }
   /** `sendBack`：一进来就写打回的理由 */
   | { page: 'issue'; id: number; sendBack?: true }
@@ -17,6 +17,8 @@ const PLAIN = {
   newTrigger: '/triggers/new',
   notices: '/notices',
   settings: '/settings',
+  history: '/history',
+  usage: '/usage',
 } as const
 
 export function parse(path: string): Route {

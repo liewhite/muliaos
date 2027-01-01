@@ -419,9 +419,10 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{issues::*, notices::*, triggers::*};
+    use super::super::{history::*, issues::*, notices::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
+    use crate::history::Importance;
     use crate::notices::Device;
     use crate::tools::{Choice, Question};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
@@ -491,6 +492,14 @@ mod tests {
             ReadNotices,
             PushKey,
             Device,
+            Histories,
+            HistoryEntry,
+            Importance,
+            UsageReport,
+            UsageDay,
+            UsageTotal,
+            FoundSessions,
+            FoundSession,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }
