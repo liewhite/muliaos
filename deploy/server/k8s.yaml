@@ -37,6 +37,11 @@ spec:
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 1090}
+          # 数据库大的时候，升级表结构、补搜索索引要几分钟，做完才开始听端口
+          startupProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 5
+            failureThreshold: 180
           readinessProbe:
             httpGet: {path: /, port: http}
             periodSeconds: 5
@@ -47,7 +52,7 @@ spec:
             failureThreshold: 6
           resources:
             requests: {cpu: 50m, memory: 128Mi}
-            limits: {memory: 768Mi}
+            limits: {memory: 1536Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

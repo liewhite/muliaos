@@ -12,13 +12,13 @@ use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server key                                      print a new vault.key
-       muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 5
+       muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 2
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
        muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin";
 
 /// 留最近几份备份。
-const BACKUPS: usize = 5;
+const BACKUPS: usize = 2;
 
 #[tokio::main]
 async fn main() -> Result<()> {
