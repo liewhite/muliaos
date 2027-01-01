@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::agents::Workspace;
 use crate::execution::SecretRef;
 use crate::tools::{Action, Background, Order, Plan, Tool, rejected};
-use crate::vault::{Purpose, Vault};
+use crate::vault::{Deed, Obtained, Purpose, Vault};
 
 /// 结果里最多带多少字节的输出。
 const OUTPUT: usize = 100_000;
@@ -52,21 +52,27 @@ pub fn run_shell(vault: Vault) -> Tool {
                     return Err(rejected("heartbeat_seconds 只用于后台运行"));
                 }
                 match (background, timeout) {
-                    (false, None) => Err(rejected(
-                        "前台运行必须给 timeout（秒，按命令预计要多久估）；要长时间跑就用 background=true",
-                    )),
-                    (true, Some(_)) => Err(rejected("后台运行不给 timeout：它没有时限，用 job_kill 结束")),
-                    (false, Some(timeout)) => {
-                        let secrets = vault.issue(context.agent, secrets, Purpose::Command).await?;
-                        Ok(plan(&context.workspace, command, timeout, secrets))
+                    (false, None) => {
+                        return Err(rejected(
+                            "前台运行必须给 timeout（秒，按命令预计要多久估）；要长时间跑就用 background=true",
+                        ));
                     }
-                    (true, None) => {
-                        let secrets = vault.issue(context.agent, secrets, Purpose::Command).await?;
+                    (true, Some(_)) => return Err(rejected("后台运行不给 timeout：它没有时限，用 job_kill 结束")),
+                    (false, Some(_)) | (true, None) => {}
+                }
+                let deed = Deed { title: "执行命令".into(), what: command.clone(), approval: false };
+                let secrets = match vault.obtain(&context, secrets, Purpose::Command, deed).await? {
+                    Obtained::Ready { secrets, .. } => secrets,
+                    Obtained::Ask(plan) => return Ok(plan),
+                };
+                Ok(match timeout {
+                    Some(timeout) => plan(&context.workspace, command, timeout, secrets),
+                    None => {
                         let shell = shell(command.clone(), None);
                         let request = context.workspace.request(shell, secrets);
-                        Ok(Plan::Background(Background { request, label: command, heartbeat_seconds }))
+                        Plan::Background(Background { request, label: command, heartbeat_seconds })
                     }
-                }
+                })
             }
         },
     )

@@ -1,5 +1,8 @@
 //! AI 资源页的接口：记忆、skill、secret。
 
+use std::collections::BTreeSet;
+
+use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -15,9 +18,11 @@ use super::view::Who;
 use super::{ApiError, Body, Web, agent_id};
 use crate::agents::access::{Asset, GLOBAL_MEMORY};
 use crate::agents::{self, AgentId};
+use crate::library::grants::{self, Grant, Script};
 use crate::library::{self, MAX_MEMORY, MAX_SKILL, Spot, Stale, skill};
 use crate::refuse;
-use crate::vault::{self, Secret, Usage};
+use crate::signing::{Identity, Row};
+use crate::vault::{self, Lock, Secret, Usage, Value};
 
 #[derive(Debug, Serialize, TS)]
 pub struct Resources {
@@ -58,6 +63,7 @@ pub struct Skill {
 pub struct SkillDetail {
     pub skill: Skill,
     pub files: Vec<SkillFile>,
+    pub grants: Vec<ScriptGrant>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -70,12 +76,38 @@ pub struct SkillFile {
     pub text: bool,
 }
 
-/// 一个 secret 值以外的部分；值不给看。
+/// 锁 secret 用过的一把 passkey。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
+pub struct Passkey {
+    /// 绑在哪个域名上
+    pub rp: String,
+    pub credential: String,
+}
+
+/// 用户说过「以后都同意」的一种执行。
+#[derive(Debug, Serialize, TS)]
+pub struct ScriptGrant {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub agent: Who,
+    pub script: String,
+    pub args: Vec<String>,
+    pub secrets: Vec<String>,
+    /// 脚本没改过，还管用
+    pub current: bool,
+}
+
+/// 一个 secret 保密的值以外的部分。
 #[derive(Debug, Serialize, TS)]
 pub struct SecretAbout {
     pub name: String,
     pub description: String,
     pub usage: Usage,
+    pub lock: Lock,
+    /// 密钥对的公开身份
+    pub identity: Option<Identity>,
+    /// 它给人看的写法
+    pub rows: Vec<Row>,
     /// 没有就是平台的
     pub owner: Option<Who>,
     pub users: Vec<AccessUser>,
@@ -104,25 +136,37 @@ pub enum ResourceAction {
     Delete { at: String },
     /// 把 skill 转给别的 agent，没有就是平台
     GiveSkill { skill: String, owner: Option<String> },
+    /// 收回一条「以后都同意」
+    RevokeGrant {
+        #[ts(type = "number")]
+        id: i64,
+    },
 }
 
-#[derive(Debug, Deserialize, TS)]
+#[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct NewSecret {
     pub name: String,
     pub description: String,
     pub usage: Usage,
-    pub value: String,
+    pub value: Value,
     /// 没有就是平台的
     pub owner: Option<String>,
 }
 
-#[derive(Debug, Deserialize, TS)]
+#[derive(Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretAction {
     /// 换掉值
     Set {
+        usage: Usage,
+        value: Value,
+    },
+    /// 先解开，让这个 agent 在一段时间里随时能用
+    Lend {
+        agent: String,
         value: String,
+        minutes: u32,
     },
     Edit(SecretEdit),
     /// 转给别的 agent，没有就是平台
@@ -146,6 +190,7 @@ pub fn routes() -> Router<Web> {
         .route("/resource", get(read).post(act))
         .route("/resource/upload", post(upload).layer(DefaultBodyLimit::max(MAX_SKILL)))
         .route("/skills/{name}", get(detail))
+        .route("/passkeys", get(passkeys))
         .route("/secrets", post(create_secret))
         .route("/secrets/{name}", post(act_on_secret))
 }
@@ -201,9 +246,12 @@ async fn list(State(web): State<Web>) -> Result<Json<Resources>, ApiError> {
                 users: Vec::new(),
             })
         });
-        let secret = |vault::About { asset, description, usage }| SecretAbout {
+        let secret = |vault::About { asset, description, usage, lock, identity }| SecretAbout {
             description,
             usage,
+            lock,
+            rows: identity.as_ref().map(Identity::rows).unwrap_or_default(),
+            identity,
             owner: asset.owner.map(|id| users.who(id)),
             users: users.of(&asset),
             name: asset.name,
@@ -232,17 +280,24 @@ fn about(tx: &Transaction, users: &Users, asset: Asset) -> anyhow::Result<Skill>
 }
 
 async fn detail(State(web): State<Web>, Path(name): Path<String>) -> Result<Json<SkillDetail>, ApiError> {
-    let detail = move |tx: &Transaction| {
-        let Some(asset) = library::skill(tx, &name)? else { return Ok(None) };
-        let file = |(path, content): (String, Vec<u8>)| SkillFile {
-            path,
-            size: content.len(),
-            version: library::version(&content),
-            text: text(content).is_some(),
+    let detail =
+        move |tx: &Transaction| {
+            let Some(asset) = library::skill(tx, &name)? else { return Ok(None) };
+            let file = |(path, content): (String, Vec<u8>)| SkillFile {
+                path,
+                size: content.len(),
+                version: library::version(&content),
+                text: text(content).is_some(),
+            };
+            let (files, users) = (library::skill_files(tx, &name)?, Users::load(tx)?);
+            let now = grants::fingerprint(&files);
+            let grant = |Grant { id, script: Script { agent, script, args, secrets, files_hash, .. }, .. }| {
+                ScriptGrant { id, agent: users.who(agent), script, args, secrets, current: files_hash == now }
+            };
+            let grants = grants::of_skill(tx, &name)?.into_iter().map(grant).collect();
+            let files = files.into_iter().map(file).collect();
+            Ok(Some(SkillDetail { skill: about(tx, &users, asset)?, files, grants }))
         };
-        let files = library::skill_files(tx, &name)?.into_iter().map(file).collect();
-        Ok(Some(SkillDetail { skill: about(tx, &Users::load(tx)?, asset)?, files }))
-    };
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "没有这个 skill，可能已经删除了");
     web.0.db.read(detail).await?.map(Json).ok_or_else(gone)
 }
@@ -301,6 +356,7 @@ async fn act(State(web): State<Web>, Body(action): Body<ResourceAction>) -> Resu
             let owner = owner_id(owner)?;
             web.0.db.write(move |tx| library::give_skill(tx, &skill, owner)).await?;
         }
+        ResourceAction::RevokeGrant { id } => web.0.db.write(move |tx| grants::revoke(tx, id)).await?,
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -321,6 +377,18 @@ async fn upload(
 }
 
 // ---- secret ----
+
+/// 锁 secret 用过的 passkey，新锁的接着用它。
+async fn passkeys(State(web): State<Web>) -> Result<Json<BTreeSet<Passkey>>, ApiError> {
+    let used = |tx: &Transaction| {
+        let passkey = |about: vault::About| match about.lock {
+            Lock::Passkey { sealed } => Some(Passkey { rp: sealed.rp, credential: sealed.credential }),
+            Lock::Server | Lock::Plain { .. } => None,
+        };
+        Ok(vault::list(tx)?.into_iter().filter_map(passkey).collect())
+    };
+    Ok(Json(web.0.db.read(used).await?))
+}
 
 async fn create_secret(State(web): State<Web>, Body(new): Body<NewSecret>) -> Result<StatusCode, ApiError> {
     let NewSecret { name, description, usage, value, owner } = new;
@@ -343,20 +411,24 @@ async fn act_on_secret(
     let vault = web.0.vault.clone();
     let owner = match &action {
         SecretAction::Give { owner } => owner_id(owner.clone())?,
+        SecretAction::Lend { agent, .. } => owner_id(Some(agent.clone()))?,
         SecretAction::Set { .. } | SecretAction::Edit(_) | SecretAction::Delete => None,
     };
     let act = move |tx: &Transaction| {
         let about = vault::list(tx)?.into_iter().find(|a| a.asset.name == name);
-        let Some(vault::About { asset, description, usage }) = about else {
+        let Some(vault::About { asset, description, usage, .. }) = about else {
             refuse!("没有 secret {name}，可能已经删除了")
         };
         match action {
-            SecretAction::Set { value } => {
+            SecretAction::Set { usage, value } => {
                 vault.save(tx, Secret { name, owner: asset.owner, description, usage, value })
             }
             SecretAction::Edit(edit) => {
                 let (description, usage) = (edit.description.unwrap_or(description), edit.usage.unwrap_or(usage));
                 vault::describe(tx, &name, &description, usage)
+            }
+            SecretAction::Lend { value, minutes, .. } => {
+                vault.lend(tx, &name, owner.context("parsed above")?, value, minutes)
             }
             SecretAction::Give { .. } => vault::give(tx, &name, owner),
             SecretAction::Delete => vault::remove(tx, &name),

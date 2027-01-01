@@ -31,7 +31,15 @@ item: number, position: number, card: Card,
  */
 at: number, };
 export type AnswerCard = { item: number, position: number, reply: CardReply, };
-export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, };
+export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, } | { "kind": "secret", name: string, description: string, usage: SecretUsage, 
+/**
+ * 已经有这个，填了就换掉
+ */
+replaces: boolean, } | { "kind": "unlock", title: string, what: string, secrets: Array<Locked>, } | { "kind": "sign", key: string, signer: Identity, title: string, 
+/**
+ * 签的是什么，从内容本身解出来的
+ */
+rows: Array<Row>, sealed: PasskeyBox, };
 export type Question = { 
 /**
  * 完整的问题
@@ -58,7 +66,44 @@ label: string,
  * 选它意味着什么（不明显时写）
  */
 description: string, };
-export type CardReply = { "kind": "chosen", answers: Array<Array<string>>, } | { "kind": "approved", always: boolean, } | { "kind": "declined", reason: string, };
+export type CardReply = { "kind": "chosen", answers: Array<Array<string>>, } | { "kind": "approved", always: boolean, } | { "kind": "declined", reason: string, } | { "kind": "secret", value: SecretValue, } | { "kind": "unlocked", values: { [key in string]: string }, minutes: number | null, } | { "kind": "signed", at: number, signature: string, };
+export type Passkey = { 
+/**
+ * 绑在哪个域名上
+ */
+rp: string, credential: string, };
+export type PasskeyBox = { 
+/**
+ * 绑在哪个域名上
+ */
+rp: string, 
+/**
+ * 哪把 passkey（base64url）
+ */
+credential: string, 
+/**
+ * base64
+ */
+iv: string, 
+/**
+ * base64
+ */
+ciphertext: string, };
+export type Locked = { name: string, sealed: PasskeyBox, };
+export type SecretLock = { "kind": "server" } | { "kind": "passkey", sealed: PasskeyBox, } | { "kind": "plain", value: string, };
+export type SecretValue = { "kind": "server", text: string, algorithm: Algorithm | null, } | { "kind": "passkey", sealed: PasskeyBox, identity: Identity | null, } | { "kind": "plain", text: string, };
+export type Algorithm = "ed25519" | "secp256k1";
+export type Identity = { algorithm: Algorithm, 
+/**
+ * ed25519 是公钥的 base58（就是 Solana 地址），secp256k1 是以太坊地址
+ */
+address: string, };
+export type Row = { label: string, value: string, };
+export type ScriptGrant = { id: number, agent: Who, script: string, args: Array<string>, secrets: Array<string>, 
+/**
+ * 脚本没改过，还管用
+ */
+current: boolean, };
 export type File = { hash: string, name: string, mime: string, size: number, };
 export type Attached = { hash: string, name: string, };
 export type Waiting = { 
@@ -561,7 +606,7 @@ description: string,
  * 没有就是平台的
  */
 owner: Who | null, users: Array<AccessUser>, };
-export type SkillDetail = { skill: Skill, files: Array<SkillFile>, };
+export type SkillDetail = { skill: Skill, files: Array<SkillFile>, grants: Array<ScriptGrant>, };
 export type SkillFile = { path: string, size: number, 
 /**
  * 覆盖它时要给
@@ -571,12 +616,20 @@ version: string,
  * 能当文字看和改
  */
 text: boolean, };
-export type SecretAbout = { name: string, description: string, usage: SecretUsage, 
+export type SecretAbout = { name: string, description: string, usage: SecretUsage, lock: SecretLock, 
+/**
+ * 密钥对的公开身份
+ */
+identity: Identity | null, 
+/**
+ * 它给人看的写法
+ */
+rows: Array<Row>, 
 /**
  * 没有就是平台的
  */
 owner: Who | null, users: Array<AccessUser>, };
-export type SecretUsage = "shell" | "scripts";
+export type SecretUsage = "shell" | "scripts" | "sign";
 export type ResourceText = { 
 /**
  * 不是文本就没有
@@ -594,13 +647,13 @@ version: string | null,
 /**
  * 要是新建 skill，归哪个 agent；没有就是平台的
  */
-owner: string | null, } | { "kind": "delete", at: string, } | { "kind": "give_skill", skill: string, owner: string | null, };
-export type NewSecret = { name: string, description: string, usage: SecretUsage, value: string, 
+owner: string | null, } | { "kind": "delete", at: string, } | { "kind": "give_skill", skill: string, owner: string | null, } | { "kind": "revoke_grant", id: number, };
+export type NewSecret = { name: string, description: string, usage: SecretUsage, value: SecretValue, 
 /**
  * 没有就是平台的
  */
 owner: string | null, };
-export type SecretAction = { "kind": "set", value: string, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
+export type SecretAction = { "kind": "set", usage: SecretUsage, value: SecretValue, } | { "kind": "lend", agent: string, value: string, minutes: number, } | { "kind": "edit" } & SecretEdit | { "kind": "give", owner: string | null, } | { "kind": "delete" };
 export type SecretEdit = { description?: string, usage?: SecretUsage, };
 export type Folder = { 
 /**

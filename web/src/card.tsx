@@ -1,19 +1,38 @@
-import { useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import * as api from './api/client'
-import type { Card, CardReply, Question, Todo } from './api/types'
-import { Alert, Link, time, useAction } from './ui'
+import { sign } from './keypair'
+import * as passkey from './passkey'
+import { Secretly } from './secret-value'
+import { base64 } from '@scure/base'
+import type { Card, CardReply, Passkey, Question, Todo } from './api/types'
+import { Alert, Link, Select, time, useAction } from './ui'
 
 /** 等用户处理的一张卡。`item`、`position`：是哪条回复里的第几个调用。 */
 export function AskCard({ session, item, position, card }: { session: string; item: number; position: number; card: Card }) {
   const { busy, error, run } = useAction()
-  const reply = (reply: CardReply) => void run(() => api.answer(session, { item, position, reply }))
+  const send = (reply: CardReply) => api.answer(session, { item, position, reply })
+  const answering: Answering = { busy, reply: (reply) => void run(() => send(reply)), make: (reply) => void run(async () => send(await reply())) }
   return (
     <div className="flex flex-col gap-4 self-stretch rounded-2xl border border-accent bg-surface p-4">
-      {card.kind === 'questions' && <Questions questions={card.questions} busy={busy} reply={reply} />}
-      {card.kind === 'approval' && <Approval title={card.title} what={card.what} busy={busy} reply={reply} />}
+      <Body card={card} toSign={(at) => api.toSign(session, item, position, at)} {...answering} />
       {error !== null && <Alert>{error}</Alert>}
     </div>
   )
+}
+
+function Body({ card, toSign, ...answering }: { card: Card; toSign: (at: number) => Promise<string> } & Answering) {
+  switch (card.kind) {
+    case 'questions':
+      return <Questions questions={card.questions} {...answering} />
+    case 'approval':
+      return <Approval title={card.title} what={card.what} {...answering} />
+    case 'secret':
+      return <Fill card={card} {...answering} />
+    case 'unlock':
+      return <Unlock card={card} {...answering} />
+    case 'sign':
+      return <Sign card={card} toSign={toSign} {...answering} />
+  }
 }
 
 /** 给用户看的一句话。 */
@@ -22,7 +41,12 @@ export function gistOf(card: Card): string {
     case 'questions':
       return card.questions.map((q) => q.question).join(' ')
     case 'approval':
+    case 'unlock':
       return card.title
+    case 'secret':
+      return `填写 secret ${card.name}：${card.description}`
+    case 'sign':
+      return `${card.title}（${card.key}）`
   }
 }
 
@@ -50,6 +74,9 @@ export function Todos({ todos, className = '' }: { todos: Todo[]; className?: st
 
 type Given = { chosen: string[]; other: string }
 type Replying = { busy: boolean; reply: (reply: CardReply) => void }
+/** `make`：答复要先在这个页面里做出来，比如用 passkey。 */
+type Answering = Replying & { make: (reply: () => Promise<CardReply>) => void }
+type Of<K extends Card['kind']> = Extract<Card, { kind: K }>
 
 function Questions({ questions, busy, reply }: { questions: Question[] } & Replying) {
   const [given, give] = useState<Given[]>(() => questions.map(() => ({ chosen: [], other: '' })))
@@ -129,5 +156,120 @@ function Approval({ title, what, busy, reply }: { title: string; what: string } 
         </button>
       </div>
     </>
+  )
+}
+
+const what = 'max-h-72 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap'
+
+/** 填的值不经过聊天。 */
+function Fill({ card: { name, description, replaces }, busy, reply, make }: { card: Of<'secret'> } & Answering) {
+  const [value, setValue] = useState('')
+  const [locked, lock] = useState(false)
+  const [known, setKnown] = useState<Passkey[] | null>(null)
+  useEffect(() => void api.passkeys().then(setKnown, () => setKnown(null)), [])
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    make(async () => {
+      if (!locked) return { kind: 'secret', value: { kind: 'server', text: value, algorithm: null } }
+      return { kind: 'secret', value: { kind: 'passkey', sealed: await passkey.seal(known ?? [], name, value), identity: null } }
+    })
+  }
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-3">
+      <div className="text-sm font-medium">
+        填写 <span className="font-mono">{name}</span>
+        {replaces && <span className="ml-2 font-normal text-danger">已经有这个，填了就换掉</span>}
+      </div>
+      <p className="text-sm break-words whitespace-pre-wrap">{description}</p>
+      <Secretly value={value} onChange={setValue} />
+      {passkey.available() && known !== null && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
+          用 passkey 锁上：每次用都要我解开
+        </label>
+      )}
+      <div className="flex justify-end gap-2">
+        <button type="button" disabled={busy} onClick={() => reply({ kind: 'declined', reason: '' })} className="button button--ghost button--sm">
+          不提供
+        </button>
+        <button type="submit" disabled={busy || value === ''} className="button button--primary button--sm">
+          存进 vault
+        </button>
+      </div>
+    </form>
+  )
+}
+
+const LONG: [string, string][] = [
+  ['', '只这一次'],
+  ['60', '1 小时内不再问'],
+  ['480', '8 小时内不再问'],
+  ['1440', '24 小时内不再问'],
+]
+
+function Unlock({ card: { title, what: deed, secrets }, busy, reply, make }: { card: Of<'unlock'> } & Answering) {
+  const [minutes, setMinutes] = useState('')
+  const unlock = async (): Promise<CardReply> => {
+    const texts = await passkey.unseal(secrets.map(({ name, sealed }) => ({ sealed, abouts: [name] })))
+    const values = Object.fromEntries(secrets.map(({ name }, i) => [name, texts[i] ?? '']))
+    return { kind: 'unlocked', values, minutes: minutes === '' ? null : Number(minutes) }
+  }
+  return (
+    <>
+      <div className="text-sm font-medium">{title}</div>
+      <pre className={what}>{deed}</pre>
+      <p className="text-sm">
+        要用 <span className="font-mono">{secrets.map((s) => s.name).join('、')}</span>，由你的 passkey 锁着
+      </p>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span className="mr-auto">
+          <Select value={minutes} options={LONG} onChange={setMinutes} />
+        </span>
+        <Refuse busy={busy} reply={reply} />
+        <button type="button" disabled={busy} onClick={() => make(unlock)} className="button button--primary button--sm">
+          用 passkey 解开
+        </button>
+      </div>
+    </>
+  )
+}
+
+/** 私钥只在这个页面里解开，用完就丢，交回去的只有签名。 */
+function Sign({ card: { key, signer, title, rows, sealed }, toSign, busy, reply, make }: { card: Of<'sign'>; toSign: (at: number) => Promise<string> } & Answering) {
+  const signed = async (): Promise<CardReply> => {
+    const abouts = [passkey.purpose(key, 'sign', signer.algorithm), key]
+    const [text = ''] = await passkey.unseal([{ sealed, abouts }])
+    const at = Math.floor(Date.now() / 1000)
+    const signature = sign(signer.algorithm, text, base64.decode(await toSign(at)))
+    return { kind: 'signed', at, signature: base64.encode(signature) }
+  }
+  return (
+    <>
+      <div className="text-sm font-medium">
+        {title}，用 <span className="font-mono">{key}</span>
+      </div>
+      <dl className="grid max-h-96 grid-cols-[auto_1fr] gap-x-4 gap-y-1 overflow-auto rounded-lg bg-background p-2.5 text-xs [&_dt]:text-muted">
+        {rows.map(({ label, value }, i) => (
+          <div key={i} className="contents">
+            <dt>{label}</dt>
+            <dd className="min-w-0 font-mono break-all whitespace-pre-wrap">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="flex justify-end gap-2">
+        <Refuse busy={busy} reply={reply} />
+        <button type="button" disabled={busy} onClick={() => make(signed)} className="button button--primary button--sm">
+          用 passkey 签名
+        </button>
+      </div>
+    </>
+  )
+}
+
+function Refuse({ busy, reply }: Replying) {
+  return (
+    <button type="button" disabled={busy} onClick={() => reply({ kind: 'declined', reason: '' })} className="button button--danger-soft button--sm">
+      不同意
+    </button>
   )
 }

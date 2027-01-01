@@ -5,65 +5,12 @@ mod common;
 use std::fs;
 
 use common::model::Answer;
+use common::page::Page;
 use common::until;
 use common::world::World;
-use reqwest::header::{CONTENT_SECURITY_POLICY, COOKIE, RANGE, SET_COOKIE};
-use reqwest::{Client as Http, Method, Response, StatusCode};
+use reqwest::header::{CONTENT_SECURITY_POLICY, RANGE};
+use reqwest::{Client as Http, Method, Response};
 use serde_json::{Value, json};
-
-struct Page<'a> {
-    w: &'a World,
-    http: Http,
-    cookie: String,
-}
-
-impl<'a> Page<'a> {
-    fn login(w: &'a World) -> Self {
-        let mut page = Self { w, http: Http::new(), cookie: String::new() };
-        let response = page.ask(Method::POST, "/api/login", Some(json!({ "password": "open sesame" })));
-        page.cookie = response.headers()[SET_COOKIE].to_str().unwrap().split(';').next().unwrap().into();
-        page
-    }
-
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.http.request(method, format!("http://{}{path}", self.w.server.address)).header(COOKIE, &self.cookie)
-    }
-
-    fn send(&self, request: reqwest::RequestBuilder) -> Response {
-        self.w.server.block(request.send()).unwrap()
-    }
-
-    fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Response {
-        let request = self.request(method, path);
-        self.send(match body {
-            Some(body) => request.json(&body),
-            None => request,
-        })
-    }
-
-    fn get(&self, path: &str) -> Value {
-        let response = self.ask(Method::GET, &format!("/api/{path}"), None);
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        self.w.server.block(response.json()).unwrap()
-    }
-
-    /// 做成了返回答复（没有就是 null），没做成返回状态和原因。
-    fn post(&self, path: &str, body: Value) -> Result<Value, (u16, String)> {
-        let response = self.ask(Method::POST, &format!("/api/{path}"), Some(body));
-        let (status, text) = (response.status(), self.w.server.block(response.text()).unwrap());
-        let value: Value = serde_json::from_str(&text).unwrap_or_default();
-        match status.is_success() {
-            true => Ok(value),
-            false => Err((status.as_u16(), value["error"].as_str().unwrap_or(&text).into())),
-        }
-    }
-
-    /// 被拒绝，原因里有这几个字。
-    fn refused(&self, path: &str, body: Value, why: &str) {
-        let (status, said) = self.post(path, body).unwrap_err();
-        assert!((400..500).contains(&status) && said.contains(why), "{status} {said}");
-    }
-}
 
 fn names(items: &Value) -> Vec<&str> {
     items.as_array().unwrap().iter().map(|i| i["item"]["name"].as_str().unwrap()).collect()
@@ -203,11 +150,15 @@ fn resources_are_edited_without_overwriting_each_other() {
     page.post("resource", json!({ "kind": "delete", "at": "skill/draw/SKILL.md" })).unwrap();
     assert_eq!(page.get("resources")["skills"], json!([]));
 
-    let secret = json!({ "name": "TOKEN", "description": "令牌", "usage": "shell", "value": "hunter2", "owner": null });
+    let secret = json!({ "name": "TOKEN", "description": "令牌", "usage": "shell", "value": { "kind": "server", "text": "hunter2" }, "owner": null });
     page.post("secrets", secret.clone()).unwrap();
     page.refused("secrets", secret, "已经有");
     page.post("secrets/TOKEN", json!({ "kind": "edit", "usage": "scripts" })).unwrap();
-    page.post("secrets/TOKEN", json!({ "kind": "set", "value": "hunter3" })).unwrap();
+    page.post(
+        "secrets/TOKEN",
+        json!({ "kind": "set", "usage": "scripts", "value": { "kind": "server", "text": "hunter3" } }),
+    )
+    .unwrap();
     page.post("secrets/TOKEN", json!({ "kind": "give", "owner": w.agent.to_string() })).unwrap();
     let all = page.get("resources");
     let about = &all["secrets"][0];

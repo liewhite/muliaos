@@ -422,18 +422,28 @@ impl Sessions {
         position: usize,
         reply: CardReply,
     ) -> Result<(), SessionError> {
+        self.answer_with(id, entry, position, move |_, _| Ok(reply)).await
+    }
+
+    /// 同 [`Self::answer`]，答复在同一个事务里由 `reply` 定；它拒绝就当没答过。
+    pub async fn answer_with(
+        &self,
+        id: SessionId,
+        entry: i64,
+        position: usize,
+        reply: impl FnOnce(&Transaction, &Asked) -> Result<CardReply> + Send + 'static,
+    ) -> Result<(), SessionError> {
         let me = self.clone();
-        let answer = move |tx: &Transaction| {
+        let settle = move |tx: &Transaction| {
             works(tx, id)?;
-            let found = store::asks(tx, Some(id))?.into_iter().find(|a| a.entry == entry && a.position == position);
-            let Some(Asked { ask: Ask::User { card }, .. }) = found else {
-                return Err(SessionError::Internal(Refused("这张卡已经处理过了".into()).into()));
-            };
+            let asked = asked(tx, id, entry, position)?;
+            let reply = reply(tx, &asked)?;
+            let Ask::User { card } = asked.ask else { return Err(SessionError::Internal(handled().into())) };
             card.check(&reply)?;
-            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { reply } })?;
+            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { card, reply } })?;
             Ok(((), me.wake(id)))
         };
-        self.change(answer).await
+        self.change(settle).await
     }
 
     /// 压缩上下文：空闲就现在做，在运行就在下一次请求模型之前。
@@ -634,12 +644,22 @@ pub fn cards(tx: &Transaction) -> Result<Vec<(Asked, Card)>> {
     Ok(store::asks(tx, None)?.into_iter().filter_map(card).collect())
 }
 
+/// 在等用户处理的这一张。
+pub fn asked(tx: &Transaction, id: SessionId, entry: i64, position: usize) -> Result<Asked> {
+    let fits = |a: &Asked| a.entry == entry && a.position == position && matches!(a.ask, Ask::User { .. });
+    Ok(store::asks(tx, Some(id))?.into_iter().find(fits).ok_or_else(handled)?)
+}
+
+fn handled() -> Refused {
+    Refused("这张卡已经处理过了".into())
+}
+
 /// 它在等的卡都当作用户不答。
 fn decline_all(tx: &Transaction, id: SessionId, why: &str) -> Result<()> {
     for Asked { entry, position, ask, .. } in store::asks(tx, Some(id))? {
-        if let Ask::User { .. } = ask {
+        if let Ask::User { card } = ask {
             let reply = CardReply::Declined { reason: why.into() };
-            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { reply } })?;
+            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { card, reply } })?;
         }
     }
     Ok(())

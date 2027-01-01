@@ -10,7 +10,7 @@ use common::until;
 use common::world::World;
 use muliao_server::execution::{RevealError, SecretSource};
 use muliao_server::sessions::{Body, Mail, Progress, SessionError, Snapshot, State};
-use muliao_server::vault::{Purpose, Secret, Usage};
+use muliao_server::vault::{Purpose, Secret, Usage, Value as SecretValue};
 use serde_json::{Value, json};
 
 /// 各个工具调用的结果。
@@ -380,7 +380,6 @@ fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
                 json!({ "resource": "skill/deploy", "edits": [{ "old_text": "---\ndescription: 部署时\n---\n", "new_text": head }] }),
             ),
             run("bin/go.sh", json!(["ONLY_SCRIPTS"])),
-            run("danger.sh", json!([])),
             run("lib/data", json!([])),
             run("../x", json!([])),
             ("run_shell", json!({ "command": "env > leaked", "timeout": 9, "secrets": ["ONLY_SCRIPTS"] })),
@@ -391,7 +390,8 @@ fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
     });
     for (name, usage) in [("ONLY_SCRIPTS", Usage::Scripts), ("ANY", Usage::Shell), ("NO_RIGHT", Usage::Shell)] {
         let value = format!("hunter-{}", name.to_lowercase());
-        let secret = Secret { name: name.into(), owner: None, description: "".into(), usage, value };
+        let secret =
+            Secret { name: name.into(), owner: None, description: "".into(), usage, value: SecretValue::text(value) };
         w.server.block(w.server.vault.put(secret)).unwrap();
     }
     let agent = w.add("部署", json!({ "allow": ["use:secret:ONLY_*", "use:secret:ANY"] }));
@@ -405,10 +405,9 @@ fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
         ran.starts_with(&format!("exit_code: 0\n数据\n{}\n<a b>\n<it's $HOME>\nHUNTER-ONLY_SCRIPTS\n", work.display())),
         "{ran}"
     );
-    assert!(out[6].1 && out[6].0.contains("批准") && !w.file("danger").exists());
-    assert!(out[7].1 && out[7].0.contains("shebang") && out[8].1);
-    assert!(out[9].1 && out[9].0.contains("skill 脚本") && !w.file("leaked").exists());
-    assert!(!out[10].1 && out[11].1 && out[11].0.contains("权限"), "{out:?}");
+    assert!(out[6].1 && out[6].0.contains("shebang") && out[7].1);
+    assert!(out[8].1 && out[8].0.contains("skill 脚本") && !w.file("leaked").exists());
+    assert!(!out[9].1 && out[10].1 && out[10].0.contains("权限"), "{out:?}");
     assert!(!format!("{done:?}").contains("hunter-"), "values never reach the records");
     let database = fs::read(w.dir.path().join("data/muliao.db")).unwrap();
     let wal = fs::read(w.dir.path().join("data/muliao.db-wal")).unwrap_or_default();
@@ -426,8 +425,13 @@ fn a_right_taken_back_before_dispatch_counts() {
         2 => Answer::Call(vec![("update_agent", json!({ "agent": "部署", "allow": [] }))]),
         _ => Answer::Say("好"),
     });
-    let secret =
-        Secret { name: "KEY".into(), owner: None, description: "".into(), usage: Usage::Shell, value: "v".into() };
+    let secret = Secret {
+        name: "KEY".into(),
+        owner: None,
+        description: "".into(),
+        usage: Usage::Shell,
+        value: SecretValue::text("v"),
+    };
     w.server.block(w.server.vault.put(secret)).unwrap();
     let agent = w.add("部署", json!({ "allow": ["use:secret:KEY"] }));
     let refs = w.server.block(w.server.vault.issue(agent, vec!["KEY".into()], Purpose::Command)).unwrap();
@@ -508,8 +512,14 @@ fn deleting_an_agent_waits_for_its_work_and_hands_over_what_others_use() {
     let admin = w.add("管家", json!({ "roles": ["admin"] }));
 
     for name in ["MINE", "SHARED"] {
-        let value = "v".into();
-        let secret = Secret { name: name.into(), owner: Some(old), description: "".into(), usage: Usage::Shell, value };
+        let value = "v";
+        let secret = Secret {
+            name: name.into(),
+            owner: Some(old),
+            description: "".into(),
+            usage: Usage::Shell,
+            value: SecretValue::text(value),
+        };
         w.server.block(w.server.vault.put(secret)).unwrap();
     }
     let heir = w.add("同事", json!({ "allow": ["use:skill:shared", "use:secret:SHARED"] }));

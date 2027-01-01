@@ -34,6 +34,7 @@ import type {
   NewTrigger,
   Notice,
   Overview,
+  Passkey,
   PushKey,
   ReadNotices,
   ResourceAction,
@@ -108,6 +109,10 @@ export const create = (body: NewSession) => json<Created>(ask('POST', 'sessions'
 export const send = (id: string, body: Say) => ask('POST', `sessions/${id}/messages`, body)
 export const stop = (id: string) => ask('POST', `sessions/${id}/stop`)
 export const answer = (id: string, body: AnswerCard) => ask('POST', `sessions/${id}/answer`, body)
+/** 卡上的内容按 `at`（epoch 秒）这个时刻签，要签的字节，base64。 */
+export const toSign = (id: string, item: number, position: number, at: number) =>
+  json<string>(ask('GET', `sessions/${id}/to_sign?${query({ item, position, at })}`))
+export const passkeys = () => json<Passkey[]>(ask('GET', 'passkeys'))
 export const compact = (id: string) => ask('POST', `sessions/${id}/compact`)
 export const remove = (id: string) => ask('DELETE', `sessions/${id}`)
 export const upload = (file: File) =>

@@ -1,6 +1,7 @@
 //! 记忆和 skill：存在库里，agent 经 `resource_*` 工具读写，像一棵文件树：`memory/me`、`memory/global`、
 //! `skill/<名字>/<文件>`。函数都在调用方的事务里做。
 
+pub mod grants;
 pub mod skill;
 pub mod tools;
 
@@ -14,7 +15,8 @@ use crate::agents::access::{Action, Asset, GLOBAL_MEMORY, Kind, Permissions, in_
 use crate::agents::{self, AgentId};
 use crate::refuse;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "library", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "library", steps: &[include_str!("schema.sql"), include_str!("grants.sql")] };
 
 /// 一块记忆最多多少字：每次都整块给模型看。
 pub const MAX_MEMORY: usize = 4000;
@@ -323,6 +325,7 @@ pub fn erase(tx: &Transaction, spot: &Spot) -> Result<String> {
 fn remove_skill(tx: &Transaction, name: &str) -> Result<()> {
     tx.execute("DELETE FROM skill_file WHERE skill = ?1", [name])?;
     tx.execute("DELETE FROM skill WHERE name = ?1", [name])?;
+    grants::forget_skill(tx, name)?;
     Ok(())
 }
 
@@ -362,6 +365,7 @@ pub fn skills(tx: &Transaction) -> Result<Vec<Asset>> {
 /// agent 要删除了，`others` 是其余各个的权限：私有记忆删掉；它的 skill 还有别人用的转给平台，其余删掉。
 pub fn release_agent(tx: &Transaction, id: AgentId, others: &[Permissions]) -> Result<()> {
     tx.execute("DELETE FROM memory WHERE owner = ?1", [id.to_string()])?;
+    grants::forget_agent(tx, id)?;
     for asset in skills(tx)?.into_iter().filter(|a| a.owner == Some(id)) {
         if in_use(others, &asset) {
             tx.execute("UPDATE skill SET owner = NULL WHERE name = ?1", [asset.name])?;

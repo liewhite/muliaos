@@ -15,6 +15,7 @@ pub mod refused;
 pub mod roster;
 mod search;
 pub mod sessions;
+pub mod signing;
 pub mod sites;
 mod text;
 pub mod tools;
@@ -173,6 +174,7 @@ impl Platform {
             .into_iter()
             .chain(sessions::tools::all(&sessions, &models, timezone.clone()))
             .chain(library::tools::all(db, vault))
+            .chain(vault::tools::all(db, vault))
             .chain(board::tools::all(&board))
             .chain(triggers::tools::all(&triggers))
             .chain(history::tools::all(&history))

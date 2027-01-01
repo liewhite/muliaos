@@ -45,7 +45,7 @@ fn ask_user() -> Tool {
          只在用户在等这个会话时可用：触发器、issue、别人委派来的会话里不可用，那时在 issue 上交给用户。能自己查到或定下的事别问。",
         Order::InTurn,
         |AskArgs { questions }, context| async move {
-            if let Some(Answer::User { reply }) = &context.answer {
+            if let Some(Answer::User { reply, .. }) = &context.answer {
                 return Ok(Plan::Answer(answered(&questions, reply)));
             }
             if !(1..=4).contains(&questions.len()) {
@@ -80,7 +80,9 @@ fn answered(questions: &[Question], reply: &CardReply) -> String {
         }
         CardReply::Declined { reason } if reason.trim().is_empty() => "用户不想答这些问题。".into(),
         CardReply::Declined { reason } => format!("没有得到选择：{reason}"),
-        CardReply::Approved { .. } => "用户同意了。".into(),
+        CardReply::Approved { .. } | CardReply::Filled | CardReply::Unlocked { .. } | CardReply::Signed { .. } => {
+            "用户同意了。".into()
+        }
     }
 }
 

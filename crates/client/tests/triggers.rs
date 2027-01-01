@@ -296,7 +296,8 @@ fn secrets_stay_out_of_every_file() {
     let w = World::new(|_, _| Answer::Say("好"));
     let value = "hunter2hunter2";
     let (description, usage) = (String::new(), Usage::Shell);
-    let secret = Secret { name: "KEY".into(), owner: None, description, usage, value: value.into() };
+    let secret =
+        Secret { name: "KEY".into(), owner: None, description, usage, value: muliao_server::vault::Value::text(value) };
     w.server.block(w.server.vault.put(secret)).unwrap();
     let agent = w.add("甲", json!({ "allow": ["use:secret:KEY"] }));
     let command = "echo out $KEY; echo err $KEY >&2; touch on; sleep 1000".into();

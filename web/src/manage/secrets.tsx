@@ -1,21 +1,38 @@
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import * as api from '../api/client'
-import type { Agent, SecretAbout, SecretAction, SecretUsage } from '../api/types'
+import type { Agent, Algorithm, Passkey, PasskeyBox, SecretAbout, SecretAction, SecretLock, SecretUsage, SecretValue } from '../api/types'
+import { identify } from '../keypair'
+import * as passkey from '../passkey'
 import { go } from '../route'
+import { Secretly } from '../secret-value'
 import { Field, Select, useAction } from '../ui'
 import { Button, Give, Owner, Section, Sheet, Submit, Users } from './parts'
 
 const USAGE: [SecretUsage, string][] = [
   ['shell', '任意命令'],
-  ['scripts', '只给 skill 脚本'],
+  ['scripts', '只给 skill 脚本和 MCP server'],
+  ['sign', '只能签名，私钥谁也拿不到'],
+]
+
+type Lock = SecretLock['kind']
+const LOCK: [Lock, string][] = [
+  ['server', '服务端加密：agent 随时能用'],
+  ['passkey', 'passkey 加密：每次用都要你解开'],
+  ['plain', '明文：不保密的配置'],
+]
+
+const CONTENT: [Algorithm | 'text', string][] = [
+  ['text', '一段文字（口令、token……）'],
+  ['ed25519', 'ed25519 私钥（SSH、Solana）'],
+  ['secp256k1', 'secp256k1 私钥（以太坊）'],
 ]
 
 const ALL = { page: 'manage', at: { kind: 'secrets' } } as const
 
-/** 值只能设，不能看。别的保存方式（passkey、明文）怎么显示，按 `secret` 的种类在这里分开。 */
+/** 保密的值只能设，不能看。 */
 export function Secret({ secret, agents }: { secret: SecretAbout; agents: Agent[] }) {
-  const { name, description, usage, owner, users } = secret
-  const [open, setOpen] = useState<'value' | 'about' | null>(null)
+  const { name, description, usage, owner, users, lock, rows } = secret
+  const [open, setOpen] = useState<'value' | 'about' | 'lend' | null>(null)
   const { busy, error, run } = useAction()
   const act = (action: SecretAction) => run(() => api.actOnSecret(name, action))
   const remove = () => {
@@ -38,20 +55,35 @@ export function Secret({ secret, agents }: { secret: SecretAbout; agents: Agent[
           <Button disabled={busy} onClick={() => setOpen('about')}>
             改说明
           </Button>
+          {lock.kind === 'passkey' && usage !== 'sign' && (
+            <Button disabled={busy} onClick={() => setOpen('lend')}>
+              准许用一段时间
+            </Button>
+          )}
           <Button look="danger-soft" disabled={busy} onClick={remove}>
             删除
           </Button>
         </>
       }
     >
-      {open === 'value' && <Value name={name} done={() => setOpen(null)} />}
+      {open === 'value' && <Value secret={secret} done={() => setOpen(null)} />}
       {open === 'about' && <About secret={secret} done={() => setOpen(null)} />}
+      {open === 'lend' && lock.kind === 'passkey' && <Lend name={name} sealed={lock.sealed} agents={agents} done={() => setOpen(null)} />}
       <p className="text-sm break-words whitespace-pre-wrap">{description}</p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dt]:text-muted">
         <dt>给谁用</dt>
         <dd>{USAGE.find(([value]) => value === usage)?.[1]}</dd>
         <dt>值</dt>
-        <dd>加密保存，不显示</dd>
+        <dd className="min-w-0 break-words">
+          {lock.kind === 'plain' ? <span className="font-mono">{lock.value}</span> : LOCK.find(([kind]) => kind === lock.kind)?.[1]}
+          {lock.kind === 'passkey' && `（绑在 ${lock.sealed.rp}）`}
+        </dd>
+        {rows.map(({ label, value }) => (
+          <div key={label} className="contents">
+            <dt>{label}</dt>
+            <dd className="min-w-0 font-mono break-all">{value}</dd>
+          </div>
+        ))}
       </dl>
       <Give agents={agents} owner={owner} busy={busy} give={(owner) => void act({ kind: 'give', owner })} />
       <Section title="谁能用">
@@ -61,30 +93,104 @@ export function Secret({ secret, agents }: { secret: SecretAbout; agents: Agent[
   )
 }
 
-function Value({ name, done }: { name: string; done: () => void }) {
-  const [value, setValue] = useState('')
+/** 一个新的值：是什么、怎么存、给谁用。 */
+type Draft = { text: string; lock: Lock; content: Algorithm | 'text'; usage: SecretUsage }
+
+/** 在提交的那次点击里直接调：可能要用 passkey。 */
+async function valueOf(name: string, { text, lock, content, usage }: Draft, known: Passkey[]): Promise<SecretValue> {
+  const algorithm = content === 'text' ? null : content
+  switch (lock) {
+    case 'plain':
+      return { kind: 'plain', text }
+    case 'server':
+      return { kind: 'server', text, algorithm }
+    case 'passkey': {
+      const identity = algorithm === null ? null : identify(algorithm, text)
+      return { kind: 'passkey', sealed: await passkey.seal(known, passkey.purpose(name, usage, algorithm), text), identity }
+    }
+  }
+}
+
+function useKnown(): Passkey[] | null {
+  const [known, setKnown] = useState<Passkey[] | null>(null)
+  useEffect(() => void api.passkeys().then(setKnown, () => setKnown(null)), [])
+  return known
+}
+
+/** `known` 还没拿到时不能用 passkey：会以为一把都没有，又建一把。 */
+function ValueFields({ now, known, onChange }: { now: Draft; known: Passkey[] | null; onChange: (change: Partial<Draft>) => void }) {
+  const pair = now.content !== 'text'
+  const locks = LOCK.filter(([lock]) => (lock !== 'passkey' || (known !== null && passkey.available()) || now.lock === 'passkey') && (lock !== 'plain' || !pair))
+  return (
+    <>
+      <Field label="内容">
+        <Select value={now.content} options={CONTENT} onChange={(content) => onChange({ content, ...(content === 'text' ? now.usage === 'sign' && { usage: 'shell' } : { usage: 'sign', ...(now.lock === 'plain' && { lock: 'server' }) }) })} />
+      </Field>
+      <Secretly value={now.text} onChange={(text) => onChange({ text })} {...(now.lock === 'plain' && { hint: '原样保存，以后在这里看得到' })} />
+      <Field label="怎么存" {...(!passkey.available() && { hint: 'passkey 只有在正式的域名下才能用' })}>
+        <Select value={now.lock} options={locks} onChange={(lock) => onChange({ lock })} />
+      </Field>
+      <Scope usage={now.usage} pair={pair} onChange={(usage) => onChange({ usage })} />
+    </>
+  )
+}
+
+function Scope({ usage, pair, onChange }: { usage: SecretUsage; pair: boolean; onChange: (usage: SecretUsage) => void }) {
+  return (
+    <Field label="给谁用" hint="只给脚本的，agent 不能注入自己写的命令">
+      <Select value={usage} options={USAGE.filter(([u]) => u !== 'sign' || pair)} onChange={onChange} />
+    </Field>
+  )
+}
+
+function Value({ secret, done }: { secret: SecretAbout; done: () => void }) {
+  const [now, setNow] = useState<Draft>({ text: '', lock: secret.lock.kind, content: secret.identity?.algorithm ?? 'text', usage: secret.usage })
+  const known = useKnown()
   const { busy, error, run } = useAction()
   const save = (e: FormEvent) => {
     e.preventDefault()
     void run(async () => {
-      await api.actOnSecret(name, { kind: 'set', value })
+      await api.actOnSecret(secret.name, { kind: 'set', usage: now.usage, value: await valueOf(secret.name, now, known ?? []) })
       done()
     })
   }
   return (
     <form onSubmit={save} className="flex flex-col gap-3 rounded-2xl border border-separator p-3">
-      <Secretly value={value} onChange={setValue} />
-      <Submit label="保存" ready={!busy && value !== ''} error={error} cancel={done} />
+      <ValueFields now={now} known={known} onChange={(change) => setNow({ ...now, ...change })} />
+      <Submit label="保存" ready={!busy && now.text !== '' && (now.lock !== 'passkey' || known !== null)} error={error} cancel={done} />
     </form>
   )
 }
 
-/** 可以有几行（如私钥），原样保存。 */
-function Secretly({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+const HOURS: [string, string][] = [
+  ['60', '1 小时'],
+  ['480', '8 小时'],
+  ['1440', '24 小时'],
+]
+
+/** 触发器、MCP server 用的时候没法当场问用户，要先准许一段时间。 */
+function Lend({ name, sealed, agents, done }: { name: string; sealed: PasskeyBox; agents: Agent[]; done: () => void }) {
+  const [agent, setAgent] = useState(agents[0]?.id ?? '')
+  const [minutes, setMinutes] = useState('480')
+  const { busy, error, run } = useAction()
+  const lend = (e: FormEvent) => {
+    e.preventDefault()
+    void run(async () => {
+      const [value = ''] = await passkey.unseal([{ sealed, abouts: [name] }])
+      await api.actOnSecret(name, { kind: 'lend', agent, value, minutes: Number(minutes) })
+      done()
+    })
+  }
   return (
-    <Field label="值" hint="原样保存，可以有几行。存好之后不能再看">
-      <textarea rows={3} value={value} onChange={(e) => onChange(e.target.value)} autoComplete="off" autoCapitalize="off" spellCheck={false} className="textarea textarea--primary w-full font-mono" />
-    </Field>
+    <form onSubmit={lend} className="flex flex-col gap-3 rounded-2xl border border-separator p-3">
+      <Field label="给哪个 agent" hint="触发器和 MCP server 没法当场请你解开，要先准许。服务端重启就作废">
+        <Select value={agent} options={agents.map((a) => [a.id, a.name])} onChange={setAgent} />
+      </Field>
+      <Field label="多久">
+        <Select value={minutes} options={HOURS} onChange={setMinutes} />
+      </Field>
+      <Submit label="用 passkey 解开" ready={!busy && agent !== ''} error={error} cancel={done} />
+    </form>
   )
 }
 
@@ -105,35 +211,31 @@ function About({ secret, done }: { secret: SecretAbout; done: () => void }) {
   }
   return (
     <form onSubmit={save} className="flex flex-col gap-3 rounded-2xl border border-separator p-3">
-      <Describe {...now} onChange={(change) => setNow({ ...now, ...change })} />
+      <Describe value={now.description} onChange={(description) => setNow({ ...now, description })} />
+      {secret.usage !== 'sign' && <Scope usage={now.usage} pair={false} onChange={(usage) => setNow({ ...now, usage })} />}
       <Submit label="保存" ready={!busy} error={error} cancel={done} />
     </form>
   )
 }
 
-type Described = { description: string; usage: SecretUsage }
-
-function Describe({ description, usage, onChange }: Described & { onChange: (change: Partial<Described>) => void }) {
+function Describe({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
-    <>
-      <Field label="说明" hint="是什么、在哪里用。agent 看得到">
-        <textarea rows={2} value={description} onChange={(e) => onChange({ description: e.target.value })} className="textarea textarea--primary w-full" />
-      </Field>
-      <Field label="给谁用" hint="只给脚本的，agent 不能注入自己写的命令">
-        <Select value={usage} options={USAGE} onChange={(usage) => onChange({ usage })} />
-      </Field>
-    </>
+    <Field label="说明" hint="是什么、在哪里用。agent 看得到">
+      <textarea rows={2} value={value} onChange={(e) => onChange(e.target.value)} className="textarea textarea--primary w-full" />
+    </Field>
   )
 }
 
 export function NewSecret({ agents }: { agents: Agent[] }) {
-  const [now, setNow] = useState<Described & { name: string; value: string; owner: string | null }>({ name: '', description: '', usage: 'shell', value: '', owner: null })
+  const [now, setNow] = useState<Draft & { name: string; description: string; owner: string | null }>({ name: '', description: '', text: '', lock: 'server', content: 'text', usage: 'shell', owner: null })
+  const known = useKnown()
   const { busy, error, run } = useAction()
   const set = (change: Partial<typeof now>) => setNow({ ...now, ...change })
   const submit = (e: FormEvent) => {
     e.preventDefault()
     void run(async () => {
-      await api.createSecret(now)
+      const { name, description, usage, owner } = now
+      await api.createSecret({ name, description, usage, owner, value: await valueOf(name, now, known ?? []) })
       go({ page: 'manage', at: { kind: 'secret', name: now.name } }, 'replace')
     })
   }
@@ -144,10 +246,10 @@ export function NewSecret({ agents }: { agents: Agent[] }) {
         <Field label="名字" hint="也是环境变量名：大写字母、数字和下划线">
           <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="characters" autoComplete="off" spellCheck={false} className="input input--primary w-full font-mono" />
         </Field>
-        <Secretly value={now.value} onChange={(value) => set({ value })} />
-        <Describe description={now.description} usage={now.usage} onChange={set} />
+        <Describe value={now.description} onChange={(description) => set({ description })} />
+        <ValueFields now={now} known={known} onChange={set} />
         <Owner agents={agents} value={now.owner} onChange={(owner) => set({ owner })} />
-        <Submit label="新建" ready={!busy && now.name !== '' && now.value !== ''} error={error} cancel={() => go(ALL)} />
+        <Submit label="新建" ready={!busy && now.name !== '' && now.text !== ''} error={error} cancel={() => go(ALL)} />
       </form>
     </div>
   )

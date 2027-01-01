@@ -32,6 +32,20 @@ use crate::text::expected;
 
 pub use ask::{Answer, Ask, Card, CardReply, Choice, Question};
 
+/// 参数里带着保密的值，只有模型看得到。
+pub const VAULT_SET: &str = "vault_set";
+
+/// 一次调用的参数，给人看、给搜索用的：里面保密的值去掉。
+pub fn shown_args(name: &str, args: String) -> String {
+    if name != VAULT_SET {
+        return args;
+    }
+    // 还没写完、读不懂的，整个不给看
+    let mut args: Map<String, Value> = serde_json::from_str(&args).unwrap_or_default();
+    args.entry("value").and_modify(|value| *value = "***".into());
+    Value::Object(args).to_string()
+}
+
 /// 准备时用得到的。
 #[derive(Clone)]
 pub struct Context {

@@ -67,8 +67,13 @@ async fn main() -> Result<()> {
             // 多行的（如私钥）要留着中间的换行，只去掉 echo 加的那一个
             let value = value.strip_suffix('\n').unwrap_or(&value).to_string();
             let (db, _lock) = open(&config)?;
-            let secret =
-                Secret { name: name.to_string(), owner: None, description: description.to_string(), usage, value };
+            let secret = Secret {
+                name: name.to_string(),
+                owner: None,
+                description: description.to_string(),
+                usage,
+                value: vault::Value::text(value),
+            };
             Vault::open(db, config.vault).await?.put(secret).await
         }
         _ => bail!(USAGE),

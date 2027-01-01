@@ -26,7 +26,7 @@ use crate::library::is_slug;
 use crate::refuse;
 use crate::refused::{self, Refused};
 use crate::tools::{self, Once, Order, Plan, Problem, Tool, rejected};
-use crate::vault::{self, Purpose, Vault};
+use crate::vault::{Purpose, Vault};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "mcp", steps: &[include_str!("schema.sql")] };
 
@@ -279,11 +279,11 @@ impl Mcp {
 
     /// 怎么连，以这个 agent 的身份。它不能用某个 secret 就是拒绝。
     async fn route(&self, agent: AgentId, name: &str) -> Result<Route> {
-        let name = name.to_string();
+        let (name, vault) = (name.to_string(), self.vault.clone());
         let route = move |tx: &Transaction| {
             let Agent { config, .. } = agents::get(tx, agent)?;
             let Server { transport, .. } = get(tx, &name)?;
-            let secrets = vault::issue(tx, agent, transport.secrets()?, Purpose::Mcp)?;
+            let secrets = vault.issue_in(tx, agent, transport.secrets()?, Purpose::Mcp)?;
             Ok(Route { agent, workspace: config.workspace, transport, secrets })
         };
         self.db.read(route).await

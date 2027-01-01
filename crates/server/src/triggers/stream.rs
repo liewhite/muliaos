@@ -18,7 +18,7 @@ use crate::db::After;
 use crate::execution::{self, Call, ClientId, Execution, Settled, SubmitError, WhyUnknown};
 use crate::refused;
 use crate::tools;
-use crate::vault::{self, Purpose};
+use crate::vault::Purpose;
 
 /// 多久看一次有没有新输出：只看内存，不打扰客户端。
 const TICK: Duration = Duration::from_millis(500);
@@ -300,7 +300,8 @@ impl Triggers {
     fn launch(&self, tx: &Transaction, trigger: &mut Trigger) -> Result<After> {
         let How::Stream { command, secrets, .. } = &trigger.how else { return Ok(After::default()) };
         let workspace = crate::agents::get(tx, trigger.agent)?.config.workspace;
-        let secrets = match refused::sort(vault::issue(tx, trigger.agent, secrets.clone(), Purpose::Command))? {
+        let secrets = match refused::sort(self.0.vault.issue_in(tx, trigger.agent, secrets.clone(), Purpose::Command))?
+        {
             Ok(secrets) => secrets,
             Err(why) => return self.unlaunched(tx, trigger, &why.to_string()),
         };

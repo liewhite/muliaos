@@ -270,7 +270,7 @@ impl Triggers {
 
     fn check(&self, tx: &Transaction, agent: AgentId, how: How) -> Result<How> {
         let how = how.checked(now(), &self.0.timezone)?;
-        vault::issue(tx, agent, how.secrets().to_vec(), Purpose::Command)?;
+        vault::check(tx, agent, how.secrets(), Purpose::Command)?;
         Ok(how)
     }
 
