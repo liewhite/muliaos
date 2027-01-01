@@ -4,15 +4,16 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Transaction;
 
 use super::{Body, Entry, Mail, Progress, SessionId, Snapshot, State};
+use crate::agents::AgentId;
 use crate::db::{json, now};
 use crate::models::ModelRef;
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "sessions", steps: &[include_str!("schema.sql")] };
 
-pub fn create(tx: &Transaction, id: SessionId, agent: &str, model: Option<&ModelRef>) -> Result<()> {
+pub fn create(tx: &Transaction, id: SessionId, agent: AgentId, model: Option<&ModelRef>) -> Result<()> {
     tx.execute(
         "INSERT INTO session (id, agent, model, state, created_at) VALUES (?1, ?2, ?3, 'idle', ?4)",
-        (id.to_string(), agent, model.map(ModelRef::to_string), now()),
+        (id.to_string(), agent.to_string(), model.map(ModelRef::to_string), now()),
     )?;
     Ok(())
 }
@@ -40,7 +41,7 @@ pub fn set_state(tx: &Transaction, id: SessionId, state: &State) -> Result<()> {
     Ok(())
 }
 
-fn head(tx: &Transaction, id: SessionId) -> Result<(String, Option<ModelRef>, State)> {
+fn head(tx: &Transaction, id: SessionId) -> Result<(AgentId, Option<ModelRef>, State)> {
     type Row = (String, Option<String>, String, Option<String>);
     let (agent, model, state, error): Row = tx
         .query_row("SELECT agent, model, state, error FROM session WHERE id = ?1", [id.to_string()], |r| {
@@ -54,7 +55,40 @@ fn head(tx: &Transaction, id: SessionId) -> Result<(String, Option<ModelRef>, St
         (other, error) => anyhow::bail!("session {id} is in an impossible state: {other} {error:?}"),
     };
     let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
-    Ok((agent, model, state))
+    Ok((agent.parse()?, model, state))
+}
+
+pub fn agent(tx: &Transaction, id: SessionId) -> Result<AgentId> {
+    Ok(head(tx, id)?.0)
+}
+
+/// 开始一次运行。
+pub fn begin(tx: &Transaction, id: SessionId, system: &str) -> Result<()> {
+    tx.execute("UPDATE session SET system = ?2 WHERE id = ?1", (id.to_string(), system))?;
+    set_state(tx, id, &State::Running)
+}
+
+/// 有会话还有事要做，或者有命令没收尾。
+pub fn is_busy(tx: &Transaction, agent: AgentId) -> Result<bool> {
+    let busy = "SELECT EXISTS (
+        SELECT 1 FROM session WHERE agent = ?1 AND (
+          state = 'running'
+          OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)
+          OR EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open)))";
+    Ok(tx.query_row(busy, [agent.to_string()], |r| r.get(0))?)
+}
+
+pub fn remove_all(tx: &Transaction, agent: AgentId) -> Result<()> {
+    const ITS: &str = "session_id IN (SELECT id FROM session WHERE agent = ?1)";
+    for delete in [
+        format!("DELETE FROM tool_call WHERE entry_id IN (SELECT id FROM entry WHERE {ITS})"),
+        format!("DELETE FROM entry WHERE {ITS}"),
+        format!("DELETE FROM mail WHERE {ITS}"),
+        "DELETE FROM session WHERE agent = ?1".into(),
+    ] {
+        tx.execute(&delete, [agent.to_string()])?;
+    }
+    Ok(())
 }
 
 /// 决定下一步要看的。
@@ -152,16 +186,28 @@ pub fn snapshot(tx: &Transaction, id: SessionId) -> Result<Snapshot> {
     Ok(Snapshot { agent, model, state, entries: entries(tx, id, 0)?, queued: queued(tx, id)? })
 }
 
-/// 做下一步要用的：哪个 agent、指定的模型、模型看得到的时间线。
+/// 模型看得到的时间线。
+pub fn visible(tx: &Transaction, id: SessionId) -> Result<Vec<Entry>> {
+    entries(tx, id, visible_from(tx, id)?)
+}
+
+/// 做下一步要用的。
 pub struct Work {
-    pub agent: String,
+    pub agent: AgentId,
+    /// 这个会话指定的
     pub model: Option<ModelRef>,
+    /// 这次运行的固定说明
+    pub system: String,
+    /// 模型看得到的时间线
     pub visible: Vec<Entry>,
 }
 
 pub fn work(tx: &Transaction, id: SessionId) -> Result<Work> {
     let (agent, model, _) = head(tx, id)?;
-    Ok(Work { agent, model, visible: entries(tx, id, visible_from(tx, id)?)? })
+    let system: Option<String> =
+        tx.query_row("SELECT system FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?;
+    let system = system.with_context(|| format!("session {id} has never run"))?;
+    Ok(Work { agent, model, system, visible: visible(tx, id)? })
 }
 
 /// 用户亲手发的全部消息，从新到旧。

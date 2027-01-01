@@ -1,34 +1,20 @@
-use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
-use muliao_server::execution::{self, Execution, Reveal, RevealError, SecretRef, SecretSource};
+use anyhow::{Context, Result, bail};
+use muliao_server::execution::{self, Execution};
 use muliao_server::models::Models;
-use muliao_server::sessions::{Agents, ProfileOf, Sessions};
-use muliao_server::{Config, tools};
+use muliao_server::roster::NewAgent;
+use muliao_server::sessions::Sessions;
+use muliao_server::vault::{self, Secret, Vault};
+use muliao_server::{Config, DataLock, agents, db::Db};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
-       muliao-server client add <config.toml> <name>";
-
-/// vault 还没做：要 secret 的执行都不开始。
-struct NoVault;
-
-impl SecretSource for NoVault {
-    fn reveal(&self, _: BTreeMap<String, SecretRef>) -> Reveal {
-        Box::pin(async { Err(RevealError::Denied("this server has no secrets yet".into())) })
-    }
-}
-
-/// agent 的资料还没做：建不了会话。
-struct NoAgents;
-
-impl Agents for NoAgents {
-    fn profile(&self, name: &str) -> ProfileOf {
-        let name = name.to_string();
-        Box::pin(async move { bail!("this server has no agents yet, so no {name}") })
-    }
-}
+       muliao-server key                                      print a new vault.key
+       muliao-server client add <config.toml> <name>
+       muliao-server agent add <config.toml> <agent.toml>
+       muliao-server secret set <config.toml> <NAME> <shell|scripts> <description>   reads the value from stdin";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,30 +24,66 @@ async fn main() -> Result<()> {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["serve", config] => serve(Config::load(Path::new(config))?).await,
+        ["serve", config] => serve(load(config)?).await,
+        ["key"] => {
+            println!("{}", vault::new_key());
+            Ok(())
+        }
         ["client", "add", config, name] => {
-            let config = Config::load(Path::new(config))?;
-            // 服务端在跑就用它的库，没在跑就自己占住
-            let lock = config.lock()?;
-            let db = match &lock {
-                Some(lock) => config.migrate_db(lock)?,
-                None => config.open_db()?,
-            };
+            let (db, _lock) = open(&load(config)?)?;
             let (id, token) = execution::add_client(&db, name).await?;
             println!("client {id}\ntoken = \"{token}\"");
             Ok(())
         }
+        ["agent", "add", config, agent] => {
+            let config = load(config)?;
+            let text = std::fs::read_to_string(agent).with_context(|| format!("read {agent}"))?;
+            let new: NewAgent = toml::from_str(&text).with_context(|| format!("parse {agent}"))?;
+            let (db, _lock) = open(&config)?;
+            let vault = Vault::open(db.clone(), config.vault).await?;
+            let (roster, _) = muliao_server::tools(&db, &vault, Models::new(config.models)?);
+            let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
+            println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
+            Ok(())
+        }
+        ["secret", "set", config, name, usage, description] => {
+            let config = load(config)?;
+            let usage = usage.parse().map_err(anyhow::Error::msg)?;
+            let mut value = String::new();
+            std::io::stdin().read_to_string(&mut value).context("read the value from stdin")?;
+            // 多行的（如私钥）要留着中间的换行，只去掉 echo 加的那一个
+            let value = value.strip_suffix('\n').unwrap_or(&value).to_string();
+            let (db, _lock) = open(&config)?;
+            let secret =
+                Secret { name: name.to_string(), owner: None, description: description.to_string(), usage, value };
+            Vault::open(db, config.vault).await?.put(secret).await
+        }
         _ => bail!(USAGE),
     }
+}
+
+fn load(path: &str) -> Result<Config> {
+    Config::load(Path::new(path))
+}
+
+/// 服务端在跑就用它的库，没在跑就自己占住。
+fn open(config: &Config) -> Result<(Db, Option<DataLock>)> {
+    let lock = config.lock()?;
+    let db = match &lock {
+        Some(lock) => config.migrate_db(lock)?,
+        None => config.open_db()?,
+    };
+    Ok((db, lock))
 }
 
 async fn serve(config: Config) -> Result<()> {
     let Some(lock) = config.lock()? else { bail!("another muliao-server is using {}", config.data_dir.display()) };
     let db = config.migrate_db(&lock)?;
     let models = Models::new(config.models)?;
-    let execution = Execution::start(db.clone(), Arc::new(NoVault)).await?;
-    let _sessions =
-        Sessions::start(db, execution.clone(), models, Arc::new(NoAgents), tools::builtin(), config.sessions).await?;
+    let vault = Vault::open(db.clone(), config.vault).await?;
+    let (_, tools) = muliao_server::tools(&db, &vault, models.clone());
+    let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
+    let _sessions = Sessions::start(db, execution.clone(), models, tools, config.sessions).await?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端

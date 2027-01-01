@@ -19,9 +19,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, ensure};
-use muliao_protocol::{
-    Attempt, CallId, Done, Epoch, Failure, FileChunk, JournalId, MAX_REQUEST, Primitive, ReadFile, Secrets,
-};
+use muliao_protocol::{Attempt, CallId, Done, Epoch, Failure, JournalId, MAX_REQUEST, Machine, Primitive, Secrets};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -274,8 +272,8 @@ impl Execution {
         Ok(Notice { execution: self.clone(), client: Some(client) })
     }
 
-    /// 读一段文件并等到结果。没有副作用，所以编号不用存：中途不等了或者重启，它就作废，再读一次就是。
-    pub async fn read(&self, request: Request<ReadFile>) -> Result<Settled<FileChunk>, SubmitError> {
+    /// 做一件重来多少次都一样的事并等到结果，比如读文件。编号不用存：中途不等了或者重启，它就作废，再做一次就是。
+    pub async fn repeatable<P: Primitive>(&self, request: Request<P>) -> Result<Settled<P::Done>, SubmitError> {
         let (me, call) = (self.clone(), Call::new());
         let (mut reply, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -297,13 +295,13 @@ impl Execution {
             };
             match me.0.db.write(forget).await {
                 Ok((_, notice)) => notice.send(),
-                Err(e) => tracing::error!("forget a read: {e:#}"),
+                Err(e) => tracing::error!("forget a repeatable execution: {e:#}"),
             }
             if let Some(done) = done {
                 let _ = reply.send(done);
             }
         });
-        result.await.context("the read panicked")?
+        result.await.context("the execution panicked")?
     }
 
     /// 在调用方的写事务里说不要了，不论走到哪一步：要求结束，以后有了结局自动忘掉。返回现在知道的：已经有的结局，
@@ -406,6 +404,19 @@ pub async fn add_client(db: &Db, name: &str) -> Result<(ClientId, String)> {
     let hash = token_hash(&token);
     db.write(move |tx| store::add_client(tx, id, &name, &hash)).await?;
     Ok((id, token))
+}
+
+/// 还在、没被移除的客户端。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    pub id: ClientId,
+    pub name: String,
+    /// 连上过才知道
+    pub machine: Option<Machine>,
+}
+
+pub fn clients(tx: &Transaction) -> Result<Vec<Client>> {
+    store::clients(tx)
 }
 
 fn token_hash(token: &str) -> String {

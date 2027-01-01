@@ -214,7 +214,7 @@ impl Done {
 
 /// 一种操作和它的结果类型：提交什么，就只会等到什么。
 pub trait Primitive: Into<Operation> + Send + Sync + 'static {
-    type Done;
+    type Done: Send;
     /// 不是这种操作的结果就是 None。
     fn done(done: Done) -> Option<Self::Done>;
 }

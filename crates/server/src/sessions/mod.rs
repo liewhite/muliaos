@@ -1,6 +1,6 @@
 //! 会话：收消息，让 agent 干活，直到它说完。设计见 docs/rewrite.md「会话与 agent 循环」。
 //!
-//! 别处只用 [`Sessions`] 的方法；agent 是什么样由 [`Agents`] 提供。
+//! 别处用 [`Sessions`] 的方法；要和别的领域一起改库的，用这里在事务里做的函数。
 
 mod driver;
 mod prompt;
@@ -9,19 +9,20 @@ mod timeline;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::agents::{self, AgentId};
 use crate::db::{Db, Schema};
 use crate::execution::Execution;
 use crate::models::{ModelRef, Models, Part, Stop, Turn, Usage};
-use crate::tools::{Output, Running, Tool, Workspace};
+use crate::refuse;
+use crate::tools::{Output, Running, Tool};
 
 pub const SCHEMA: Schema = store::SCHEMA;
 
@@ -56,26 +57,6 @@ impl std::str::FromStr for SessionId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         s.parse().map(Self)
     }
-}
-
-// ---- 端口 ----
-
-/// 一个 agent 现在的样子。
-#[derive(Debug, Clone)]
-pub struct Profile {
-    pub name: String,
-    pub description: String,
-    /// 不给就用全局默认的
-    pub model: Option<ModelRef>,
-    pub workspace: Workspace,
-}
-
-pub type ProfileOf = Pin<Box<dyn Future<Output = Result<Profile>> + Send>>;
-
-/// agent 从哪里来。每次请求模型和执行工具之前都取一次，所以改动马上生效。
-pub trait Agents: Send + Sync {
-    /// 没有这个 agent 是错误。
-    fn profile(&self, name: &str) -> ProfileOf;
 }
 
 // ---- 会话里有什么 ----
@@ -180,7 +161,7 @@ impl Progress {
 /// 一个会话的全部内容。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
-    pub agent: String,
+    pub agent: AgentId,
     pub model: Option<ModelRef>,
     pub state: State,
     pub entries: Vec<Entry>,
@@ -211,6 +192,8 @@ pub enum SessionError {
     NoSuchSession,
     #[error("only a failed session can be retried")]
     NotFailed,
+    #[error("the agent is archived")]
+    Archived,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -224,7 +207,6 @@ struct Inner {
     db: Db,
     execution: Execution,
     models: Models,
-    agents: Arc<dyn Agents>,
     tools: Vec<Tool>,
     compact_above: u64,
     timezone: jiff::tz::TimeZone,
@@ -240,7 +222,6 @@ impl Sessions {
         db: Db,
         execution: Execution,
         models: Models,
-        agents: Arc<dyn Agents>,
         tools: Vec<Tool>,
         settings: Settings,
     ) -> Result<Self> {
@@ -254,7 +235,6 @@ impl Sessions {
             db,
             execution,
             models,
-            agents,
             tools,
             compact_above,
             timezone,
@@ -267,25 +247,41 @@ impl Sessions {
     }
 
     /// 新建。`model` 只用于这个会话，以后不变；不给就跟着 agent。
-    pub async fn create(&self, agent: &str, model: Option<ModelRef>) -> Result<SessionId> {
-        let profile = self.0.agents.profile(agent).await?;
+    pub async fn create(&self, agent: AgentId, model: Option<ModelRef>) -> Result<SessionId, SessionError> {
         let id = SessionId(Uuid::new_v4());
-        self.0.db.write(move |tx| store::create(tx, id, &profile.name, model.as_ref())).await?;
-        Ok(id)
+        let create = move |tx: &Transaction| {
+            if agents::get(tx, agent)?.archived {
+                return Ok(Err(SessionError::Archived));
+            }
+            store::create(tx, id, agent, model.as_ref())?;
+            Ok(Ok(id))
+        };
+        self.0.db.write(create).await?
     }
 
     /// 发一条消息。正在运行就在下一次请求模型时一起交给它，否则开始运行。
     pub async fn send(&self, id: SessionId, mail: Mail) -> Result<(), SessionError> {
-        self.change(id, move |tx| store::enqueue(tx, id, &mail).map(Ok)).await
+        self.change(id, move |tx| match works(tx, id)? {
+            true => store::enqueue(tx, id, &mail).map(Ok),
+            false => Ok(Err(SessionError::Archived)),
+        })
+        .await
     }
 
     /// 失败的会话从停下的地方接着做。
     pub async fn retry(&self, id: SessionId) -> Result<(), SessionError> {
-        self.change(id, move |tx| match store::situation(tx, id)?.state {
-            State::Failed(_) => store::set_state(tx, id, &State::Running).map(Ok),
-            State::Idle | State::Running => Ok(Err(SessionError::NotFailed)),
-        })
-        .await
+        let retry = move |tx: &Transaction| {
+            let store::Situation { state, queued, .. } = store::situation(tx, id)?;
+            match state {
+                State::Idle | State::Running => return Ok(Err(SessionError::NotFailed)),
+                State::Failed(_) if !works(tx, id)? => return Ok(Err(SessionError::Archived)),
+                // 还有消息没收下：叫醒之后会开始新的一次运行
+                State::Failed(_) if queued => {}
+                State::Failed(_) => store::set_state(tx, id, &State::Running)?,
+            }
+            Ok(Ok(()))
+        };
+        self.change(id, retry).await
     }
 
     /// 停下，返回时已经停好。做到一半的都留下来；排着队的消息留在时间线里，不再处理。
@@ -313,10 +309,10 @@ impl Sessions {
     async fn change(
         &self,
         id: SessionId,
-        work: impl FnOnce(&rusqlite::Transaction) -> Result<Result<(), SessionError>> + Send + 'static,
+        work: impl FnOnce(&Transaction) -> Result<Result<(), SessionError>> + Send + 'static,
     ) -> Result<(), SessionError> {
         let me = self.clone();
-        let work = move |tx: &rusqlite::Transaction| match store::exists(tx, id)? {
+        let work = move |tx: &Transaction| match store::exists(tx, id)? {
             true => work(tx),
             false => Ok(Err(SessionError::NoSuchSession)),
         };
@@ -331,4 +327,24 @@ impl Sessions {
     fn lives(&self) -> MutexGuard<'_, HashMap<SessionId, Live>> {
         self.0.live.lock().expect("no code panics while holding the live state")
     }
+}
+
+/// 这个会话的 agent 接不接活。
+fn works(tx: &Transaction, id: SessionId) -> Result<bool> {
+    Ok(!agents::get(tx, store::agent(tx, id)?)?.archived)
+}
+
+// ---- 随 agent 一起改的 ----
+
+/// 有会话还有事没做完就拒绝。
+pub fn require_idle(tx: &Transaction, agent: AgentId) -> Result<()> {
+    if store::is_busy(tx, agent)? {
+        refuse!("它还有会话没做完（在运行，或有命令没收尾），等它做完，或请用户先停掉");
+    }
+    Ok(())
+}
+
+/// agent 要删除了：它的会话全部删掉。要先 [`require_idle`]。
+pub fn release_agent(tx: &Transaction, agent: AgentId) -> Result<()> {
+    store::remove_all(tx, agent)
 }

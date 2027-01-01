@@ -2,6 +2,12 @@
 
 use std::ops::Range;
 
+/// serde 说类型或值不对时会带上原值，里面可能有密钥；只取「应当是什么」。别的原因是 None。
+pub fn expected(why: &str) -> Option<&str> {
+    let (head, expected) = why.rsplit_once(", expected ")?;
+    head.starts_with("invalid ").then_some(expected)
+}
+
 /// 一行最多显示多少字符。
 const MAX_LINE: usize = 4000;
 /// 改完回显时，改动处前后各带几行。

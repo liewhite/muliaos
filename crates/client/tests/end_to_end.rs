@@ -234,13 +234,13 @@ fn abandoned_work_disappears() {
     // 读文件不留痕迹：读完、中途不等了、等到一半重启
     fs::write(w.work().join("f"), "hi").unwrap();
     let reading = || request(w.id, &w.work(), read("f"), &[]);
-    let Settled::Done(chunk) = w.server.block(w.server.execution.read(reading())).unwrap() else { panic!() };
+    let Settled::Done(chunk) = w.server.block(w.server.execution.repeatable(reading())).unwrap() else { panic!() };
     assert_eq!(chunk.content.0, b"hi");
     until("it is gone", || w.server.executions() == 0);
     client.quit();
     let start = |server: &Server| {
         let (execution, request) = (server.execution.clone(), reading());
-        let task = server.spawn(async move { execution.read(request).await });
+        let task = server.spawn(async move { execution.repeatable(request).await });
         until("it waits", || server.executions() == 1);
         task
     };

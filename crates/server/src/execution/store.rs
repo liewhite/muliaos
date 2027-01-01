@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use muliao_protocol::{CallId, Epoch, JournalId, Machine, Operation, Outcome, Seq};
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::{ClientId, SecretRef, Settled, WhyNot, WhyUnknown};
+use super::{Client, ClientId, SecretRef, Settled, WhyNot, WhyUnknown};
 use crate::db::{json, now};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "execution", steps: &[include_str!("schema.sql")] };
@@ -33,6 +33,16 @@ pub fn add_client(tx: &Transaction, id: ClientId, name: &str, token_hash: &str) 
         (id.to_string(), name, token_hash, now()),
     )?;
     Ok(())
+}
+
+pub fn clients(tx: &Transaction) -> Result<Vec<Client>> {
+    let mut stmt = tx.prepare("SELECT id, name, machine FROM client WHERE token_hash IS NOT NULL ORDER BY name")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)))?;
+    rows.map(|row| {
+        let (id, name, machine) = row?;
+        Ok(Client { id: id.parse()?, name, machine: machine.map(|m| json(&m)).transpose()? })
+    })
+    .collect()
 }
 
 /// 移除：不能再连，没结局的执行都有了结局，返回它们。

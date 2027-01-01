@@ -14,13 +14,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use muliao_protocol::{CallId, Primitive, Secrets, Shell};
+use muliao_server::agents::AgentId;
 use muliao_server::db::Db;
 use muliao_server::execution::{
     self, Call, ClientId, Execution, Request, Reveal, RevealError, SecretRef, SecretSource, Settled, SubmitError,
 };
 use muliao_server::models::Models;
-use muliao_server::sessions::{Agents, Profile, ProfileOf, Sessions};
-use muliao_server::tools::{self, Workspace};
+use muliao_server::roster::{NewAgent, Roster};
+use muliao_server::sessions::Sessions;
+use muliao_server::vault::Vault;
 use muliao_server::{Config, DataLock};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -48,26 +50,13 @@ impl SecretSource for TestVault {
     }
 }
 
-/// agent 名就写明了它的工作目录：`<客户端>|<路径>`。
-struct TestAgents;
-
-impl Agents for TestAgents {
-    fn profile(&self, name: &str) -> ProfileOf {
-        let profile = name.split_once('|').map(|(client, path)| Profile {
-            name: name.into(),
-            description: "测试".into(),
-            model: None,
-            workspace: Workspace { client: client.parse().unwrap(), path: path.into() },
-        });
-        Box::pin(async { profile.ok_or_else(|| anyhow::anyhow!("no such agent")) })
-    }
-}
-
 pub struct Server {
     runtime: Runtime,
     db: Db,
     pub execution: Execution,
     pub sessions: Sessions,
+    pub vault: Vault,
+    roster: Roster,
     models: SocketAddr,
     pub address: SocketAddr,
     _lock: DataLock,
@@ -76,29 +65,39 @@ pub struct Server {
 impl Server {
     pub fn start(data: &Path, address: Option<SocketAddr>) -> Self {
         // 没人监听的端口
-        Self::with_models(data, address, "127.0.0.1:9".parse().unwrap())
+        Self::start_with(data, address, "127.0.0.1:9".parse().unwrap(), |_| Arc::new(TestVault::default()))
     }
 
-    /// `models`：假的模型服务商在哪里。
+    /// `models`：假的模型服务商在哪里。用真的 vault。
     pub fn with_models(data: &Path, address: Option<SocketAddr>, models: SocketAddr) -> Self {
+        Self::start_with(data, address, models, |vault| Arc::new(vault.clone()))
+    }
+
+    fn start_with(
+        data: &Path,
+        address: Option<SocketAddr>,
+        models: SocketAddr,
+        secrets: impl FnOnce(&Vault) -> Arc<dyn SecretSource>,
+    ) -> Self {
         let listener = TcpListener::bind(address.unwrap_or("127.0.0.1:0".parse().unwrap())).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let runtime = Runtime::new().unwrap();
         let config = config(data, address, models);
         let lock = config.lock().unwrap().expect("no other server uses this data");
-        let (db, execution, sessions) = runtime.block_on(async {
+        let (db, execution, sessions, vault, roster) = runtime.block_on(async {
             let db = config.migrate_db(&lock).unwrap();
-            let execution = Execution::start(db.clone(), Arc::new(TestVault::default())).await.unwrap();
+            let vault = Vault::open(db.clone(), config.vault).await.unwrap();
+            let execution = Execution::start(db.clone(), secrets(&vault)).await.unwrap();
             let models = Models::new(config.models).unwrap();
-            let (agents, tools) = (Arc::new(TestAgents), tools::builtin());
-            let sessions = Sessions::start(db.clone(), execution.clone(), models, agents, tools, config.sessions);
+            let (roster, tools) = muliao_server::tools(&db, &vault, models.clone());
+            let sessions = Sessions::start(db.clone(), execution.clone(), models, tools, config.sessions);
             let sessions = sessions.await.unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             tokio::spawn(axum_serve(listener, execution.clone()));
-            (db, execution, sessions)
+            (db, execution, sessions, vault, roster)
         });
-        Self { runtime, db, execution, sessions, models, address, _lock: lock }
+        Self { runtime, db, execution, sessions, vault, roster, models, address, _lock: lock }
     }
 
     /// 像进程被杀一样停下，返回地址以便原地重起。
@@ -118,8 +117,24 @@ impl Server {
     }
 
     pub fn add_client(&self, data: &Path) -> (ClientId, String) {
+        self.add_client_named(data, "test")
+    }
+
+    pub fn add_client_named(&self, data: &Path, name: &str) -> (ClientId, String) {
         let config = config(data, self.address, self.models);
-        self.block(async { execution::add_client(&config.open_db().unwrap(), "test").await.unwrap() })
+        self.block(async { execution::add_client(&config.open_db().unwrap(), name).await.unwrap() })
+    }
+
+    /// 连上过，知道了它是什么机器。
+    pub fn knows(&self, client: ClientId) -> bool {
+        let clients = self.block(self.db.read(execution::clients)).unwrap();
+        clients.iter().any(|c| c.id == client && c.machine.is_some())
+    }
+
+    /// 其余字段见 [`NewAgent`]。
+    pub fn add_agent(&self, client: ClientId, new: serde_json::Value) -> AgentId {
+        let (roster, new): (_, NewAgent) = (self.roster.clone(), serde_json::from_value(new).unwrap());
+        self.block(self.db.write(move |tx| Ok(roster.create(tx, new, Some(client))?.id))).unwrap()
     }
 
     pub fn submit<P: Primitive>(&self, client: ClientId, cwd: &Path, operation: P) -> Call<P> {
@@ -164,6 +179,8 @@ fn config(data: &Path, listen: SocketAddr, models: SocketAddr) -> Config {
         r#"
         data_dir = "{}"
         listen = "{listen}"
+        [vault]
+        key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
         [sessions]
         compact_above = 10000
         [models]
@@ -209,7 +226,10 @@ impl Client {
         let config = state.with_extension("toml");
         let text = format!("server = \"ws://{server}\"\ntoken = \"{token}\"\nstate_dir = \"{}\"\n", state.display());
         fs::write(&config, text).unwrap();
-        Self(Command::new(env!("CARGO_BIN_EXE_muliao-client")).arg(&config).spawn().unwrap())
+        // 不碰这台机器真的主目录
+        let home = state.with_extension("home");
+        fs::create_dir_all(&home).unwrap();
+        Self(Command::new(env!("CARGO_BIN_EXE_muliao-client")).arg(&config).env("HOME", home).spawn().unwrap())
     }
 
     /// SIGKILL，像掉电或崩溃。

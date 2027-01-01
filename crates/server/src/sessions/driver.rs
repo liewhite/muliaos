@@ -15,8 +15,11 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
 
 use super::timeline::{self, Open, Step};
-use super::{Body, Doing, End, Entry, Live, Profile, Progress, Reply, SessionId, Sessions, State, prompt, store};
+use super::{Body, Doing, End, Entry, Live, Progress, Reply, SessionId, Sessions, State, prompt, store};
+use crate::agents::access::{Action, Permissions};
+use crate::agents::{self, Agent};
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
+use crate::refused::{self, Refused};
 use crate::tools::{Context, Order, Output, Plan, Problem, Submitted, Tool};
 
 /// 一时的失败，第一次等多久再试，以后翻倍。
@@ -51,8 +54,10 @@ struct Trouble {
 
 /// 库里没有，只在这一步里要用的。
 struct Ready {
-    profile: Profile,
+    agent: Agent,
+    permissions: Permissions,
     model: ModelRef,
+    system: String,
     visible: Vec<Entry>,
 }
 
@@ -151,30 +156,35 @@ impl Sessions {
     async fn begin(&self, id: SessionId) -> Result<()> {
         let context = prompt::context(&jiff::Zoned::now().with_time_zone(self.0.timezone.clone()));
         let begin = move |tx: &Transaction| {
+            let system = prompt::system(tx, &agents::get(tx, store::agent(tx, id)?)?)?;
             store::append(tx, id, &Body::Context { text: context }, &[])?;
             store::take_mail(tx, id)?;
-            store::set_state(tx, id, &State::Running)
+            store::begin(tx, id, &system)
         };
         self.0.db.write(begin).await
     }
 
-    async fn ready(&self, work: store::Work) -> Result<Ready> {
-        let store::Work { agent, model, visible } = work;
-        let profile = self.0.agents.profile(&agent).await?;
-        let model = model.or_else(|| profile.model.clone()).unwrap_or_else(|| self.0.models.default_model().clone());
-        Ok(Ready { profile, model, visible })
+    /// agent 的配置和权限每次都重新看，所以改动马上生效。
+    fn ready(&self, tx: &Transaction, id: SessionId) -> Result<Ready> {
+        let store::Work { agent, model, system, visible } = store::work(tx, id)?;
+        let (agent, permissions) = (agents::get(tx, agent)?, agents::permissions(tx, agent)?);
+        let model = model.or_else(|| agent.config.model.clone());
+        let model = model.unwrap_or_else(|| self.0.models.default_model().clone());
+        Ok(Ready { agent, permissions, model, system, visible })
     }
 
     // ---- 请求模型 ----
 
     async fn ask(&self, id: SessionId) -> Result<()> {
         // 中途来的消息这时一起交给它
+        let me = self.clone();
         let work = move |tx: &Transaction| {
             store::take_mail(tx, id)?;
-            store::work(tx, id)
+            me.ready(tx, id)
         };
-        let Ready { profile, model, visible } = self.ready(self.0.db.write(work).await?).await?;
-        let request = prompt::request(id, &profile, &self.0.tools, &visible);
+        let Ready { permissions, model, system, visible, .. } = self.0.db.write(work).await?;
+        let tools = self.0.tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let request = prompt::request(id, system, tools, &visible);
         if timeline::should_compact(&visible, self.0.compact_above) {
             return self.compact(id, model, prompt::compaction(request)).await;
         }
@@ -254,10 +264,12 @@ impl Sessions {
 
     /// 做接下来能一起做的几个调用。
     async fn call_tools(&self, id: SessionId) -> Result<()> {
-        let Ready { profile, visible, .. } = self.ready(self.0.db.read(move |tx| store::work(tx, id)).await?).await?;
-        let context = Context { workspace: profile.workspace, execution: self.0.execution.clone() };
+        let me = self.clone();
+        let Ready { agent, permissions, visible, .. } = self.0.db.read(move |tx| me.ready(tx, id)).await?;
+        let workspace = agent.config.workspace;
+        let context = Context { agent: agent.id, workspace, execution: self.0.execution.clone() };
         let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
-        let batch = batch.into_iter().map(|open| self.call_tool(open, context.clone()));
+        let batch = batch.into_iter().map(|open| self.call_tool(open, context.clone(), &permissions));
         // 一个出错，也等其余的做完
         join_all(batch).await.into_iter().collect()
     }
@@ -266,7 +278,7 @@ impl Sessions {
         self.0.tools.iter().find(|t| t.name == name)
     }
 
-    async fn call_tool(&self, open: Open, context: Context) -> Result<()> {
+    async fn call_tool(&self, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
         let Open { entry, position, call: ToolCall { name, args, .. }, progress } = open;
         let db = &self.0.db;
         let finish = move |tx: &Transaction, output| store::advance(tx, entry, position, &Progress::Done { output });
@@ -274,12 +286,20 @@ impl Sessions {
             Progress::Done { .. } => return Ok(()),
             Progress::Acting { running } => running,
             Progress::Waiting => {
-                let Some(tool) = self.tool(&name) else {
-                    let output = Output::error(format!("没有叫 {name} 的工具"));
+                let usable = |tool: &&Tool| permissions.may(Action::Use, &tool.item());
+                let Some(tool) = self.tool(&name).filter(usable) else {
+                    let output = Output::error(format!("没有叫 {name} 的工具，或者你不能用它"));
                     return db.write(move |tx| finish(tx, output)).await;
                 };
                 let action = match tool.prepare(&args, context).await {
                     Ok(Plan::Act(action)) => action,
+                    Ok(Plan::Commit(change)) => {
+                        let commit = move |tx: &Transaction| {
+                            let done = refused::attempt(tx, change)?;
+                            finish(tx, done.unwrap_or_else(|Refused(why)| Output::error(why)))
+                        };
+                        return db.write(commit).await;
+                    }
                     Ok(Plan::Answer(text)) => return db.write(move |tx| finish(tx, Output::ok(text))).await,
                     Err(Problem::Rejected(why)) => return db.write(move |tx| finish(tx, Output::error(why))).await,
                     Err(Problem::Internal(e)) => return Err(e.context(format!("工具 {name}"))),
@@ -327,8 +347,7 @@ impl Sessions {
                 return Ok(Vec::new());
             }
             let mut notices = Vec::new();
-            let store::Work { visible, .. } = store::work(tx, id)?;
-            for Entry { id: entry, calls, .. } in &visible {
+            for Entry { id: entry, calls, .. } in &store::visible(tx, id)? {
                 for (position, progress) in calls.iter().enumerate() {
                     let output = match progress {
                         Progress::Done { .. } => continue,

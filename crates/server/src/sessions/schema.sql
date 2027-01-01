@@ -1,15 +1,18 @@
 -- 会话领域。时间是 Unix 毫秒。
 
--- model 为空：用 agent 的。error：最近一次运行为什么失败，只有失败时有。
+-- agent：编号。model 为空：用 agent 的。system：最近一次运行的固定说明，开始时定下，中途改了记忆也不变；没运行过为空。
+-- error：最近一次运行为什么失败，只有失败时有。
 CREATE TABLE session (
   id         TEXT PRIMARY KEY,
   agent      TEXT NOT NULL,
   model      TEXT,
+  system     TEXT,
   state      TEXT NOT NULL CHECK (state IN ('idle', 'running', 'failed')),
   error      TEXT,
   created_at INTEGER NOT NULL,
   CHECK ((state = 'failed') = (error IS NOT NULL))
 );
+CREATE INDEX session_agent ON session (agent);
 
 -- 收到、还没交给模型的消息。
 CREATE TABLE mail (

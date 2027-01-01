@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", features = ["ws"] }
+fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
 futures-util.workspace = true
+globset = "0.4.22"
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 muliao-protocol.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
@@ -17,6 +19,7 @@ schemars = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = "0.1"
+serde_yaml_ng = "0.10.0"
 sha2.workspace = true
 thiserror = "2"
 tokio.workspace = true

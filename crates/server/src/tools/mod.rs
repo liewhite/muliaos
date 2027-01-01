@@ -2,48 +2,56 @@
 //!
 //! 一次调用分两步。**准备**读文件、核对参数，没有副作用，随时可以重来；**动手**（[`Action`]）是唯一有副作用的一步，
 //! 提交给执行领域的同一个事务里，会话存下 [`Running`]。所以服务端在任何时候重启，都能接着等原来那次的结局，
-//! 不会再做一遍。
-
-mod files;
-mod shell;
-mod text;
+//! 不会再做一遍。各个工具由它所属的领域定义。
 
 use std::pin::Pin;
 
 use anyhow::Result;
-use muliao_protocol::{CallId, Effect, Failure, Primitive, Shell, ShellDone, WriteFiles};
+use muliao_protocol::{CallId, Effect, Failure, Primitive, Shell, ShellDone, ShellEnd, WriteFiles};
 use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::execution::{self, Call, ClientId, Execution, Notice, Request, Settled, SubmitError, WhyNot, WhyUnknown};
-
-/// 平台自带的工具。
-pub fn builtin() -> Vec<Tool> {
-    vec![shell::run_shell(), files::read_file(), files::write_file(), files::edit_file()]
-}
-
-/// 一个 agent 的工作目录在哪里。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Workspace {
-    pub client: ClientId,
-    pub path: String,
-}
-
-impl Workspace {
-    fn request<P>(&self, operation: P) -> Request<P> {
-        Request { client: self.client, cwd: self.path.clone(), secrets: Default::default(), operation }
-    }
-}
+use crate::agents::access::Item;
+use crate::agents::{AgentId, Workspace};
+use crate::execution::{self, Call, Execution, Notice, Request, Settled, SubmitError, WhyNot, WhyUnknown};
+use crate::refused::Refused;
+use crate::text::expected;
 
 /// 准备时用得到的。
 #[derive(Clone)]
 pub struct Context {
+    pub agent: AgentId,
     pub workspace: Workspace,
     pub execution: Execution,
 }
+
+impl Context {
+    /// 准备时要工作目录那边做的事，重来多少次都一样的。没做成就是拒绝。
+    pub async fn repeat<P: Primitive + Clone>(&self, operation: P) -> Result<P::Done, Problem> {
+        // 客户端或服务端中途重启过就再来，但它要是总在这件事上出错，不能没完没了
+        let mut last = String::new();
+        for _ in 0..ATTEMPTS {
+            let request = self.workspace.request(operation.clone(), Default::default());
+            return match self.execution.repeatable(request).await {
+                Ok(Settled::Done(done)) => Ok(done),
+                Ok(Settled::Failed(failure)) => Err(rejected(failure.message)),
+                Ok(unsettled @ (Settled::NotExecuted(_) | Settled::Unknown(_))) => {
+                    last = done(unsettled).err().map(|o| o.text).unwrap_or_default();
+                    continue;
+                }
+                Err(SubmitError::NoSuchClient) => Err(rejected(NO_CLIENT)),
+                Err(SubmitError::TooLarge(size)) => Err(rejected(format!("内容太大（编码后 {size} 字节）"))),
+                Err(SubmitError::Internal(e)) => Err(Problem::Internal(e)),
+            };
+        }
+        Err(rejected(format!("试了 {ATTEMPTS} 次都没做完，最后一次：{last}")))
+    }
+}
+
+const ATTEMPTS: usize = 5;
 
 /// 同一条回复里的几个调用怎么排。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +63,22 @@ pub enum Order {
 }
 
 /// 准备好之后怎么办。
-#[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
     /// 已经有答案
     Answer(String),
-    /// 还要动手
+    /// 改平台自己的库，和存下结果在同一个事务里，所以恰好做一次
+    Commit(Change),
+    /// 要工作目录那边动手
     Act(Action),
+}
+
+/// 返回 [`Refused`] 就撤回它写下的，把原因告诉模型。
+pub type Change = Box<dyn FnOnce(&Transaction) -> Result<Output> + Send>;
+
+impl Plan {
+    pub fn commit(change: impl FnOnce(&Transaction) -> Result<Output> + Send + 'static) -> Self {
+        Self::Commit(Box::new(change))
+    }
 }
 
 #[derive(Debug)]
@@ -69,6 +87,26 @@ pub enum Problem {
     Rejected(String),
     /// 平台自己出了错：运行失败，让用户看见
     Internal(anyhow::Error),
+}
+
+pub fn rejected(why: impl Into<String>) -> Problem {
+    Problem::Rejected(why.into())
+}
+
+impl Problem {
+    /// 拒绝的话，说明在做什么。
+    pub fn during(self, doing: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Rejected(why) => Self::Rejected(format!("{doing}：{why}")),
+            Self::Internal(e) => Self::Internal(e),
+        }
+    }
+}
+
+impl From<anyhow::Error> for Problem {
+    fn from(e: anyhow::Error) -> Self {
+        e.downcast().map_or_else(Self::Internal, |Refused(why)| Self::Rejected(why))
+    }
 }
 
 type Prepared = Pin<Box<dyn Future<Output = Result<Plan, Problem>> + Send>>;
@@ -81,11 +119,13 @@ pub struct Tool {
     /// 参数的 JSON Schema，由参数类型生成
     pub parameters: Value,
     pub order: Order,
+    /// 管理类的，要专门给
+    pub admin: bool,
     prepare: Prepare,
 }
 
 impl Tool {
-    fn new<A, F>(
+    pub fn new<A, F>(
         name: &'static str,
         description: &'static str,
         order: Order,
@@ -101,7 +141,15 @@ impl Tool {
                 Err(why) => Box::pin(async { Err(Problem::Rejected(why)) }),
             }
         };
-        Self { name, description, parameters: schema::<A>(), order, prepare: Box::new(prepare) }
+        Self { name, description, parameters: schema::<A>(), order, admin: false, prepare: Box::new(prepare) }
+    }
+
+    pub fn admin(self) -> Self {
+        Self { admin: true, ..self }
+    }
+
+    pub fn item(&self) -> Item<'_> {
+        Item::Tool { name: self.name, admin: self.admin }
     }
 
     /// 准备一次调用。没有副作用，可以重来。
@@ -130,11 +178,7 @@ fn parse<A: DeserializeOwned>(args: &str) -> Result<A, String> {
             return NOT_JSON.to_string();
         }
         let why = why.to_string();
-        // 「invalid type: 值, expected 什么」只留后半句
-        let why = match why.rsplit_once(", expected ") {
-            Some((head, expected)) if head.starts_with("invalid ") => format!("应当是 {expected}"),
-            Some(_) | None => why,
-        };
+        let why = expected(&why).map(|what| format!("应当是 {what}")).unwrap_or(why);
         format!("参数不对，字段 {field}：{why}")
     })?;
     json.end().map_err(|_| NOT_JSON.to_string())?;
@@ -252,8 +296,24 @@ impl Running {
 
 const NO_CLIENT: &str = "工作目录所在的客户端已经被移除";
 
+/// 跑过了的命令怎么说给模型。
+fn describe(ShellDone { end, output }: &ShellDone) -> String {
+    let end = match end {
+        ShellEnd::Exited { code } => format!("exit_code: {code}"),
+        ShellEnd::Signaled { signal } => format!("killed by signal {signal}"),
+        ShellEnd::TimedOut => "killed after timeout".into(),
+        ShellEnd::Canceled => "killed: canceled".into(),
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut all = format!("{end}\n{}", text(&output.head.0));
+    if output.omitted > 0 {
+        all += &format!("\n[这里省略了 {} 字节]\n{}", output.omitted, text(&output.tail.0));
+    }
+    all.trim_end().to_string()
+}
+
 fn shell_output(settled: Settled<ShellDone>) -> Output {
-    done(settled).map_or_else(|not| not, |ran| Output::ok(shell::describe(&ran)))
+    done(settled).map_or_else(|not| not, |ran| Output::ok(describe(&ran)))
 }
 
 fn write_output(settled: Settled<<WriteFiles as Primitive>::Done>, text: &str) -> Output {
@@ -324,8 +384,5 @@ mod tests {
         assert_eq!(schema["properties"]["name"]["description"], "名字");
         assert_eq!(schema["additionalProperties"], false);
         assert!(!schema.to_string().contains("$ref"));
-        for tool in builtin() {
-            assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
-        }
     }
 }

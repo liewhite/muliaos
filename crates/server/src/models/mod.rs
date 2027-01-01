@@ -382,6 +382,14 @@ impl Models {
         &self.0.default
     }
 
+    pub fn has_provider(&self, model: &ModelRef) -> bool {
+        self.0.endpoints.contains_key(&model.provider)
+    }
+
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.0.endpoints.keys().map(String::as_str)
+    }
+
     /// 请求一次。`on_update` 随流调用，应当很快。丢弃这个 future 就断开。
     pub async fn request(
         &self,

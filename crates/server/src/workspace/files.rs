@@ -6,9 +6,8 @@ use muliao_protocol::{Bytes, Expect, FileChunk, Limit, MAX_CONTENT, ReadFile, Sh
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::text::{self, Edit, Listing, Locator};
-use super::{Action, Context, NO_CLIENT, Order, Plan, Problem, Tool};
-use crate::execution::{Settled, SubmitError};
+use crate::text::{self, Edit, Listing, Locator};
+use crate::tools::{Action, Context, Order, Plan, Problem, Tool, rejected};
 
 /// 一次 `read_file` 最多输出多少字符。
 const READ_BUDGET: usize = 60_000;
@@ -16,10 +15,6 @@ const READ_BUDGET: usize = 60_000;
 const MAX_READ: u64 = 32 << 20;
 /// 能改的文件最大多少字节：要整份写回，一次执行装不下更大的。
 const MAX_EDIT: u64 = MAX_CONTENT as u64;
-
-fn rejected(why: impl Into<String>) -> Problem {
-    Problem::Rejected(why.into())
-}
 
 /// 读整个文本文件。
 async fn load(context: &Context, path: &str, max: u64) -> Result<String, Problem> {
@@ -42,18 +37,8 @@ async fn load(context: &Context, path: &str, max: u64) -> Result<String, Problem
 }
 
 async fn read(context: &Context, path: &str, offset: u64) -> Result<FileChunk, Problem> {
-    loop {
-        let operation = ReadFile { path: path.into(), offset, limit: Limit::MAX };
-        return match context.execution.read(context.workspace.request(operation)).await {
-            Ok(Settled::Done(chunk)) => Ok(chunk),
-            Ok(Settled::Failed(failure)) => Err(rejected(format!("读不了 {path}：{}", failure.message))),
-            // 客户端或服务端中途重启过；读没有副作用，再读一次
-            Ok(Settled::NotExecuted(_) | Settled::Unknown(_)) => continue,
-            Err(SubmitError::NoSuchClient) => Err(rejected(NO_CLIENT)),
-            Err(SubmitError::TooLarge(_)) => Err(rejected(format!("读不了 {path}：路径太长"))),
-            Err(SubmitError::Internal(e)) => Err(Problem::Internal(e)),
-        };
-    }
+    let operation = ReadFile { path: path.into(), offset, limit: Limit::MAX };
+    context.repeat(operation).await.map_err(|e| e.during(format!("读不了 {path}")))
 }
 
 // ---- read_file ----
@@ -132,7 +117,10 @@ pub fn write_file() -> Tool {
         |WriteArgs { path, content }, context| async move {
             let done = format!("已写入 {path}（{} 行）。", content.lines().count());
             let files = vec![WriteFile { path, content: Bytes(content.into()), expect: Expect::Anything }];
-            Ok(Plan::Act(Action::Write { request: context.workspace.request(WriteFiles { files }), done }))
+            Ok(Plan::Act(Action::Write {
+                request: context.workspace.request(WriteFiles { files }, Default::default()),
+                done,
+            }))
         },
     )
 }
@@ -208,7 +196,7 @@ pub fn edit_file() -> Tool {
                     expect: Expect::Content(Sha256::of(before.as_bytes())),
                 });
             }
-            let request = context.workspace.request(WriteFiles { files });
+            let request = context.workspace.request(WriteFiles { files }, Default::default());
             Ok(Plan::Act(Action::Write { request, done: reports.join("\n\n") }))
         },
     )
