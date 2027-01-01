@@ -84,7 +84,7 @@ trait SessionConsole:
   /** 所有会话里在等用户的调用（提问与批准），先等的在前。 */
   def awaiting: IO[AppError, List[AwaitingCall]]
   def retry(id: SessionId): IO[AppError, Unit]
-  def answer(id: SessionId, call: CallKey, a: Answer): IO[AppError, Unit]
+  def answer(id: SessionId, call: CallKey, a: AnswerIn): IO[AppError, Unit]
   def compact(id: SessionId): IO[AppError, Boolean]
   def delete(id: SessionId): IO[AppError, Unit]
   def markRead(id: SessionId): IO[AppError, Unit]
@@ -137,7 +137,8 @@ object Sessions:
       driver: Driver,
       control: Control,
       clock: WaitClock,
-      agents: Agents
+      agents: Agents,
+      vault: Vault
   )
 
   private final class Live(parts: Parts) extends Sessions, SessionConsole:
@@ -145,7 +146,7 @@ object Sessions:
     import parts.kernel.*
 
     def start(p: SessionPorts): IO[AppError, Unit] =
-      val own = Contribution(tools = SessionTools.all(delegations, control, waits, workStates, agents, requests.models, zone))
+      val own = Contribution(tools = SessionTools.all(delegations, control, waits, workStates, agents, vault, requests.models, zone))
       ports.settle(p.copy(contributions = own :: p.contributions)) *> driver.start *> clock.start
 
     val agentHook: AgentHook = AgentHook("会话", control.agentCleanup, control.agentBusy)
@@ -185,7 +186,7 @@ object Sessions:
     def closeJobWait(job: JobId, letter: Option[Letter])        = waits.close(WaitKey.job(job), letter)
     def lastAnswer(id: SessionId)                               = kernel.lastAnswer(id)
     def retry(id: SessionId)                                    = control.retry(id)
-    def answer(id: SessionId, call: CallKey, a: Answer)         = control.answer(id, call, a)
+    def answer(id: SessionId, call: CallKey, a: AnswerIn)       = control.answer(id, call, a)
     def compact(id: SessionId)                                  = control.compactNow(id)
     def delete(id: SessionId)                                   = control.delete(id)
     def markRead(id: SessionId)                                 = kernel.info(id) *> ports.unread.flatMap(_.markRead(id))

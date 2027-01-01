@@ -120,7 +120,7 @@ object AgentTools:
 
   val VaultSetDef = ToolDef[ToolContext, VaultSet](
     "vault_set",
-    "把 secret 存进你的 `secrets/<KEY>.toml`：缺省加密，不保密的配置可在新建时选 `plain` 明文存（新 key 归你；改已有的要有改它的权限，保存方式沿用原来的），值不进会话记录。之后用 `run_shell(secrets=[KEY])` / `skill_run(secrets=[KEY])` 当环境变量用，或在 MCP 配置里写 `${vault:KEY}`。",
+    "把 secret 存进你的 `secrets/<KEY>.toml`：缺省加密，不保密的配置可在新建时选 `plain` 明文存（新 key 归你；改已有的要有改它的权限，保存方式沿用原来的），值不进会话记录。之后用 `run_shell(secrets=[KEY])` / `skill_run(secrets=[KEY])` 当环境变量用，或在 MCP 配置里写 `${vault:KEY}`。要用户给的密钥别让他贴进聊天（会留在会话记录里、发给模型），用 request_secret 请他在填写卡里填。",
     Access.Write,
     Scheduling.Ordered
   )

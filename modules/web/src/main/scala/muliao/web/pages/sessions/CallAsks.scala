@@ -2,11 +2,14 @@ package muliao.web.pages.sessions
 
 import com.raquo.laminar.api.L.*
 import muliao.contract.*
+import muliao.web.core.*
 import muliao.web.ui.*
 
 import scala.concurrent.Future
 
-/** 会话里在等用户的调用做成待办卡片（[[Todo]]，#1097）：等批准的调用、ask_user 的提问。会话时间线与通知页「待你处理」共用；
+import Http.ec
+
+/** 会话里在等用户的调用做成待办卡片（[[Todo]]，#1097）：等批准的调用、ask_user 的提问、request_secret 的填写卡（#2803）。会话时间线与通知页「待你处理」共用；
   * `answer` 把答复交给这次调用（会话页经它的上下文，通知页直接调答复接口）。
   */
 object CallAsks:
@@ -17,10 +20,11 @@ object CallAsks:
     ask match
       case UserAsk.Approval(summary) => approval(c, summary, since, place, answer)
       case UserAsk.Question(qs)      => question(c, qs, since, place, answer)
+      case s: UserAsk.Secret         => secret(c, s, since, place, answer)
 
   /** 拒绝、始终允许（以后同样的调用不再问，设置页可撤销）、批准。 */
   private def approval(c: CallView, summary: String, since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
-    def decide(ok: Boolean, always: Boolean) = () => answer(AnswerIn(approved = Some(ok), always = always))
+    def decide(ok: Boolean, always: Boolean) = () => answer(AnswerIn.Decision(ok, always))
     Todo.card(
       Todo.Kind.Approval,
       place,
@@ -86,6 +90,50 @@ object CallAsks:
       span("需要你回答"),
       Some(since),
       Seq[Modifier[HtmlElement]](form, skip),
-      List(Todo.Choice("提交回答", () => answer(AnswerIn(answers = Some(drafts.now().map(_.text)))), primary = true, enabled = drafts.signal.map(_.forall(_.answered)))),
+      List(Todo.Choice("提交回答", () => answer(AnswerIn.Answers(drafts.now().map(_.text))), primary = true, enabled = drafts.signal.map(_.forall(_.answered)))),
+      anchor = Some(anchor(c.id))
+    )
+
+  /** 填写卡的保存方式：服务端加密，或（HTTPS 域名地址上）passkey 加密。 */
+  private enum Lock(val label: String) extends Shown.Self:
+    case Server  extends Lock("服务端加密")
+    case Passkey extends Lock("passkey 加密")
+
+  /** 填写卡（#2803）：填值、选保存方式，保存后值经答复接口直接存进 vault，不进会话记录；也可以不提供。
+    * passkey 加密要用已有的那把 passkey（页面上先拉到，点击后不再发请求：Safari 要求 WebAuthn 由点击直接触发）。
+    */
+  private def secret(c: CallView, s: UserAsk.Secret, since: Long, place: Todo.Place, answer: AnswerIn => Future[Unit]): HtmlElement =
+    val text  = Var("")
+    val lock  = Var[Lock](Lock.Server)
+    val creds = Var(List.empty[PasskeyCredential])
+    val shape = SecretShape.Opaque(s.scope)
+    def save(): Future[Unit] =
+      val value = lock.now() match
+        case Lock.Server  => Future.successful(SecretValue.Server(text.now(), shape))
+        case Lock.Passkey => Passkey.sealFor(s.key, shape, text.now(), creds.now()).map(SecretValue.Passkey(_, _))
+      value.flatMap(v => answer(AnswerIn.Secret(v)))
+    val scope = s.scope match
+      case RevealScope.Shell   => "能注入任意命令（run_shell 等）"
+      case RevealScope.Scripts => "只能经 skill 脚本（skill_run）和 MCP 配置用"
+    Todo.card(
+      Todo.Kind.Secret,
+      place,
+      Seq(span("要你填写 secret"), code(cls := "font-mono", s.key)),
+      Some(since),
+      Seq[Modifier[HtmlElement]](
+        Option.when(Passkey.available)(Remote(VaultApi.vaultState)(()).map(_.data.map(_.credentials)) --> (_.foreach(creds.set))),
+        div(cls := "text-sm whitespace-pre-wrap", s.description),
+        Fields.text("值", text, inputType = "password", mono = true),
+        Option.when(Passkey.available)(Fields.segmented("怎么保存", lock.signal, lock.set, Lock.values.toList, showLabel = true)),
+        div(
+          cls := "text-xs text-muted",
+          s"值直接存进 vault（新建的归这个 agent），不进聊天记录、不发给模型；$scope。",
+          Option.when(s.replaces)(span(cls := "text-warning", " 已有同名的 secret，保存就替换它的值。"))
+        )
+      ),
+      List(
+        Todo.Choice("不提供", () => answer(AnswerIn.Decision(false, false))),
+        Todo.Choice("保存", () => save(), primary = true, enabled = text.signal.map(_.nonEmpty))
+      ),
       anchor = Some(anchor(c.id))
     )

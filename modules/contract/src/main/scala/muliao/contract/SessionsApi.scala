@@ -169,6 +169,10 @@ enum UserAsk derives JsonCodec:
   case Question(questions: List[QuestionView])
   /** 批准 */
   case Approval(summary: String)
+  /** 填写一个 secret 的值（`request_secret`，#2803）：`key` 与 agent 写的 `description`，明文能交给谁 `scope`，`replaces`：已有同名的，填了就替换它的值。
+    * 值经答复接口直接存进 vault，不进会话记录。
+    */
+  case Secret(key: String, description: String, scope: RevealScope, replaces: Boolean)
 
 object UserAsk:
   given Schema[UserAsk] =
@@ -377,9 +381,20 @@ final case class SessionDetail(
   */
 final case class AwaitingCall(session: SessionId, agent: AgentId, entry: Long, call: CallView, ask: UserAsk, since: Long) derives JsonCodec, Schema
 
-/** 答复挂起的调用：提问给 `answers`（每题一个），批准给 `approved`（与 `always`）。 */
-final case class AnswerIn(answers: Option[List[String]] = None, approved: Option[Boolean] = None, always: Boolean = false)
-    derives JsonCodec, Schema
+/** 用户对挂起调用的答复，按调用在等的 [[UserAsk]] 给。JSON 里 `kind` 是分支名。 */
+@jsonDiscriminator("kind")
+enum AnswerIn derives JsonCodec:
+  /** 选择题的回答：每题一个（多选时用顿号连起来），「其他」时是用户自己写的话 */
+  case Answers(answers: List[String])
+  /** 批准与否；`always`：以后同样的调用不再问。对填写 secret 的请求，不批准就是不提供 */
+  case Decision(approved: Boolean, always: Boolean)
+  /** 填好的 secret：服务端加密的交明文，passkey 的在浏览器里加密好（#2803） */
+  case Secret(value: SecretValue)
+
+object AnswerIn:
+  given Schema[AnswerIn] =
+    import Tagged.config
+    Schema.derived
 
 /** 回复的一段长了哪种内容。 */
 enum Growth(val label: String) extends Labeled:
@@ -494,7 +509,7 @@ object SessionsApi:
       .mapInTo[CallAnswer]
       .out(statusCode(StatusCode.NoContent))
       .name("answerCall")
-      .description("回答 ask_user 的提问，或批准/拒绝等批准的调用。")
+      .description("回答 ask_user 的提问，批准/拒绝等批准的调用，或填写/不提供 request_secret 要的 secret（值直接存进 vault，不进会话记录）。")
 
   val upload: Endpoint[Option[String], Upload, ApiError, FileView, Any] =
     Api.secure.post

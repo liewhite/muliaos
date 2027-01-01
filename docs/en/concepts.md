@@ -65,7 +65,7 @@ session is doing (this keeps the prompt cache warm); tools that need a particula
 | Issue board | `issue_list`, `issue_show`, `issue_create`, `issue_update`, `issue_comment`, `issue_stop` |
 | Triggers | `trigger_kinds`, `trigger_list`, `trigger_create`, `trigger_update`, `trigger_run`, `trigger_delete` |
 | History | `history_append`, `history_search`, `activity_overview`, `session_read` |
-| Secrets | `vault_set`, `ssh_certificate`, `sign` |
+| Secrets | `vault_set`, `request_secret`, `ssh_certificate`, `sign` |
 | Web (if configured) | `web_search`, `web_fetch` |
 | MCP | tools of every enabled MCP server the agent may use, prefixed with the server name |
 
@@ -161,6 +161,10 @@ push keys) are off limits to non-admin agents. When the sandbox blocks a command
 Secrets are stored in the assets directory; encrypted values never appear in session records, logs or the UI (plain ones are the exception: the UI shows them and any agent can read the file). An agent uses a secret by
 naming it in `run_shell` / `skill_run` (`secrets=[KEY]`, injected as an environment variable and masked in the output) or as
 `${vault:KEY}` in an MCP configuration. There is no tool that reveals a secret's value.
+
+When an agent needs a key from you it calls `request_secret`: a fill-in card appears in the session and under "Waiting for you" on the
+notifications page (with a push notification); the value you enter goes straight into the vault (new ones belong to that agent,
+server- or passkey-encrypted), never into the chat record or the model; you can also decline. Don't paste keys into the chat.
 
 Each secret has three dimensions, one choice each:
 

@@ -178,13 +178,13 @@ object SessionsSpec extends ZIOSpecDefault:
           d1     <- console.flatMap(_.detail(id))
           q       = d1.pending.head
           w1     <- console.flatMap(_.awaiting)
-          _      <- console.flatMap(_.answer(id, CallKey(q.entry, q.call), Answer.Answers(List("A"))))
+          _      <- console.flatMap(_.answer(id, CallKey(q.entry, q.call), AnswerIn.Answers(List("A"))))
           d2     <- eventually("等批准")(console.flatMap(_.detail(id)))(_.pending.exists(_.pending match
             case PendingView.User(UserAsk.Approval(_)) => true
             case _                                     => false))
           a       = d2.pending.head
           w2     <- console.flatMap(_.awaiting)
-          _      <- console.flatMap(_.answer(id, CallKey(a.entry, a.call), Answer.Decision(approved = true, always = true)))
+          _      <- console.flatMap(_.answer(id, CallKey(a.entry, a.call), AnswerIn.Decision(approved = true, always = true)))
           _      <- eventually("回答完")(timeline(id))(_.exists(_.parts.exists(_.text.contains("都好了"))))
           _      <- idle(id)
           tl     <- timeline(id)
@@ -203,6 +203,57 @@ object SessionsSpec extends ZIOSpecDefault:
           w1.map(w => (w.session, w.agent, w.entry, w.call.id, PendingView.User(w.ask))) == List((id, alice, q.entry, q.call, q.pending)),
           w2.map(w => (w.session, w.entry, w.call.id, w.call.name)) == List((id, a.entry, a.call, "approve_me")),
           w3.isEmpty
+        )
+      }
+    },
+    test("request_secret：填写卡填的值存进 vault、不进会话记录；不提供；名字不合法直接报错（#2803）") {
+      val value = "s3cr3t-Value-42"
+      val ask   = """{"key":"API_TOKEN","description":"Etherscan 的 API key","usage":"scripts"}"""
+      fresh { req =>
+        val last = lastUserText(req)
+        if last.contains("已存进 vault") then Script.Say(List(call("s2", "request_secret", """{"key":"OTHER_TOKEN","description":"另一个"}""")))
+        else if last.contains("不提供") then Script.Say(List(call("s3", "request_secret", """{"key":"bad-name","description":"x"}""")))
+        else if last.contains("不合法") then Script.Say(List(text("都好了")))
+        else Script.Say(List(call("s1", "request_secret", ask)))
+      } { (m, _, _) =>
+        for
+          events <- recordEvents
+          alice  <- agent("alice")
+          id     <- userSession(alice, "配一下 key")
+          d1     <- eventually("等填写")(console.flatMap(_.detail(id)))(_.pending.nonEmpty)
+          s       = d1.pending.head
+          w1     <- console.flatMap(_.awaiting)
+          // 种类不对、范围不对的都不收，调用照旧在等
+          bad1   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Answers(List("x")))).either
+          bad2   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Server(value, SecretShape.Opaque(RevealScope.Shell))))).either
+          bad3   <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Plain(value, RevealScope.Scripts)))).either
+          _      <- console.flatMap(_.answer(id, CallKey(s.entry, s.call), AnswerIn.Secret(SecretValue.Server(value, SecretShape.Opaque(RevealScope.Scripts)))))
+          d2     <- eventually("等第二张卡")(console.flatMap(_.detail(id)))(_.pending.exists(_.call != s.call))
+          o       = d2.pending.head
+          _      <- console.flatMap(_.answer(id, CallKey(o.entry, o.call), AnswerIn.Decision(approved = false, always = false)))
+          _      <- eventually("回答完")(timeline(id))(_.exists(_.parts.exists(_.text.contains("都好了"))))
+          _      <- idle(id)
+          got    <- ZIO.serviceWithZIO[muliao.resources.vault.Vault](
+                      _.reveal(alice, List("API_TOKEN"), muliao.resources.vault.SecretUse.Script, AskPurpose(AskOrigin.Background, "测试"))
+                    )
+          other  <- ZIO.serviceWithZIO[muliao.resources.vault.Vault](_.requestable(alice, "OTHER_TOKEN"))
+          tl     <- timeline(id)
+          reqs   <- m.requests
+          evs    <- events.get
+          results = tl.flatMap(_.parts.flatMap(_.call)).flatMap(_.result.map(_.text))
+        yield assertTrue(
+          s.pending == PendingView.User(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, false)),
+          w1.map(_.ask) == List(UserAsk.Secret("API_TOKEN", "Etherscan 的 API key", RevealScope.Scripts, false)),
+          bad1.isLeft, bad2.isLeft, bad3.isLeft,
+          got == Map("API_TOKEN" -> value),
+          other.isEmpty,
+          results.exists(_.contains("已存进 vault 的 secret API_TOKEN")),
+          results.exists(_.contains("不提供 secret OTHER_TOKEN")),
+          results.exists(_.contains("不合法")),
+          // 值不在时间线、也没发给模型
+          !tl.toString.contains(value),
+          !reqs.toString.contains(value),
+          evs.collect { case SessionEvent.NeedsUser(`id`, _, _: UserNeed.Secret, true) => 1 }.size == 2
         )
       }
     },

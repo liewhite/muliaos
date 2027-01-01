@@ -1,8 +1,9 @@
 package muliao.sessions
 
-import muliao.contract.{AgentName, SessionId, ThreadName}
+import muliao.contract.{AgentName, RevealScope, SessionId, ThreadName}
 import muliao.models.llm.Models
 import muliao.resources.agents.Agents
+import muliao.resources.vault.Vault
 import muliao.platform.AppError
 import muliao.toolkit.*
 import zio.*
@@ -13,7 +14,7 @@ import zio.schema.annotation.{description, fieldName}
 import java.time.{Instant, LocalDateTime, OffsetDateTime}
 import java.time.format.DateTimeParseException
 
-/** 本领域给 agent 的工具：ask_user、delegate_task、ask_agent、list_threads、stop_thread、wake_me。 */
+/** 本领域给 agent 的工具：ask_user、request_secret、delegate_task、ask_agent、list_threads、stop_thread、wake_me。 */
 private[sessions] object SessionTools:
 
   final case class OptionIn(
@@ -32,6 +33,15 @@ private[sessions] object SessionTools:
 
   final case class AskUserIn(@description("1–4 个问题，一次问完") questions: List[QuestionIn])
   given Schema[AskUserIn] = DeriveSchema.gen[AskUserIn]
+
+  @description("请用户在填写卡里填一个 secret")
+  final case class RequestSecretIn(
+      @description("secret 名，如 `ETHERSCAN_API_KEY`：大写字母开头，大写字母、数字、下划线。已有同名的（要你有改它的权限）填了就替换它的值") key: String,
+      @description("给用户看的：要的是什么（哪个服务、哪个账户）、去哪里拿、拿来做什么；新建的 secret 也以它为说明") description: String,
+      @description("明文给谁：`shell` 任意命令；`scripts` 只能经 skill 脚本（skill_run）和 MCP 使用。省略时新建的为 shell，已有的不变")
+      usage: Option[RevealScope] = None
+  )
+  given Schema[RequestSecretIn] = DeriveSchema.gen[RequestSecretIn]
 
   private inline val ModelParam =
     "这个 thread 用的模型 `<服务商>:<模型名>`（如让几个模型各开一个 thread 交叉审查）；只在新开 thread 时定，之后不变，同名 thread 已用别的模型开过会报错；不给就跟对方 agent 的配置走。不知道确切名字时照用户的叫法写（如 `x:astra6.3`），写错会报错并给出全部服务商里名字相近的模型的完整写法"
@@ -82,6 +92,13 @@ private[sessions] object SessionTools:
     _ => Display.Question
   )
 
+  val RequestSecretDef = ToolDef[RunContext, RequestSecretIn](
+    "request_secret",
+    "要用户给 API key、口令、token 这类密钥时用：在这个会话和用户的「待你处理」里出一张填写卡（并推送通知），用户填的值直接存进你的 vault，不经过聊天、不进会话记录；结果只回「已存 KEY」或「不提供」。期间这个会话等用户，发出后结束这一轮回答；用户不在也能用（触发器、issue 会话里都行）。别让用户把密钥贴进聊天；只有已经出现在聊天里的值才用 vault_set 存。密钥对（SSH、链上私钥）请用户在界面 Secret 页设。",
+    Access.Write,
+    Scheduling.Ordered
+  )
+
   val DelegateTaskDef = ToolDef[RunContext, DelegateIn](
     "delegate_task",
     "把一件事交给某个 agent 的 thread（以你这个会话为发起方），不等结果，立即返回。默认它的回答推送给用户、不回给你；report_back=true 时回答作为事件交回这里（期间你处于等待中，可配心跳检查）。要等它的回答才能继续时用 ask_agent。",
@@ -120,7 +137,7 @@ private[sessions] object SessionTools:
   )
 
   /** 本领域工具的静态定义（进全部内置工具目录）。 */
-  val specs: List[ToolSpec] = List(AskUserDef, DelegateTaskDef, AskAgentDef, ListThreadsDef, StopThreadDef, WakeMeDef).map(_.spec)
+  val specs: List[ToolSpec] = List(AskUserDef, RequestSecretDef, DelegateTaskDef, AskAgentDef, ListThreadsDef, StopThreadDef, WakeMeDef).map(_.spec)
 
   def all(
       delegations: Delegations,
@@ -128,6 +145,7 @@ private[sessions] object SessionTools:
       waits: Waits,
       states: States,
       agents: Agents,
+      vault: Vault,
       models: Models,
       zone: java.time.ZoneId
   ): List[Tool[RunContext, Pause]] =
@@ -146,6 +164,14 @@ private[sessions] object SessionTools:
           ZIO.succeed(ToolOutcome.Suspended(Pause.AskUser(in.questions.map(q =>
             Question(q.question, q.header, q.options.map(o => QuestionOption(o.label, o.description)), q.multiSelect)
           ))))
+    }
+
+    val requestSecret = RequestSecretDef { (in, ctx) =>
+      val key = in.key.trim
+      for
+        _    <- ZIO.when(in.description.isBlank)(ZIO.fail(reject("description 不能为空：写清要什么、去哪里拿、拿来做什么。")))
+        have <- vault.requestable(ctx.agent, key).mapError(fail)
+      yield ToolOutcome.Suspended(Pause.Secret(key, in.description.trim, in.usage.orElse(have).getOrElse(RevealScope.Shell), have.nonEmpty))
     }
 
     val delegateTask = DelegateTaskDef { (in, ctx) =>
@@ -201,7 +227,7 @@ private[sessions] object SessionTools:
       yield ToolOutcome.text(text)
     }
 
-    List(askUser, delegateTask, askAgent, listThreads, stopThread, wakeMe)
+    List(askUser, requestSecret, delegateTask, askAgent, listThreads, stopThread, wakeMe)
 
   /** ISO 8601 时间；不带时区按 `zone`。 */
   def parseTime(text: String, zone: java.time.ZoneId): Either[String, Long] =

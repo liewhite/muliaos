@@ -43,10 +43,7 @@ final case class SessionsHttp(sessions: Sessions, console: SessionConsole, files
 
   private def answer(in: CallAnswer): IO[AppError, Unit] =
     val key = CallKey(in.entry, in.call)
-    (in.answer.answers, in.answer.approved) match
-      case (Some(as), None) => console.answer(in.session, key, Answer.Answers(as))
-      case (None, Some(ok)) => console.answer(in.session, key, Answer.Decision(ok, in.answer.always))
-      case _                => ZIO.fail(AppError.invalid("answers 与 approved 给且只给一个"))
+    console.answer(in.session, key, in.answer)
 
   private def compact(id: SessionId): IO[AppError, Unit] =
     console.compact(id).flatMap(done => ZIO.unless(done)(ZIO.fail(AppError.conflict("上次压缩之后不到两步，没什么可压缩的"))).unit)

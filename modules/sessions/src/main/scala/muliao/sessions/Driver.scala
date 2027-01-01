@@ -233,6 +233,7 @@ private[sessions] final class Driver(
       _ <- db.write(ZIO.foreachDiscard(cs) { c =>
              val note = c.status match
                case CallStatus.Suspended(_: Pause.Approval, _) => Driver.approvalDeclined
+               case CallStatus.Suspended(s: Pause.Secret, _)   => Driver.secretDeclined(s.key)
                case _                                          => Driver.questionDeclined
              CallTx.finish(c, CallResult.error(note), t)
            } *> touched(id, t))
@@ -241,6 +242,8 @@ private[sessions] final class Driver(
 private[sessions] object Driver:
   val approvalDeclined = "[没有执行：等批准期间这个会话来了新消息（见下），批准已取消，用户没有作答；要执行就重新调用。]"
   val questionDeclined = "[问题已取消：等回答期间这个会话来了新消息（见下），用户没有作答；还要问就重新调用。]"
+  def secretDeclined(key: String) =
+    s"[填写卡已取消：等用户填写 secret $key 期间这个会话来了新消息（见下），没有存值；还要就重新调用 request_secret，别让用户把值贴进聊天。]"
 
   val layer: ZLayer[Kernel & Slots & Doorbell & Mailbox & Delegations & Requests & Compaction & CallRunner & Resources, Nothing, Driver] =
     ZLayer.scoped(

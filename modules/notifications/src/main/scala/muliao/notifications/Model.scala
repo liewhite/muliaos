@@ -41,7 +41,7 @@ object SessionRules:
   /** 要通知的事：哪个会话、正文、标题后缀。标题前面的「agent · 会话标题」由调用方查了再补。 */
   final case class Wanted(session: SessionId, body: String, suffix: String)
 
-  /** 用户在等的回答完成、在等的会话停下来提问；等批准总要通知（没人在看的触发器、issue 会话也只有用户能批）；最终失败无论谁在等都通知。
+  /** 用户在等的回答完成、在等的会话停下来提问；等批准、等填写 secret 总要通知（没人在看的触发器、issue 会话也只有用户能批）；最终失败无论谁在等都通知。
     * 被停止是用户自己点的，不通知。
     */
   def wanted(e: SessionEvent): Option[Wanted] = e match
@@ -50,6 +50,7 @@ object SessionRules:
     case SessionEvent.Settled(s, _, _, Outcome.Failed(err), _)     => Some(Wanted(s, clip(err.trim, FailureBodyMax), " 运行失败"))
     case SessionEvent.Settled(_, _, _, Outcome.Stopped(_), _)      => None
     case SessionEvent.NeedsUser(s, _, n: UserNeed.Approval, _)     => Some(Wanted(s, n.text, ""))
+    case SessionEvent.NeedsUser(s, _, n: UserNeed.Secret, _)       => Some(Wanted(s, n.text, ""))
     case SessionEvent.NeedsUser(s, _, n: UserNeed.Answers, true)   => Some(Wanted(s, n.text, ""))
     case SessionEvent.NeedsUser(_, _, _: UserNeed.Answers, false)  => None
     case SessionEvent.Deleted(_, _, _)                             => None

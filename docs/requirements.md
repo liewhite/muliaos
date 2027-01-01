@@ -77,7 +77,7 @@ muliao 是跑在用户自己一台 Mac 上的个人多 agent 助手平台：用�
 - **委派**：`delegate_task`（交给某 agent 的 thread，不等；默认回答推给用户，`report_back` 时回答作为事件交回自己）、`ask_agent`（等对方回答，作为工具结果）、`list_threads`、`stop_thread`。目标可以是自己（开一个新的自己做旁支任务）。
 - **定时唤醒**：`wake_me`（一个会话至多一个，再约就替换，可取消）。
 - **agent 管理**：`list_agents`、`get_agent`、`create_agent`、`delete_agent`。
-- **secret**：`vault_set`（缺省加密存入，新建时可选明文保存不保密的配置；值不进会话记录与日志）。
+- **secret**：`vault_set`（缺省加密存入，新建时可选明文保存不保密的配置；值不进会话记录与日志）；`request_secret`（#2803：请用户在填写卡里填口令类 secret，调用挂起等用户、总推送通知，触发器与 issue 会话里也能用；用户填的值经答复接口直接存进 vault（服务端或 passkey 加密，新建的归发起的 agent，已有的要 agent 有改它的权限且不是密钥对），调用结果只记「已存 KEY」，值不进会话记录、不发给模型；用户也可以不提供）。
 - **看板**：`issue_list`、`issue_show`（可只看最近 N 条动态）、`issue_create`（可一次建一批互相依赖的）、`issue_update`、`issue_comment`、`issue_stop`。
 - **触发器**：`trigger_kinds`、`trigger_list`、`trigger_create`、`trigger_update`、`trigger_run`、`trigger_delete`。
 - **工作历史**：`history_append`、`history_search`、`activity_overview`（某天的活动汇总）、`session_read`（读一个会话的时间线，可按标签和正则筛选）。
@@ -137,7 +137,7 @@ muliao 是跑在用户自己一台 Mac 上的个人多 agent 助手平台：用�
 
 - 通知：标题、正文、点开去哪、未读。来源：用户在等的回答完成或在提问/等批准、运行最终失败、`notify_user`、看板交给用户、触发器挡路或故障兜底、测试。
 - 通知收件箱页，未读数即应用角标；打开对应页面即标已读。会话的未读 = 有指向它的未读通知。
-- 通知页顶上「待你处理」（#1097）：所有会话里在等用户的调用（批准、提问）与 passkey secret 的授权（交出明文、签名），不用点进会话就能处理；待办是活的状态（处理掉就从各处消失），通知是历史记录。与会话页、Secret 页用同一种卡片。导航上通知的角标 = 未读通知 + 待办数；推送横幅上不能直接批准（iPhone 的 Web Push 没有按钮，passkey 也不能在后台用）。
+- 通知页顶上「待你处理」（#1097）：所有会话里在等用户的调用（批准、提问、填写 secret）与 passkey secret 的授权（交出明文、签名），不用点进会话就能处理；待办是活的状态（处理掉就从各处消失），通知是历史记录。与会话页、Secret 页用同一种卡片。导航上通知的角标 = 未读通知 + 待办数；推送横幅上不能直接批准（iPhone 的 Web Push 没有按钮，passkey 也不能在后台用）。
 - Web Push（VAPID，加密载荷），每台设备独立投递、暂时失败退避重试约 30 分钟，设备失效（404/410）删订阅；点通知打开对应页面（iOS 主屏应用冷启动也要能跳过去）；issue 交审的通知带「通过/打回」操作。
 - 设置页：开启/重新订阅本设备推送、发测试通知。
 

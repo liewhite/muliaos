@@ -158,6 +158,7 @@ private[sessions] final case class CallRunner(kernel: Kernel, files: Files, dele
             _ <- p match
                    case Pause.AskUser(qs)          => ports.emit(SessionEvent.NeedsUser(i.id, i.agent, UserNeed.Answers(qs.size), waiting))
                    case Pause.Approval(summary, _) => ports.emit(SessionEvent.NeedsUser(i.id, i.agent, UserNeed.Approval(summary), waiting))
+                   case Pause.Secret(k, d, _, _)   => ports.emit(SessionEvent.NeedsUser(i.id, i.agent, UserNeed.Secret(k, d), waiting))
                    case _: Pause.AwaitThread       => ZIO.unit
             _ <- touched(i.id, t1)
           yield ()

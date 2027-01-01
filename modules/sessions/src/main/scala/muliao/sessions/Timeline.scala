@@ -20,6 +20,7 @@ object Timeline:
     case Pause.AskUser(qs) =>
       PendingView.User(UserAsk.Question(qs.map(q => QuestionView(q.question, q.header, q.options.map(o => OptionView(o.label, o.description)), q.multiSelect))))
     case Pause.Approval(summary, _)   => PendingView.User(UserAsk.Approval(summary))
+    case Pause.Secret(k, d, s, r)     => PendingView.User(UserAsk.Secret(k, d, s, r))
     case Pause.AwaitThread(_, th, ag) => PendingView.Agent(th, ag)
 
   /** 调用走到哪一步。`authorizing`：在等 passkey 授权的调用（执行中、命令还没开始）。 */

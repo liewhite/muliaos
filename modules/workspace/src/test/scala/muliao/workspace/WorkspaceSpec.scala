@@ -7,7 +7,7 @@ import muliao.platform.events.ChangeBus
 import muliao.resources.{AgentExec, ResourcePaths}
 import muliao.resources.tree.Owner
 import muliao.resources.vault.Vault
-import muliao.sessions.{Answer, CallKey, Files, SessionConsole, Sessions}
+import muliao.sessions.{CallKey, Files, SessionConsole, Sessions}
 import muliao.sessions.TestEnv as S
 import muliao.sessions.TestEnv.{Script, call as modelCall, text as say}
 import muliao.workspace.TestEnv.*
@@ -366,7 +366,7 @@ object WorkspaceSpec extends ZIOSpecDefault:
                        case PendingView.User(UserAsk.Approval(_)) => true
                        case _                                     => false))
                      p    = det.pending.head
-                     _   <- ZIO.serviceWithZIO[SessionConsole](_.answer(id, CallKey(p.entry, p.call), Answer.Decision(ok, always)))
+                     _   <- ZIO.serviceWithZIO[SessionConsole](_.answer(id, CallKey(p.entry, p.call), AnswerIn.Decision(ok, always)))
                      _   <- S.idle(id)
                    yield p.pending match
                      case PendingView.User(UserAsk.Approval(s)) => s

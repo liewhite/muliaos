@@ -4,6 +4,9 @@ import muliao.contract.*
 import muliao.models.llm.{ReplyPart, ShownPart, Usage}
 import muliao.platform.AppError
 import muliao.platform.db.Tx
+import muliao.resources.agents.Agents
+import muliao.resources.tree.Owner
+import muliao.resources.vault.{SecretInput, Vault}
 import muliao.sessions.store.*
 import zio.*
 
@@ -17,7 +20,9 @@ private[sessions] final case class Control(
     waits: Waits,
     delegations: Delegations,
     requests: Requests,
-    compaction: Compaction
+    compaction: Compaction,
+    vault: Vault,
+    agents: Agents
 ):
   import kernel.*
 
@@ -139,22 +144,28 @@ private[sessions] final case class Control(
 
   // ---- 答复挂起的调用 ----
 
-  def answer(id: SessionId, key: CallKey, a: Answer): IO[AppError, Unit] =
+  /** 答复挂起的调用。填写的 secret 先存进 vault（文件，事务外），再在事务里把调用结成「已存」：值不进会话记录。 */
+  def answer(id: SessionId, key: CallKey, a: AnswerIn): IO[AppError, Unit] =
     for
+      _ <- a match
+             case AnswerIn.Secret(v) => store(id, key, v)
+             case _                  => ZIO.unit
       t <- now
       _ <- db.write(
              for
-               row <- Repo.call(key.entry, key.call).someOrFail(AppError.notFound("没有这个调用"))
-               c   <- Decode.call(row)
-               _   <- ZIO.when(row.sessionId != id)(ZIO.fail(AppError.notFound("没有这个调用")))
+               c <- waitingCall(id, key)
                _ <- (c.status, a) match
-                      case (CallStatus.Suspended(Pause.AskUser(qs), _), Answer.Answers(as)) =>
+                      case (CallStatus.Suspended(Pause.AskUser(qs), _), AnswerIn.Answers(as)) =>
                         if as.size != qs.size then ZIO.fail(AppError.invalid(s"要回答 ${qs.size} 个问题，收到 ${as.size} 个"))
                         else CallTx.finish(c, CallResult.ok(answersText(qs, as)), t)
-                      case (CallStatus.Suspended(p: Pause.Approval, t0), Answer.Decision(true, always)) =>
+                      case (CallStatus.Suspended(p: Pause.Approval, t0), AnswerIn.Decision(true, always)) =>
                         CallTx.save(c.key, CallStatus.Approved(p, always, t0))
-                      case (CallStatus.Suspended(_: Pause.Approval, _), Answer.Decision(false, _)) =>
+                      case (CallStatus.Suspended(_: Pause.Approval, _), AnswerIn.Decision(false, _)) =>
                         CallTx.finish(c, CallResult.error("[用户没有批准，没有执行。]"), t)
+                      case (CallStatus.Suspended(p: Pause.Secret, _), AnswerIn.Secret(_)) =>
+                        CallTx.finish(c, CallResult.ok(stored(p)), t)
+                      case (CallStatus.Suspended(p: Pause.Secret, _), AnswerIn.Decision(false, _)) =>
+                        CallTx.finish(c, CallResult.error(s"[用户选择不提供 secret ${p.key}，没有存值。]"), t)
                       case (CallStatus.Suspended(_, _), _) => ZIO.fail(AppError.invalid("答复的种类和这个调用在等的不一致"))
                       case _                               => ZIO.fail(AppError.conflict("这个调用已经不在等答复了"))
                _ <- touched(id, t)
@@ -162,6 +173,39 @@ private[sessions] final case class Control(
            )
       _ <- doorbell.ring(id)
     yield ()
+
+  /** 这个会话里的这次调用（不属于它的当作没有）。 */
+  private def waitingCall(id: SessionId, key: CallKey) =
+    for
+      row <- Repo.call(key.entry, key.call).someOrFail(AppError.notFound("没有这个调用"))
+      c   <- Decode.call(row)
+      _   <- ZIO.when(row.sessionId != id)(ZIO.fail(AppError.notFound("没有这个调用")))
+    yield c
+
+  /** 把用户填的值存进 vault：调用要正在等填写这个 secret，值要是它要的那种（口令、要的明文范围；不收明文保存）。
+    * 新建的归发起的 agent，已有的归属与说明不变。存好之后调用已不在等（期间被停止、来了新信），值照样留在 vault 里，答复报冲突。
+    */
+  private def store(id: SessionId, key: CallKey, v: SecretValue): IO[AppError, Unit] =
+    for
+      c <- db.read(waitingCall(id, key))
+      p <- c.status match
+             case CallStatus.Suspended(p: Pause.Secret, _) => ZIO.succeed(p)
+             case CallStatus.Suspended(_, _)               => ZIO.fail(AppError.invalid("答复的种类和这个调用在等的不一致"))
+             case _                                        => ZIO.fail(AppError.conflict("这个调用已经不在等答复了"))
+      _ <- v match
+             case SecretValue.Server(_, SecretShape.Opaque(s)) if s == p.scope     => ZIO.unit
+             case SecretValue.Passkey(_, SecretContent.Opaque(s)) if s == p.scope  => ZIO.unit
+             case _ => ZIO.fail(AppError.invalid(s"填写卡只收加密保存的口令（明文范围 ${p.scope.label}）"))
+      i     <- info(id)
+      agent <- agents.get(i.agent)
+      _     <- vault.set(p.key, SecretInput.ByUser(v, Owner.Agent(agent.name)), Option.unless(p.replaces)(p.description))
+    yield ()
+
+  private def stored(p: Pause.Secret): String =
+    val use = p.scope match
+      case RevealScope.Shell   => s"run_shell(secrets=[${p.key}])、skill_run 或 MCP 配置里的 $${vault:${p.key}}"
+      case RevealScope.Scripts => s"skill_run(secrets=[${p.key}]) 或 MCP 配置里的 $${vault:${p.key}}"
+    s"用户已在填写卡里填好，值已存进 vault 的 secret ${p.key}（值不经过这里）；用 $use 按名字引用。"
 
   private def answersText(qs: List[Question], as: List[String]): String =
     ("用户的回答：" :: qs.zip(as).map((q, a) => s"- ${q.header}（${q.question}）：$a")).mkString("\n")
@@ -237,4 +281,5 @@ private[sessions] final case class Control(
     db.read(Repo.sessionsOfAgent(agent)).flatMap(ZIO.foreachDiscard(_)(s => stop(List(s.id), ZIO.unit).unit *> remove(s.id)))
 
 private[sessions] object Control:
-  val layer: URLayer[Kernel & Slots & States & Doorbell & Mailbox & Waits & Delegations & Requests & Compaction, Control] = ZLayer.derive[Control]
+  val layer: URLayer[Kernel & Slots & States & Doorbell & Mailbox & Waits & Delegations & Requests & Compaction & Vault & Agents, Control] =
+    ZLayer.derive[Control]

@@ -122,7 +122,7 @@ object TestEnv:
   /** 全部会话事件（启动时作为订阅方接上）。 */
   final class EventLog(val events: Ref[List[SessionEvent]])
 
-  type Env = Sessions & SessionConsole & Agents & Database & ChangeBus & Files & EventLog
+  type Env = Sessions & SessionConsole & Agents & Database & ChangeBus & Files & EventLog & Vault
 
   /** 在 `d` 上起一套环境（同一个 `d` 起第二套就是模拟重启）。 */
   /** `more` / `moreTools`：下游领域测试时一并执行的迁移、一并登记的工具名。 */

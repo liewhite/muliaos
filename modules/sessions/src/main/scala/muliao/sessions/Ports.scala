@@ -67,11 +67,14 @@ enum SessionEvent:
 enum UserNeed:
   case Answers(questions: Int)
   case Approval(summary: String)
+  /** 填写 secret `key`（`request_secret`） */
+  case Secret(key: String, description: String)
 
   /** 给用户看的一句话。 */
   def text: String = this match
-    case Answers(n)  => s"有 $n 个问题等你回答"
-    case Approval(s) => s"等你批准：$s"
+    case Answers(n)   => s"有 $n 个问题等你回答"
+    case Approval(s)  => s"等你批准：$s"
+    case Secret(k, d) => s"等你填写 secret $k：$d"
 
 /** 会话事件的订阅方：在发事件的写事务里写自己的表（只写库；推送、HTTP 这类慢的或外部的事用 `TxHooks.afterCommit` 放到提交后）。
   * 失败会让整个事务回滚，连同会话自己的改动：收尾没记下，下次启动补收尾时重做。

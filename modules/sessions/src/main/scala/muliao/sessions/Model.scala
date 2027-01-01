@@ -94,8 +94,8 @@ final case class QuestionOption(label: String, description: String) derives Json
 sealed trait Pause derives JsonCodec:
   /** 在等用户（提问与批准）：通知页「待你处理」列出它们，会话来了新信（不论谁发的）时当作没答复；等别的 agent 回答的不算。 */
   def waitsForUser: Boolean = this match
-    case _: Pause.AskUser | _: Pause.Approval => true
-    case _: Pause.AwaitThread                 => false
+    case _: Pause.AskUser | _: Pause.Approval | _: Pause.Secret => true
+    case _: Pause.AwaitThread                                  => false
 
 object Pause:
   /** 等用户回答选择题（只在用户在等时可用）。 */
@@ -103,6 +103,9 @@ object Pause:
 
   /** 等用户批准；批准后由发起调用的工具（[[Approvable]]）接着执行，`payload` 是它要的数据。 */
   final case class Approval(summary: String, payload: Json) extends Pause
+
+  /** 等用户填写一个 secret（`request_secret`，#2803）：值由答复直接存进 vault，这里只记要什么。`replaces`：发起时已有同名的。 */
+  final case class Secret(key: String, description: String, scope: RevealScope, replaces: Boolean) extends Pause
 
   /** 等委派的 thread 回答（`ask_agent`）。 */
   final case class AwaitThread(delegation: DelegationId, thread: ThreadName, agent: AgentName) extends Pause
@@ -184,13 +187,6 @@ private[sessions] final case class Run(id: RunId, session: SessionId, status: Ru
     case RunStatus.Running(_)                                                  => Some(ActiveRun(id, suspended = false))
     case RunStatus.Suspended                                                   => Some(ActiveRun(id, suspended = true))
     case RunStatus.Finished(_) | RunStatus.Failed(_, _) | RunStatus.Stopped(_) => None
-
-/** 用户对挂起调用的答复。 */
-enum Answer:
-  /** 选择题的回答：每题一个（多选时用顿号连起来），「其他」时是用户自己写的话 */
-  case Answers(answers: List[String])
-  /** 批准与否；`always`：以后同样的调用不再问 */
-  case Decision(approved: Boolean, always: Boolean)
 
 // ---- 一段时间里的活动（工作历史的活动回顾用） ----
 
