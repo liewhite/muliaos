@@ -8,7 +8,65 @@ agents: Array<Agent>,
 /**
  * 最近有动静的在前
  */
-sessions: Array<Line>, };
+sessions: Array<Line>, 
+/**
+ * 等用户处理的，早的在前
+ */
+todos: Array<Todo>, };
+export type Todo = { session: string, agent_name: string, 
+/**
+ * 时间线上的哪条回复、里面的第几个调用
+ */
+item: number, position: number, card: Card, 
+/**
+ * 什么时候问的，Unix 毫秒
+ */
+at: number, };
+export type AnswerCard = { item: number, position: number, reply: CardReply, };
+export type Card = { "kind": "questions", questions: Array<Question>, } | { "kind": "approval", title: string, what: string, };
+export type Question = { 
+/**
+ * 完整的问题
+ */
+question: string, 
+/**
+ * 很短的标签，如「时间范围」
+ */
+header: string, 
+/**
+ * 2–6 个选项；用户总能选「其他」自己写，不要自己加「其他」
+ */
+options: Array<Choice>, 
+/**
+ * 可多选
+ */
+multi_select: boolean, };
+export type Choice = { 
+/**
+ * 按钮上的短文字
+ */
+label: string, 
+/**
+ * 选它意味着什么（不明显时写）
+ */
+description: string, };
+export type CardReply = { "kind": "chosen", answers: Array<Array<string>>, } | { "kind": "approved", always: boolean, } | { "kind": "declined", reason: string, };
+export type File = { hash: string, name: string, mime: string, size: number, };
+export type Attached = { hash: string, name: string, };
+export type Waiting = { 
+/**
+ * 在等什么，给人看的
+ */
+what: string, 
+/**
+ * 从什么时候起，Unix 毫秒
+ */
+since: number, 
+/**
+ * 约好的唤醒在什么时候
+ */
+until: number | null, };
+export type Thread = { session: string, name: string, agent: string, state: State, };
 export type Agent = { id: string, name: string, description: string, team: string | null, };
 export type Line = { id: string, agent: string, 
 /**
@@ -19,10 +77,18 @@ agent_name: string, title: string, state: State,
  * Unix 毫秒
  */
 at: number, };
-export type State = { "kind": "idle" } | { "kind": "running" } | { "kind": "failed", error: string, };
-export type NewSession = { agent: string, text: string, };
+export type State = { "kind": "idle" } | { "kind": "running" } | { "kind": "waiting" } | { "kind": "failed", error: string, };
+export type NewSession = { agent: string, text: string, 
+/**
+ * 已经传好的附件
+ */
+files: Array<Attached>, };
 export type Created = { id: string, };
-export type Say = { text: string, };
+export type Say = { text: string, 
+/**
+ * 已经传好的附件
+ */
+files: Array<Attached>, };
 export type Event = { "kind": "overview" } | { "kind": "saved", saved: Saved, live: Live | null, } | { "kind": "live", live: Live, } | { "kind": "outputs", outputs: Array<Running>, } | { "kind": "gone" } | { "kind": "broken", error: string, };
 export type Saved = { agent: string, state: State, 
 /**
@@ -36,16 +102,28 @@ items: Array<Item>,
 /**
  * 编号比它小的不会再变
  */
-next: number, };
+next: number, 
+/**
+ * 在等的事
+ */
+waits: Array<Waiting>, 
+/**
+ * 委派开出的会话
+ */
+threads: Array<Thread>, 
+/**
+ * 它自己是哪个会话委派开出的
+ */
+parent: string | null, };
 export type Item = { id: number, 
 /**
  * Unix 毫秒
  */
 at: number, body: ItemBody, };
-export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: string | null, text: string, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
+export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: string | null, text: string, files: Array<File>, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
 export type ReplyEnd = "complete" | "cut";
 export type Piece = { "kind": "text", text: string, } | { "kind": "call", name: string, args: string, progress: CallProgress, };
-export type CallProgress = { "kind": "waiting" } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, };
+export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
 export type Live = { doing: Doing, 
 /**
  * 出了什么错，在等着重试

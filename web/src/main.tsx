@@ -1,8 +1,9 @@
 import { type FormEvent, StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as api from './api/client'
-import type { Line } from './api/types'
+import type { Line, Todo } from './api/types'
 import { Board } from './board'
+import { gistOf } from './card'
 import { useFeed } from './feed'
 import { New } from './new'
 import { type Route, useRoute } from './route'
@@ -86,7 +87,7 @@ function Main({ signedOut }: { signedOut: () => void }) {
       </nav>
       {error !== null && <Alert>{error}</Alert>}
       {tab === 'sessions' && (
-        <Panes label="会话" list={<Lines lines={overview.sessions} shown={session} />} open={route.page !== 'home'}>
+        <Panes label="会话" list={<Lines lines={overview.sessions} todos={overview.todos} shown={session} />} open={route.page !== 'home'}>
           {route.page === 'home' && <Nothing>选一个会话，或新建一个</Nothing>}
           {route.page === 'new' && <New agents={overview.agents} />}
           {route.page === 'session' && <Session key={route.id} id={route.id} conversation={conversation} overview={overview} />}
@@ -119,7 +120,7 @@ function Tab({ to, active, children }: { to: Route; active: boolean; children: s
   )
 }
 
-function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
+function Lines({ lines, todos, shown }: { lines: Line[]; todos: Todo[]; shown: string | null }) {
   return (
     <>
       <div className="flex justify-end px-4 py-3">
@@ -127,6 +128,23 @@ function Lines({ lines, shown }: { lines: Line[]; shown: string | null }) {
           新会话
         </Link>
       </div>
+      {todos.length > 0 && (
+        <section aria-label="待你处理" className="max-h-60 shrink-0 overflow-y-auto border-b border-separator px-2 pb-2">
+          <h2 className="px-2.5 pb-1 text-xs font-medium text-accent">待你处理 {todos.length}</h2>
+          {todos.map((todo) => (
+            <Link
+              key={`${todo.item}-${todo.position}`}
+              to={{ page: 'session', id: todo.session }}
+              className="flex flex-col rounded-xl px-2.5 py-1.5 text-sm hover:bg-surface-hover"
+            >
+              <span className="truncate">{gistOf(todo.card)}</span>
+              <span className="text-xs text-muted">
+                {todo.agent_name} · {time(todo.at)}
+              </span>
+            </Link>
+          ))}
+        </section>
+      )}
       <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
         {lines.map((line) => (
           <li key={line.id}>
@@ -154,6 +172,7 @@ function Row({ line, active }: { line: Line; active: boolean }) {
         <span className="flex items-center gap-1.5 text-xs text-muted">
           <span className="truncate">{line.agent_name}</span>
           {line.state.kind === 'running' && <Spinner />}
+          {line.state.kind === 'waiting' && <span>等待中</span>}
           {line.state.kind === 'failed' && <span className="text-danger">失败</span>}
         </span>
       </span>

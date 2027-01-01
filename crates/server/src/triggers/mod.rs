@@ -25,7 +25,7 @@ use crate::agents::{self, Agent, AgentId};
 use crate::db::{After, Db, now};
 use crate::execution::Execution;
 use crate::refuse;
-use crate::sessions::{self, Mail, SessionError, SessionId, Sessions, Source};
+use crate::sessions::{self, Mail, SessionError, SessionId, Sessions};
 use crate::vault::{self, Purpose, Vault};
 use check::Verdict;
 pub use how::{Check, FireWhen, How};
@@ -415,7 +415,7 @@ impl Triggers {
                 Ok((Fired::Started(session), after))
             }
             Err(SessionError::Archived) => Ok((Fired::Missed(ARCHIVED.into()), After::default())),
-            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed)) => Err(e.into()),
+            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed | SessionError::Busy)) => Err(e.into()),
             Err(SessionError::Internal(e)) => Err(e),
         }
     }
@@ -441,7 +441,7 @@ impl Triggers {
             Ok((_, after)) => Ok(after),
             // 页面上看得到故障
             Err(SessionError::Archived) => Ok(After::default()),
-            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed)) => Err(e.into()),
+            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed | SessionError::Busy)) => Err(e.into()),
             Err(SessionError::Internal(e)) => Err(e),
         }
     }
@@ -456,13 +456,13 @@ pub struct Attempt {
 const ARCHIVED: &str = "它的 agent 已经归档";
 
 fn mail(trigger: &Trigger, text: String) -> Mail {
-    Mail { source: Source::Other { label: format!("触发器 {}", trigger.name) }, text }
+    Mail::other(format!("触发器 {}", trigger.name), text)
 }
 
 /// 上一次开的会话还没做完，不能再开。
 fn blocked(tx: &Transaction, trigger: &Trigger) -> Result<Option<String>> {
     Ok(match trigger.last_session {
-        Some(last) if sessions::is_working(tx, last)? => Some("上一次开的会话还没做完".into()),
+        Some(last) if sessions::is_busy(tx, last)? => Some("上一次开的会话还没做完".into()),
         Some(_) | None => None,
     })
 }

@@ -7,11 +7,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 cronexpr = "2"
 axum = { version = "0.8", features = ["ws"] }
 fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
 futures-util.workspace = true
 globset = "0.4.22"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 ipnet = "2"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 muliao-protocol.workspace = true
@@ -24,18 +26,24 @@ serde_path_to_error = "0.1"
 serde_yaml_ng = "0.10.0"
 sha2.workspace = true
 similar = "3"
+tempfile.workspace = true
 thiserror = "2"
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-stream = "0.1.19"
 toml.workspace = true
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["compression-gzip", "fs", "set-header"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ts-rs = { version = "12.0.1", features = ["no-serde-warnings"] }
 uuid.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+sha3 = "0.10"
+bs58 = "0.5"
+num-bigint = "0.4"
+num-traits = "0.2"
+k256 = "0.13"
+ed25519-dalek = "2"
+ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519", "alloc"] }
 
 [lints]
 workspace = true

@@ -198,10 +198,12 @@ fn open(streams: &Streams, cwd: &Path, home: &Path, secrets: &Secrets, limit: us
         Streams::Merged => (sink(Log::None), None),
         Streams::Apart => (sink(Log::None), Some(sink(Log::None))),
         Streams::Logged { output, errors } => {
-            let (output, errors_file) = (file(output, None)?, file(errors, Some(ERRORS))?);
+            let output = sink(Log::Whole(file(output, None)?));
+            let Some(errors) = errors else { return Ok((output, None)) };
+            let errors_file = file(errors, Some(ERRORS))?;
             let size = errors_file.metadata()?.len();
             let errors = Log::Rotated { path: resolve(cwd, home, errors), file: errors_file, size };
-            (sink(Log::Whole(output)), Some(sink(errors)))
+            (output, Some(sink(errors)))
         }
     })
 }
@@ -283,8 +285,8 @@ fn spawn(op: &Shell, cwd: &Path, secrets: &Secrets) -> Result<(tokio::process::C
     let stdout = pipe(Chunk::Output)?;
     let stderr = match op.streams {
         // 写同一根管道，先后才对得上
-        Streams::Merged => stdout.try_clone()?,
-        Streams::Apart | Streams::Logged { .. } => pipe(Chunk::Errors)?,
+        Streams::Merged | Streams::Logged { errors: None, .. } => stdout.try_clone()?,
+        Streams::Apart | Streams::Logged { errors: Some(_), .. } => pipe(Chunk::Errors)?,
     };
     let mut command = shell_command(&op.command);
     command.current_dir(cwd).envs(&secrets.0).env(WORKSPACE, cwd).stdin(Stdio::null()).stdout(stdout).stderr(stderr);
@@ -367,7 +369,7 @@ mod tests {
             command: "echo out $TOKEN; echo err $TOKEN >&2; printf %s $TOKEN".into(),
             timeout_ms: None,
             output_limit: 1000.try_into().unwrap(),
-            streams: Streams::Logged { output: "logs/1.log".into(), errors: "logs/e.log".into() },
+            streams: Streams::Logged { output: "logs/1.log".into(), errors: Some("logs/e.log".into()) },
         };
         let secrets = Secrets([("TOKEN".to_string(), "hunter2".to_string())].into_iter().collect());
         fs::create_dir(dir.path().join("logs")).unwrap();

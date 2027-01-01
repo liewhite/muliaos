@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agents::AgentId;
+use crate::files;
 use crate::models::{Part, Stop};
-use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source};
-use crate::tools::Output;
+use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source, Wait, What};
+use crate::tools::{Answer, Ask, Card, CardReply, Output};
 
 #[derive(Debug, Serialize, TS)]
 pub struct Overview {
@@ -14,6 +15,59 @@ pub struct Overview {
     pub agents: Vec<Agent>,
     /// 最近有动静的在前
     pub sessions: Vec<Line>,
+    /// 等用户处理的，早的在前
+    pub todos: Vec<Todo>,
+}
+
+/// 等用户处理的一张卡。
+#[derive(Debug, Serialize, TS)]
+pub struct Todo {
+    pub session: String,
+    pub agent_name: String,
+    /// 时间线上的哪条回复、里面的第几个调用
+    #[ts(type = "number")]
+    pub item: i64,
+    pub position: usize,
+    pub card: Card,
+    /// 什么时候问的，Unix 毫秒
+    #[ts(type = "number")]
+    pub at: i64,
+}
+
+/// 处理一张卡。
+#[derive(Debug, Deserialize, TS)]
+pub struct AnswerCard {
+    #[ts(type = "number")]
+    pub item: i64,
+    pub position: usize,
+    pub reply: CardReply,
+}
+
+/// 保存着的文件，地址是 `/api/files/<hash>?name=<name>`。
+#[derive(Debug, Serialize, TS)]
+pub struct File {
+    pub hash: String,
+    pub name: String,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub size: u64,
+}
+
+impl From<files::File> for File {
+    fn from(files::File { hash, name, mime, size }: files::File) -> Self {
+        Self { hash: hash.to_string(), name, mime, size }
+    }
+}
+
+fn shown(all: Vec<files::File>) -> Vec<File> {
+    all.into_iter().map(File::from).collect()
+}
+
+/// 发消息时带上的、已经传好的文件。
+#[derive(Debug, Deserialize, TS)]
+pub struct Attached {
+    pub hash: String,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -42,7 +96,11 @@ pub struct Line {
 pub enum State {
     Idle,
     Running,
-    Failed { error: String },
+    /// 手里的活没完，在等什么
+    Waiting,
+    Failed {
+        error: String,
+    },
 }
 
 /// 谁。`agent` 没有就是用户。
@@ -62,6 +120,9 @@ pub fn who(agent: AgentId, name: String) -> Who {
 pub struct NewSession {
     pub agent: String,
     pub text: String,
+    /// 已经传好的附件
+    #[serde(default)]
+    pub files: Vec<Attached>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -73,6 +134,9 @@ pub struct Created {
 #[serde(deny_unknown_fields)]
 pub struct Say {
     pub text: String,
+    /// 已经传好的附件
+    #[serde(default)]
+    pub files: Vec<Attached>,
 }
 
 /// 服务端推来的。
@@ -105,6 +169,49 @@ pub struct Saved {
     /// 编号比它小的不会再变
     #[ts(type = "number")]
     pub next: i64,
+    /// 在等的事
+    pub waits: Vec<Waiting>,
+    /// 委派开出的会话
+    pub threads: Vec<Thread>,
+    /// 它自己是哪个会话委派开出的
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct Waiting {
+    /// 在等什么，给人看的
+    pub what: String,
+    /// 从什么时候起，Unix 毫秒
+    #[ts(type = "number")]
+    pub since: i64,
+    /// 约好的唤醒在什么时候
+    #[ts(type = "number | null")]
+    pub until: Option<i64>,
+}
+
+#[derive(Debug, Serialize, TS)]
+pub struct Thread {
+    pub session: String,
+    pub name: String,
+    pub agent: String,
+    pub state: State,
+}
+
+impl From<Wait> for Waiting {
+    fn from(Wait { id, what, since, due, .. }: Wait) -> Self {
+        let (what, until) = match what {
+            What::Job { command, .. } => (format!("后台任务 {id}：{command}"), None),
+            What::Thread { agent, name, .. } => (format!("{agent} 的 thread「{name}」"), None),
+            What::Wake { note } => (format!("到时间：{note}"), due),
+        };
+        Self { what, since, until }
+    }
+}
+
+impl From<sessions::Thread> for Thread {
+    fn from(sessions::Thread { session, name, agent, state }: sessions::Thread) -> Self {
+        Self { session: session.to_string(), name, agent, state: state.into() }
+    }
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -128,6 +235,7 @@ pub enum ItemBody {
     Mail {
         from: Option<String>,
         text: String,
+        files: Vec<File>,
     },
     Reply {
         model: String,
@@ -162,8 +270,23 @@ pub enum Piece {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CallProgress {
     Waiting,
+    /// 等用户处理
+    AskingUser {
+        card: Card,
+    },
+    /// 等另一个 agent 回答
+    AskingThread {
+        session: String,
+        agent: String,
+        name: String,
+    },
     Acting,
-    Done { text: String, is_error: bool },
+    /// `files`：给用户看的图片和文件
+    Done {
+        text: String,
+        is_error: bool,
+        files: Vec<File>,
+    },
 }
 
 /// 正在做、还没存下的。
@@ -211,6 +334,7 @@ impl From<sessions::State> for State {
         match state {
             sessions::State::Idle => Self::Idle,
             sessions::State::Running => Self::Running,
+            sessions::State::Waiting => Self::Waiting,
             sessions::State::Failed(error) => Self::Failed { error },
         }
     }
@@ -219,9 +343,17 @@ impl From<sessions::State> for State {
 impl From<Progress> for CallProgress {
     fn from(progress: Progress) -> Self {
         match progress {
-            Progress::Waiting => Self::Waiting,
+            Progress::Waiting | Progress::Answered { answer: Answer::User { .. } | Answer::Thread { .. } } => {
+                Self::Waiting
+            }
+            Progress::Asking { ask: Ask::User { card } } => Self::AskingUser { card },
+            Progress::Asking { ask: Ask::Thread { session, agent, name } } => {
+                Self::AskingThread { session: session.to_string(), agent, name }
+            }
             Progress::Acting { .. } => Self::Acting,
-            Progress::Done { output: Output { text, is_error } } => Self::Done { text, is_error },
+            Progress::Done { output: Output { text, is_error, pictures, shared } } => {
+                Self::Done { text, is_error, files: shown(pictures.into_iter().chain(shared).collect()) }
+            }
         }
     }
 }
@@ -230,8 +362,13 @@ impl From<Entry> for Item {
     fn from(Entry { id, at, body, calls }: Entry) -> Self {
         let body = match body {
             Body::Context { text } => ItemBody::Context { text },
-            Body::Mail(Mail { source: Source::User, text }) => ItemBody::Mail { from: None, text },
-            Body::Mail(Mail { source: Source::Other { label }, text }) => ItemBody::Mail { from: Some(label), text },
+            Body::Mail(Mail { source, text, attachments }) => {
+                let from = match source {
+                    Source::User => None,
+                    Source::Other { label } => Some(label),
+                };
+                ItemBody::Mail { from, text, files: shown(attachments) }
+            }
             Body::Summary { text, .. } => ItemBody::Summary { text },
             Body::Notice { text } => ItemBody::Notice { text },
             Body::Reply(reply) => {
@@ -258,7 +395,7 @@ impl From<Entry> for Item {
 
 /// `from`：取快照时从哪条起，一条都没有时下次还从它起。
 impl Saved {
-    pub fn new(Snapshot { agent, state, entries, queued, .. }: Snapshot, from: i64) -> Self {
+    pub fn new(Snapshot { agent, state, entries, queued, waits, threads, parent, .. }: Snapshot, from: i64) -> Self {
         let open = entries.iter().find(|e| e.calls.iter().any(|c| !matches!(c, Progress::Done { .. })));
         let next = open.map(|e| e.id).or_else(|| entries.last().map(|e| e.id + 1)).unwrap_or(from);
         Self {
@@ -267,6 +404,9 @@ impl Saved {
             queued: queued.into_iter().map(|m| m.text).collect(),
             items: entries.into_iter().map(Item::from).collect(),
             next,
+            waits: waits.into_iter().map(Waiting::from).collect(),
+            threads: threads.into_iter().map(Thread::from).collect(),
+            parent: parent.map(|id| id.to_string()),
         }
     }
 }
@@ -276,6 +416,7 @@ mod tests {
     use super::super::{issues::*, triggers::*};
     use super::*;
     use crate::board::{Priority, Status};
+    use crate::tools::{Choice, Question};
     use crate::triggers::{Check, Fault, FireWhen, How, Phase};
 
     /// 生成给前端的类型。
@@ -286,6 +427,16 @@ mod tests {
         }
         let types = all![
             Overview,
+            Todo,
+            AnswerCard,
+            Card,
+            Question,
+            Choice,
+            CardReply,
+            File,
+            Attached,
+            Waiting,
+            Thread,
             Agent,
             Line,
             State,

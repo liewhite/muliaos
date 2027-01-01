@@ -4,6 +4,7 @@ pub mod agents;
 pub mod board;
 pub mod db;
 pub mod execution;
+pub mod files;
 pub mod library;
 pub mod models;
 pub mod refused;
@@ -37,6 +38,8 @@ pub struct Config {
     pub web: web::Settings,
     #[serde(default)]
     pub sessions: sessions::Settings,
+    #[serde(default)]
+    pub files: files::Settings,
     /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
     #[serde(default)]
     pub timezone: Timezone,
@@ -94,6 +97,10 @@ impl Config {
         db::Db::open(&self.db_path(), &SCHEMAS)
     }
 
+    pub fn open_files(&self) -> Result<files::Files> {
+        files::Files::open(self.data_dir.join("files"), self.files.clone())
+    }
+
     fn db_path(&self) -> PathBuf {
         self.data_dir.join("muliao.db")
     }
@@ -117,6 +124,7 @@ pub struct Platform {
     pub board: board::Board,
     pub triggers: triggers::Triggers,
     pub roster: roster::Roster,
+    pub files: files::Files,
     models: models::Models,
     tools: Vec<tools::Tool>,
 }
@@ -126,6 +134,7 @@ impl Platform {
     pub fn new(
         db: &db::Db,
         vault: &vault::Vault,
+        files: files::Files,
         models: models::Settings,
         settings: sessions::Settings,
         Timezone(timezone): Timezone,
@@ -135,14 +144,15 @@ impl Platform {
         let models = models::Models::new(models)?;
         let sessions = sessions::Sessions::new(db.clone(), settings, timezone.clone());
         let board = board::Board::new(db.clone(), sessions.clone(), timezone.clone());
-        let triggers = triggers::Triggers::new(db.clone(), sessions.clone(), vault.clone(), timezone);
+        let triggers = triggers::Triggers::new(db.clone(), sessions.clone(), vault.clone(), timezone.clone());
         let tools = workspace::tools(vault)
             .into_iter()
+            .chain(sessions::tools::all(&sessions, timezone.clone()))
             .chain(library::tools::all(db, vault))
             .chain(board::tools::all(&board))
             .chain(triggers::tools::all(&triggers));
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, board, triggers, roster, models, tools })
+        Ok(Self { sessions, board, triggers, roster, files, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
@@ -152,6 +162,7 @@ impl Platform {
         let engine = sessions::Engine {
             execution: execution.clone(),
             models: self.models.clone(),
+            files: self.files.clone(),
             tools: std::mem::take(&mut self.tools),
             watchers: vec![Box::new(self.board.clone())],
         };

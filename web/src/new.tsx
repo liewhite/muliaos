@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import * as api from './api/client'
-import type { Agent } from './api/types'
+import type { Agent, Say } from './api/types'
 import { go } from './route'
 import { Avatar, Composer, Link } from './ui'
 
@@ -9,9 +9,9 @@ const LAST = 'muliao.agent'
 export function New({ agents }: { agents: Agent[] }) {
   const [chosen, choose] = useState(() => localStorage.getItem(LAST))
   const agent = agents.find((a) => a.id === chosen) ?? agents[0]
-  const start = async (text: string) => {
+  const start = async (say: Say) => {
     if (agent === undefined) return
-    const { id } = await api.create({ agent: agent.id, text })
+    const { id } = await api.create({ agent: agent.id, ...say })
     localStorage.setItem(LAST, agent.id)
     go({ page: 'session', id }, 'replace')
   }

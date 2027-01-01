@@ -1,11 +1,13 @@
 //! 对网页的 HTTP 接口。只做转换：登录、取数据、发消息、推变化；事情都由各领域做。
 
 mod feed;
+mod files;
 mod issues;
 mod login;
 mod triggers;
 mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +17,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -29,10 +31,11 @@ use crate::Platform;
 use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::files::Files;
 use crate::refused::Refused;
-use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
+use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
 use crate::triggers::Triggers;
-use view::{Agent, Created, Line, NewSession, Overview, Say};
+use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Say};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "web", steps: &[include_str!("schema.sql")] };
 
@@ -63,6 +66,7 @@ struct Inner {
     sessions: Sessions,
     board: Board,
     triggers: Triggers,
+    files: Files,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -82,10 +86,10 @@ impl Web {
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, .. } = platform;
+        let Platform { sessions, board, triggers, files, .. } = platform;
         let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
         let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, logins, dir })))
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, files: files.clone(), logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -95,6 +99,10 @@ impl Web {
             .route("/sessions/{id}/messages", post(send))
             .route("/sessions/{id}/stop", post(stop))
             .route("/sessions/{id}/retry", post(retry))
+            .route("/sessions/{id}/answer", post(answer))
+            .route("/sessions/{id}/compact", post(compact))
+            .route("/sessions/{id}", delete(remove))
+            .merge(files::routes())
             .merge(issues::routes())
             .merge(triggers::routes())
             .route("/events", get(events))
@@ -103,7 +111,7 @@ impl Web {
             .route("/logout", post(login::logout))
             .layer(middleware::from_fn(login::same_origin))
             .fallback(async || ApiError::new(StatusCode::NOT_FOUND, "没有这个接口"))
-            .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+            .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
         let pages = Router::new().nest("/api", api);
         let pages = match &self.0.dir {
             // 前端自己分页面，认不得的地址都给它
@@ -167,6 +175,7 @@ impl From<SessionError> for ApiError {
             SessionError::NoSuchSession => Self::new(StatusCode::NOT_FOUND, "没有这个会话"),
             SessionError::NotFailed => Self::new(StatusCode::CONFLICT, "会话没有停在失败上，不用重试"),
             SessionError::Archived => Self::new(StatusCode::CONFLICT, "这个 agent 已经归档，不接新活"),
+            SessionError::Busy => Self::new(StatusCode::CONFLICT, "它还在做事，先停止再删除"),
             SessionError::Internal(e) => e.into(),
         }
     }
@@ -193,11 +202,13 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
     let Inner { db, sessions, .. } = &*web.0;
-    let all = db.read(agents::all).await?;
+    let read = |tx: &rusqlite::Transaction| Ok((agents::all(tx)?, sessions::cards(tx)?));
+    let (all, cards) = db.read(read).await?;
+    let names: HashMap<_, _> = all.iter().map(|a| (a.id, a.config.name.clone())).collect();
     let line = |line: crate::sessions::Line| Line {
         id: line.id.to_string(),
         agent: line.agent.to_string(),
-        agent_name: all.iter().find(|a| a.id == line.agent).map(|a| a.config.name.clone()).unwrap_or_default(),
+        agent_name: names.get(&line.agent).cloned().unwrap_or_default(),
         title: title(&line.first),
         state: line.state.into(),
         at: line.at,
@@ -209,7 +220,16 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         description: config.description,
         team: config.team,
     });
-    Ok(Json(Overview { agents: agents.collect(), sessions }))
+    let todo = |(Asked { session, agent, entry, position, at, .. }, card)| view::Todo {
+        session: SessionId::to_string(&session),
+        agent_name: names.get(&agent).cloned().unwrap_or_default(),
+        item: entry,
+        position,
+        card,
+        at,
+    };
+    let todos = cards.into_iter().map(todo).collect();
+    Ok(Json(Overview { agents: agents.collect(), sessions, todos }))
 }
 
 /// 第一行有字的，截短。
@@ -218,18 +238,18 @@ fn title(first: &str) -> String {
     line.chars().take(80).collect()
 }
 
-fn mail(text: String) -> Result<Mail, ApiError> {
-    if text.trim().is_empty() {
+async fn mail(web: &Web, text: String, sent: Vec<view::Attached>) -> Result<Mail, ApiError> {
+    if text.trim().is_empty() && sent.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "消息不能为空"));
     }
-    Ok(Mail { source: Source::User, text })
+    Ok(Mail { attachments: files::attachments(web, sent).await?, ..Mail::user(text) })
 }
 
 async fn create(
     State(web): State<Web>,
-    Body(NewSession { agent, text }): Body<NewSession>,
+    Body(NewSession { agent, text, files }): Body<NewSession>,
 ) -> Result<Json<Created>, ApiError> {
-    let id = web.0.sessions.create(agent_id(&agent)?, None, mail(text)?).await?;
+    let id = web.0.sessions.create(agent_id(&agent)?, None, mail(&web, text, files).await?).await?;
     Ok(Json(Created { id: id.to_string() }))
 }
 
@@ -244,14 +264,33 @@ fn session_id(id: &str) -> Result<SessionId, ApiError> {
 async fn send(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Body(Say { text }): Body<Say>,
+    Body(Say { text, files }): Body<Say>,
 ) -> Result<StatusCode, ApiError> {
-    web.0.sessions.send(session_id(&id)?, mail(text)?).await?;
+    web.0.sessions.send(session_id(&id)?, mail(&web, text, files).await?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stop(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     web.0.sessions.stop(session_id(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn answer(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Body(AnswerCard { item, position, reply }): Body<AnswerCard>,
+) -> Result<StatusCode, ApiError> {
+    web.0.sessions.answer(session_id(&id)?, item, position, reply).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn compact(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    web.0.sessions.compact(session_id(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    web.0.sessions.delete(session_id(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use crate::files::Picture;
+
 use super::{
     Message, ModelError, Part, Reader, Request, Seal, Step, Stop, ToolCall, Update, Usage, UserPart, Wire, text,
 };
@@ -66,8 +68,16 @@ fn user_items(parts: &[UserPart]) -> Vec<Value> {
     for part in parts {
         match part {
             UserPart::Text(text) => content.push(json!({ "type": "input_text", "text": text })),
-            UserPart::ToolResult { call, text, .. } => {
-                items.push(json!({ "type": "function_call_output", "call_id": call, "output": text }));
+            UserPart::Picture(segments) => content.extend(segments.iter().map(picture)),
+            UserPart::ToolResult { call, text, pictures, .. } => {
+                let output = match pictures.as_slice() {
+                    [] => json!(text),
+                    all => {
+                        let text = json!({ "type": "input_text", "text": text });
+                        std::iter::once(text).chain(all.iter().flat_map(|p| p.iter()).map(picture)).collect()
+                    }
+                };
+                items.push(json!({ "type": "function_call_output", "call_id": call, "output": output }));
             }
         }
     }
@@ -75,6 +85,10 @@ fn user_items(parts: &[UserPart]) -> Vec<Value> {
         items.push(json!({ "role": "user", "content": content }));
     }
     items
+}
+
+fn picture(Picture { mime, base64 }: &Picture) -> Value {
+    json!({ "type": "input_image", "image_url": format!("data:{mime};base64,{base64}") })
 }
 
 fn assistant_item(part: &Part) -> Value {
@@ -224,7 +238,7 @@ mod tests {
 
         let empty = Request { system: "s".into(), tools: vec![], messages: vec![], cache_key: "k".into() };
         let turn = Turn { parts: reader.into_parts(), sealed: None };
-        let result = UserPart::ToolResult { call: "c1".into(), text: "out".into(), is_error: false };
+        let result = UserPart::ToolResult { call: "c1".into(), text: "out".into(), is_error: false, pictures: vec![] };
         let messages = [Message::Assistant(turn), Message::User(vec![UserPart::Text("t".into()), result])];
         let body = OpenAi.body("m", &empty, &messages, None);
         assert_eq!(

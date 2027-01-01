@@ -94,9 +94,11 @@ impl Server {
         let lock = config.lock().unwrap().expect("no other server uses this data");
         let (db, execution, vault, platform) = runtime.block_on(async {
             let db = config.migrate_db(&lock).unwrap();
+            let files = config.open_files().unwrap();
             let vault = Vault::open(db.clone(), config.vault).await.unwrap();
             let execution = Execution::start(db.clone(), secrets(&vault)).await.unwrap();
-            let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone).unwrap();
+            let mut platform =
+                Platform::new(&db, &vault, files, config.models, config.sessions, config.timezone).unwrap();
             platform.start(&execution).await.unwrap();
             let web = Web::new(db.clone(), &platform, config.web).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();

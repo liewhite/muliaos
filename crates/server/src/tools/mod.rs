@@ -4,6 +4,8 @@
 //! 提交给执行领域的同一个事务里，会话存下 [`Running`]。所以服务端在任何时候重启，都能接着等原来那次的结局，
 //! 不会再做一遍。各个工具由它所属的领域定义。
 
+mod ask;
+
 use std::pin::Pin;
 
 use anyhow::Result;
@@ -20,9 +22,12 @@ use crate::agents::access::Item;
 use crate::agents::{AgentId, Workspace};
 use crate::db::After;
 use crate::execution::{self, Call, Execution, Notice, Request, Settled, SubmitError, WhyNot, WhyUnknown};
+use crate::files::{File, Files};
 use crate::refused::Refused;
 use crate::sessions::SessionId;
 use crate::text::expected;
+
+pub use ask::{Answer, Ask, Card, CardReply, Choice, Question};
 
 /// 准备时用得到的。
 #[derive(Clone)]
@@ -32,6 +37,9 @@ pub struct Context {
     pub agent: AgentId,
     pub workspace: Workspace,
     pub execution: Execution,
+    pub files: Files,
+    /// 上次准备时 [`Plan::Ask`] 了，这是等到的答复
+    pub answer: Option<Answer>,
 }
 
 impl Context {
@@ -72,14 +80,31 @@ pub enum Order {
 pub enum Plan {
     /// 已经有答案
     Answer(String),
+    /// 同上，不只是文字
+    Done(Output),
+    /// 要先等别人答复，等到了带着它再准备一遍
+    Ask(Opening),
     /// 改平台自己的库，和存下结果在同一个事务里，所以恰好做一次
     Commit(Change),
     /// 要工作目录那边动手
     Act(Action),
+    /// 命令交给工作目录那边就算完，结束时结果另投给会话
+    Background(Background),
+}
+
+pub struct Background {
+    pub request: Request<Shell>,
+    /// 是什么，给人看的
+    pub label: String,
+    /// 每隔多少秒投一次检查
+    pub heartbeat_seconds: Option<f64>,
 }
 
 /// 返回 [`Refused`] 就撤回它写下的，把原因告诉模型。
 pub type Change = Box<dyn FnOnce(&Transaction) -> Result<(Output, After)> + Send>;
+
+/// 问出去：和存下「在等」在同一个事务里。拒绝同 [`Change`]。
+pub type Opening = Box<dyn FnOnce(&Transaction) -> Result<(Ask, After)> + Send>;
 
 impl Plan {
     pub fn commit(change: impl FnOnce(&Transaction) -> Result<Output> + Send + 'static) -> Self {
@@ -89,6 +114,13 @@ impl Plan {
     /// 同 [`Self::commit`]，提交之后还要叫醒谁。
     pub fn commit_after(change: impl FnOnce(&Transaction) -> Result<(Output, After)> + Send + 'static) -> Self {
         Self::Commit(Box::new(change))
+    }
+}
+
+impl Plan {
+    /// 请用户处理。
+    pub fn ask_user(card: Card) -> Self {
+        Self::Ask(Box::new(|_| Ok((Ask::User { card }, After::default()))))
     }
 }
 
@@ -229,15 +261,21 @@ pub enum Submitted {
 pub struct Output {
     pub text: String,
     pub is_error: bool,
+    /// 模型和用户都看的图片
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<File>,
+    /// 发给用户的文件，模型只看得到文字里说的
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<File>,
 }
 
 impl Output {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: false }
+        Self { text: text.into(), is_error: false, pictures: vec![], shared: vec![] }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: true }
+        Self { is_error: true, ..Self::ok(text) }
     }
 }
 

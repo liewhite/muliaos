@@ -16,15 +16,15 @@ use tokio::time::{Instant, sleep};
 
 use super::timeline::{self, Open, Step};
 use super::{
-    Body, Changed, Doing, End, Ended, Entry, Live, Progress, Reply, SessionId, Sessions, State, is_working, prompt,
-    store,
+    Body, Changed, Doing, End, Ended, Entry, Live, Progress, Reply, SessionId, Sessions, Stored, prompt, said, store,
+    waits,
 };
 use crate::agents::access::{Action, Permissions};
 use crate::agents::{self, Agent};
 use crate::db::After;
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
 use crate::refused::{self, Refused};
-use crate::tools::{Context, Order, Output, Plan, Problem, Submitted, Tool};
+use crate::tools::{Ask, Background, Context, Order, Output, Plan, Problem, Submitted, Tool};
 
 /// 一时的失败，第一次等多久再试，以后翻倍。
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -64,6 +64,7 @@ struct Ready {
     model: ModelRef,
     system: String,
     visible: Vec<Entry>,
+    compact: bool,
 }
 
 impl Sessions {
@@ -145,10 +146,10 @@ impl Sessions {
             // 期间来了新消息，马上开始下一次：这次的失败只留在时间线上
             if then == Did::Something && store::situation(tx, id)?.queued {
                 store::append(tx, id, &Body::Notice { text: format!("上一次运行失败了：{error}") }, &[])?;
-                store::set_state(tx, id, &State::Idle)?;
+                store::set_state(tx, id, &Stored::Idle)?;
                 return Ok(After::default());
             }
-            store::set_state(tx, id, &State::Failed(error.clone()))?;
+            store::set_state(tx, id, &Stored::Failed(error.clone()))?;
             me.ended(tx, id, Ended::Failed(error))
         };
         match self.settle(id, fail).await {
@@ -167,7 +168,9 @@ impl Sessions {
         match timeline::next(&situation) {
             Step::Rest => return Ok(Did::Nothing),
             Step::Begin => self.begin(id).await.map_err(stuck)?,
-            Step::Call => self.call_tools(id).await.map_err(go_on)?,
+            Step::Call => return self.call_tools(id).await.map_err(go_on),
+            Step::Compact => self.only_compact(id).await.map_err(stuck)?,
+            Step::Stop => self.stopped(id).await.map_err(stuck)?,
             Step::Ask => self.ask(id).await.map_err(go_on)?,
         }
         Ok(Did::Something)
@@ -186,11 +189,11 @@ impl Sessions {
 
     /// agent 的配置和权限每次都重新看，所以改动马上生效。
     fn ready(&self, tx: &Transaction, id: SessionId) -> Result<Ready> {
-        let store::Work { agent, model, system, visible } = store::work(tx, id)?;
+        let store::Work { agent, model, system, visible, compact } = store::work(tx, id)?;
         let (agent, permissions) = (agents::get(tx, agent)?, agents::permissions(tx, agent)?);
         let model = model.or_else(|| agent.config.model.clone());
         let model = model.unwrap_or_else(|| self.engine().models.default_model().clone());
-        Ok(Ready { agent, permissions, model, system, visible })
+        Ok(Ready { agent, permissions, model, system, visible, compact })
     }
 
     // ---- 请求模型 ----
@@ -202,13 +205,16 @@ impl Sessions {
             store::take_mail(tx, id)?;
             me.ready(tx, id)
         };
-        let Ready { permissions, model, system, visible, .. } = self.save(id, work).await?;
-        let after = visible.last().map_or(0, |e| e.id);
-        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
-        let request = prompt::request(id, system, tools, &visible);
-        if timeline::should_compact(&visible, self.0.compact_above) {
-            return self.compact(id, after, model, prompt::compaction(request)).await;
+        let ready = self.save(id, work).await?;
+        if ready.compact {
+            return self.try_compact(id, &ready).await;
         }
+        let (request, heavy) = self.prepare(id, &ready).await?;
+        if heavy {
+            return self.summarize(id, &ready).await;
+        }
+        let Ready { model, visible, .. } = ready;
+        let after = visible.last().map_or(0, |e| e.id);
         let models::Reply { turn, stop, usage } = self
             .request(id, after, &model, &request, || Doing::Replying { model: model.clone(), parts: Vec::new() })
             .await?;
@@ -223,13 +229,51 @@ impl Sessions {
                 let text = format!("这条回复没说完就停了（{reason}）。");
                 store::append(tx, id, &Body::Notice { text }, &[])?;
             }
-            store::set_state(tx, id, if over { &State::Idle } else { &State::Running })?;
+            store::set_state(tx, id, if over { &Stored::Idle } else { &Stored::Running })?;
             if over { me.ended(tx, id, Ended::Finished) } else { Ok(After::default()) }
         };
         self.settle(id, save).await
     }
 
-    async fn compact(&self, id: SessionId, after: i64, model: ModelRef, request: models::Request) -> Result<()> {
+    /// 照现在的情况写好请求；该不该先压缩。
+    async fn prepare(&self, id: SessionId, ready: &Ready) -> Result<(models::Request, bool)> {
+        let Ready { permissions, system, visible, .. } = ready;
+        let pictures = self.engine().files.pictures(timeline::pictures(visible)).await?;
+        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let request = prompt::request(id, system.clone(), tools, visible, &pictures);
+        Ok((request, timeline::should_compact(visible, &pictures, self.0.compact_above)))
+    }
+
+    async fn only_compact(&self, id: SessionId) -> Result<()> {
+        let me = self.clone();
+        let ready = self.0.db.read(move |tx| me.ready(tx, id)).await?;
+        self.try_compact(id, &ready).await
+    }
+
+    /// 用户要求的。没做成只说一声，会话照旧。
+    async fn try_compact(&self, id: SessionId, ready: &Ready) -> Result<()> {
+        let Err(why) = self.summarize(id, ready).await else { return Ok(()) };
+        let give_up = move |tx: &Transaction| {
+            store::set_compact(tx, id, false)?;
+            store::append(tx, id, &Body::Notice { text: format!("压缩没有做成：{why:#}") }, &[])?;
+            Ok(After::default())
+        };
+        self.settle(id, give_up).await
+    }
+
+    async fn summarize(&self, id: SessionId, ready: &Ready) -> Result<()> {
+        let Ready { permissions, system, visible, model, .. } = ready;
+        let pictures = self.engine().files.pictures(timeline::pictures(visible)).await?;
+        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let request = match timeline::affordable(visible, pictures) {
+            Some(pictures) => prompt::request(id, system.clone(), tools, visible, &pictures),
+            None => {
+                let request = prompt::request(id, system.clone(), tools, visible, &Default::default());
+                prompt::without_pictures(request)
+            }
+        };
+        let (request, model) = (prompt::compaction(request), model.clone());
+        let after = visible.last().map_or(0, |e| e.id);
         let models::Reply { turn, stop, usage } =
             self.request(id, after, &model, &request, || Doing::Compacting).await?;
         let text = said(&turn.parts);
@@ -240,6 +284,7 @@ impl Sessions {
         let save = move |tx: &Transaction| {
             let text = prompt::summary(&text, &store::user_messages(tx, id)?);
             store::append(tx, id, &Body::Summary { text, model, usage }, &[])?;
+            store::set_compact(tx, id, false)?;
             Ok(After::default())
         };
         self.settle(id, save).await
@@ -292,15 +337,20 @@ impl Sessions {
     // ---- 执行工具 ----
 
     /// 做接下来能一起做的几个调用。
-    async fn call_tools(&self, id: SessionId) -> Result<()> {
+    async fn call_tools(&self, id: SessionId) -> Result<Did> {
         let me = self.clone();
         let Ready { agent, permissions, visible, .. } = self.0.db.read(move |tx| me.ready(tx, id)).await?;
         let workspace = agent.config.workspace;
-        let context = Context { session: id, agent: agent.id, workspace, execution: self.engine().execution.clone() };
+        let (execution, files) = (self.engine().execution.clone(), self.engine().files.clone());
+        let context = Context { session: id, agent: agent.id, workspace, execution, files, answer: None };
         let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
+        if batch.is_empty() {
+            return Ok(Did::Nothing);
+        }
         let batch = batch.into_iter().map(|open| self.call_tool(id, open, context.clone(), &permissions));
         // 一个出错，也等其余的做完
-        join_all(batch).await.into_iter().collect()
+        join_all(batch).await.into_iter().collect::<Result<()>>()?;
+        Ok(Did::Something)
     }
 
     fn tool(&self, name: &str) -> Option<&Tool> {
@@ -310,10 +360,17 @@ impl Sessions {
     async fn call_tool(&self, id: SessionId, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
         let Open { entry, position, call: ToolCall { name, args, .. }, progress } = open;
         let finish = move |tx: &Transaction, output| store::advance(tx, entry, position, &Progress::Done { output });
-        let running = match progress {
-            Progress::Done { .. } => return Ok(()),
-            Progress::Acting { running } => running,
-            Progress::Waiting => {
+        let running = match (progress, context) {
+            (Progress::Done { .. } | Progress::Asking { .. }, _) => return Ok(()),
+            (Progress::Acting { running }, _) => running,
+            (progress @ (Progress::Waiting | Progress::Answered { .. }), context) => {
+                let answer = match progress {
+                    Progress::Answered { answer } => Some(answer),
+                    Progress::Waiting | Progress::Asking { .. } | Progress::Acting { .. } | Progress::Done { .. } => {
+                        None
+                    }
+                };
+                let context = Context { answer, ..context };
                 let usable = |tool: &&Tool| permissions.may(Action::Use, &tool.item());
                 let Some(tool) = self.tool(&name).filter(usable) else {
                     let output = Output::error(format!("没有叫 {name} 的工具，或者你不能用它"));
@@ -322,15 +379,29 @@ impl Sessions {
                 let action = match tool.prepare(&args, context).await {
                     Ok(Plan::Act(action)) => action,
                     Ok(Plan::Commit(change)) => {
-                        let me = self.clone();
-                        let commit = move |tx: &Transaction| {
-                            let (output, after) = refused::attempt(tx, change)?
-                                .unwrap_or_else(|Refused(why)| (Output::error(why), After::default()));
-                            finish(tx, output)?;
-                            Ok(((), After::new(move || me.tell(id, Changed::Saved)).and(after)))
-                        };
-                        return self.0.db.write_after(commit).await;
+                        return self.commit(id, entry, position, move |tx| change(tx).map(done)).await;
                     }
+                    Ok(Plan::Ask(opening)) => {
+                        let me = self.clone();
+                        let ask = move |tx: &Transaction| {
+                            let (ask, after) = opening(tx)?;
+                            let told = match &ask {
+                                Ask::User { card } => {
+                                    let watchers = me.engine().watchers.iter();
+                                    watchers.map(|w| w.asked(tx, id, card)).collect::<Result<After>>()?
+                                }
+                                Ask::Thread { .. } => After::default(),
+                            };
+                            Ok((Progress::Asking { ask }, after.and(told)))
+                        };
+                        return self.commit(id, entry, position, ask).await;
+                    }
+                    Ok(Plan::Background(Background { request, label, heartbeat_seconds })) => {
+                        let (me, beat) = (self.clone(), heartbeat_seconds.map(waits::Beat::every));
+                        let start = move |tx: &Transaction| me.start_job(tx, id, request, &label, beat).map(done);
+                        return self.commit(id, entry, position, start).await;
+                    }
+                    Ok(Plan::Done(output)) => return self.save(id, move |tx| finish(tx, output)).await,
                     Ok(Plan::Answer(text)) => return self.save(id, move |tx| finish(tx, Output::ok(text))).await,
                     Err(Problem::Rejected(why)) => {
                         return self.save(id, move |tx| finish(tx, Output::error(why))).await;
@@ -371,47 +442,81 @@ impl Sessions {
         self.save(id, save).await
     }
 
+    /// 在一个事务里改平台的库并记下进展；被拒绝的，原因就是结果。
+    async fn commit(
+        &self,
+        id: SessionId,
+        entry: i64,
+        position: usize,
+        change: impl FnOnce(&Transaction) -> Result<(Progress, After)> + Send + 'static,
+    ) -> Result<()> {
+        let me = self.clone();
+        let commit = move |tx: &Transaction| {
+            let (progress, after) = refused::attempt(tx, change)?
+                .unwrap_or_else(|Refused(why)| (Progress::Done { output: Output::error(why) }, After::default()));
+            store::advance(tx, entry, position, &progress)?;
+            Ok(((), After::new(move || me.tell(id, Changed::Saved)).and(after)))
+        };
+        self.0.db.write_after(commit).await
+    }
+
     // ---- 停止 ----
 
     /// 手里的一步已经丢掉，把它留下的收好。
     async fn stopped(&self, id: SessionId) -> Result<()> {
         let me = self.clone();
         let stop = move |tx: &Transaction| {
-            let store::Situation { state, queued, .. } = store::situation(tx, id)?;
-            if state == State::Idle && !queued {
-                return Ok(Vec::new());
+            // 收到停止之后可能已经被删了
+            if !store::exists(tx, id)? {
+                return Ok(((), After::default()));
             }
-            let mut notices = Vec::new();
+            let store::Situation { state, stopping: passed_down, .. } = store::situation(tx, id)?;
+            store::set_stopping(tx, id, false)?;
+            // 它开出的都停，不管在不在等；记在库里，重启了也会接着停
+            let threads: Vec<_> = store::threads(tx, id)?.into_iter().map(|(thread, _)| thread).collect();
+            threads.iter().try_for_each(|thread| store::set_stopping(tx, *thread, true))?;
+            let others = me.clone();
+            let stop_others =
+                After::new(move || threads.into_iter().for_each(|t| others.halt(t, oneshot::channel().0)));
+            // 没有要收尾的：失败的由用户亲手停才翻篇，上级传下来的不动它，留着失败的原因
+            if !store::is_busy(tx, id)? && (passed_down || state == Stored::Idle) {
+                return Ok(((), stop_others));
+            }
+            let mut after = me.abandon_waits(tx, id)?;
             for Entry { id: entry, calls, .. } in &store::visible(tx, id)? {
                 for (position, progress) in calls.iter().enumerate() {
                     let output = match progress {
                         Progress::Done { .. } => continue,
-                        Progress::Waiting => Output::error("[没有执行：这次运行被停止了。]"),
+                        Progress::Waiting | Progress::Answered { .. } => {
+                            Output::error("[没有执行：这次运行被停止了。]")
+                        }
+                        Progress::Asking { .. } => Output::error("[没有等到答复：这次运行被停止了。]"),
                         Progress::Acting { running } => {
                             let (output, notice) = running.abandon(&me.engine().execution, tx)?;
-                            notices.push(notice);
+                            after = after.and(notice.into());
                             output
                         }
                     };
                     store::advance(tx, *entry, position, &Progress::Done { output })?;
                 }
             }
-            if let Some(reply) = me.unfinished_reply(id) {
+            let so_far = me.unfinished_reply(id);
+            if let Some(reply) = so_far {
                 store::append(tx, id, &Body::Reply(reply), &[])?;
             }
             store::take_mail(tx, id)?;
             store::append(tx, id, &Body::Notice { text: "这次运行被停止了。".into() }, &[])?;
-            store::set_state(tx, id, &State::Idle)?;
-            Ok(notices)
+            store::set_state(tx, id, &Stored::Idle)?;
+            store::set_compact(tx, id, false)?;
+            store::set_awaited(tx, id, false)?;
+            let told = me.answer_waiters(tx, id, &Output::error("它被停止了，没有做完。"))?;
+            let settled = After::new(move || {
+                me.lives().remove(&id);
+                me.tell(id, Changed::Saved);
+            });
+            Ok(((), settled.and(after).and(told).and(stop_others)))
         };
-        let me = self.clone();
-        let committed = move |notices: &Vec<crate::execution::Notice>| {
-            me.lives().remove(&id);
-            me.tell(id, Changed::Saved);
-            notices.iter().for_each(|n| n.send());
-        };
-        self.0.db.write_then(stop, committed).await?;
-        Ok(())
+        self.0.db.write_after(stop).await
     }
 
     /// 生成到一半的回复，只留说出来的文字。
@@ -442,12 +547,23 @@ impl Sessions {
         self.0.db.write_after(work).await
     }
 
-    /// 一次运行结束了，告诉登记过的各方。又有消息在排队、马上会开始下一次的，等那次。
+    /// 一次运行结束了，告诉登记过的各方。又有消息在排队、或还在等什么的，等都做完那次；还要压缩的不用等。
     fn ended(&self, tx: &Transaction, id: SessionId, end: Ended) -> Result<After> {
-        if is_working(tx, id)? {
+        let more = || Ok::<_, anyhow::Error>(store::situation(tx, id)?.queued || !waits::of(tx, id)?.is_empty());
+        if end == Ended::Finished && more()? {
             return Ok(After::default());
         }
-        self.engine().watchers.iter().map(|w| w.ended(tx, id, &end)).collect()
+        let output = match &end {
+            Ended::Finished => match store::last_answer(tx, id)?.filter(|a| !a.trim().is_empty()) {
+                Some(answer) => Output::ok(answer),
+                None => Output::ok("（没有文字回答）"),
+            },
+            Ended::Failed(why) => Output::error(format!("它失败了，没有做完：{why}")),
+        };
+        let told = self.answer_waiters(tx, id, &output)?;
+        let watchers: After = self.engine().watchers.iter().map(|w| w.ended(tx, id, &end)).collect::<Result<_>>()?;
+        store::set_awaited(tx, id, false)?;
+        Ok(told.and(watchers))
     }
 
     /// 改这个会话，存好就告诉在看的人。
@@ -465,11 +581,6 @@ fn panicked() -> Trouble {
     Trouble { error: anyhow!("平台内部出错，详情见日志"), then: Did::Nothing }
 }
 
-/// 说出来的文字。
-fn said(parts: &[Part]) -> String {
-    let text = |part: &Part| match part {
-        Part::Text { text, .. } => Some(text.clone()),
-        Part::ToolCall(_) | Part::Opaque { .. } => None,
-    };
-    parts.iter().filter_map(text).collect()
+fn done((output, after): (Output, After)) -> (Progress, After) {
+    (Progress::Done { output }, after)
 }

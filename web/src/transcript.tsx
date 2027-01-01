@@ -2,21 +2,23 @@ import { memo, type ReactNode } from 'react'
 import type { CallProgress, Item, Piece, Running } from './api/types'
 import type { Now } from './conversation'
 import { Markdown } from './markdown'
-import { Alert, Spinner, time } from './ui'
+import { AskCard } from './card'
+import { Files } from './files'
+import { Alert, Link, Spinner, time } from './ui'
 
-const mine = 'max-w-[88%] self-end whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-accent px-3.5 py-2.5 text-accent-foreground'
+const mine = 'max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-accent px-3.5 py-2.5 text-accent-foreground'
 const said = 'max-w-[88%] min-w-0 self-start rounded-2xl rounded-bl-md bg-surface px-3.5 py-2.5 shadow-sm'
 
 const NONE: Running[] = []
 
-export function Transcript({ items, outputs }: { items: Item[]; outputs: Running[] }) {
+export function Transcript({ session, items, outputs }: { session: string; items: Item[]; outputs: Running[] }) {
   return items.map((item) => {
     const own = outputs.filter((o) => o.item === item.id)
-    return <Entry key={item.id} item={item} outputs={own.length === 0 ? NONE : own} />
+    return <Entry key={item.id} session={session} item={item} outputs={own.length === 0 ? NONE : own} />
   })
 }
 
-const Entry = memo(function Entry({ item: { at, body }, outputs }: { item: Item; outputs: Running[] }) {
+const Entry = memo(function Entry({ session, item: { id, at, body }, outputs }: { session: string; item: Item; outputs: Running[] }) {
   switch (body.kind) {
     case 'context':
       return <Aside title={`开始运行 · ${time(at)}`}>{body.text}</Aside>
@@ -26,19 +28,21 @@ const Entry = memo(function Entry({ item: { at, body }, outputs }: { item: Item;
       return <div className="self-center text-center text-xs whitespace-pre-wrap text-muted">{body.text}</div>
     case 'mail':
       return body.from === null ? (
-        <div className={mine} title={time(at)}>
-          {body.text}
+        <div className="flex max-w-[88%] flex-col items-end gap-2 self-end" title={time(at)}>
+          {body.text !== '' && <div className={mine}>{body.text}</div>}
+          <Files files={body.files} />
         </div>
       ) : (
         <div className="flex max-w-[88%] flex-col gap-1 self-start rounded-2xl border border-dashed border-separator px-3.5 py-2.5 text-sm">
           <span className="text-xs text-muted">来自{body.from}</span>
           <span className="break-words whitespace-pre-wrap">{body.text}</span>
+          <Files files={body.files} />
         </div>
       )
     case 'reply':
       return (
         <div className="flex flex-col gap-2">
-          <Pieces pieces={body.pieces} outputs={outputs} />
+          <Pieces session={session} item={id} pieces={body.pieces} outputs={outputs} />
           <div className="text-xs text-muted">
             {time(at)} · {body.model}
             {body.end === 'cut' && ' · 没说完'}
@@ -48,7 +52,7 @@ const Entry = memo(function Entry({ item: { at, body }, outputs }: { item: Item;
   }
 })
 
-function Pieces({ pieces, outputs }: { pieces: Piece[]; outputs: Running[] }) {
+function Pieces({ session, item, pieces, outputs }: { session: string; item: number; pieces: Piece[]; outputs: Running[] }) {
   let position = -1
   return pieces.map((piece, i) => {
     if (piece.kind === 'text') {
@@ -61,7 +65,19 @@ function Pieces({ pieces, outputs }: { pieces: Piece[]; outputs: Running[] }) {
     position += 1
     const at = position
     const output = outputs.find((o) => o.position === at)?.output
-    return <Call key={i} name={piece.name} args={piece.args} progress={piece.progress} output={output} />
+    const { name, args, progress } = piece
+    if (progress.kind === 'asking_user') return <AskCard key={i} session={session} item={item} position={at} card={progress.card} />
+    return (
+      <div key={i} className="flex flex-col gap-2 self-stretch">
+        <Call name={name} args={args} progress={progress} output={output} />
+        {progress.kind === 'asking_thread' && (
+          <Link to={{ page: 'session', id: progress.session }} className="self-start text-xs text-accent">
+            在等 {progress.agent} 的 thread「{progress.name}」，去看看 ›
+          </Link>
+        )}
+        {progress.kind === 'done' && <Files files={progress.files} />}
+      </div>
+    )
   })
 }
 

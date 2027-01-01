@@ -303,3 +303,45 @@ fn triggers_are_run_from_the_page() {
     assert_eq!(page.get("triggers"), json!([]));
     assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "run" }))), 400);
 }
+
+#[test]
+fn files_and_cards_go_through_the_page() {
+    let question = json!({ "questions": [{ "question": "哪个？", "header": "选",
+        "options": [{ "label": "甲" }, { "label": "乙" }] }] });
+    let w = World::new(move |n, _| match n {
+        0 => Answer::Call(vec![("ask_user", question.clone())]),
+        _ => Answer::Say("好"),
+    });
+    let page = Page::login(&w);
+    let url = format!("http://{}/api/files?name=%3Cb%3E.html", w.server.address);
+    let content = vec![b'x'; 3 << 20];
+    let sent = page.http.post(url).header(COOKIE, &page.cookie).body(content).send();
+    let file: Value = w.server.block(async { sent.await.unwrap().json().await.unwrap() });
+    let (hash, name) = (file["hash"].as_str().unwrap(), &file["name"]);
+    let got = page.ask(Method::GET, &format!("files/{hash}?name=a.html"), None);
+    let header = |name: &str| got.headers()[name].to_str().unwrap().to_string();
+    assert!(header("content-disposition").starts_with("attachment") && header("content-type").contains("octet-stream"));
+    assert_eq!(got.content_length(), Some(3 << 20));
+    let stranger = Page { w: &w, http: Http::new(), cookie: String::new() };
+    assert_eq!(stranger.status(Method::GET, &format!("files/{hash}"), None), 401);
+
+    let new = json!({ "agent": w.agent.to_string(), "text": "", "files": [{ "hash": hash, "name": name }] });
+    let created: Value = w.server.block(page.ask(Method::POST, "sessions", Some(new)).json()).unwrap();
+    let id = created["id"].as_str().unwrap();
+    until("the card shows up", || page.get("overview")["todos"].as_array().unwrap().len() == 1);
+    let overview = page.get("overview");
+    assert_eq!(overview["sessions"][0]["state"]["kind"], "waiting");
+    let todo = &overview["todos"][0];
+    assert_eq!((todo["session"].as_str().unwrap(), &todo["card"]["kind"]), (id, &json!("questions")));
+    assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 409, "it is still busy");
+    let answer = |answers: Value| {
+        let reply = json!({ "kind": "chosen", "answers": answers });
+        let body = json!({ "item": todo["item"], "position": todo["position"], "reply": reply });
+        page.status(Method::POST, &format!("sessions/{id}/answer"), Some(body))
+    };
+    assert_eq!((answer(json!([])), answer(json!([["乙"]])), answer(json!([["甲"]]))), (400, 204, 400));
+    until("it is done", || page.get("overview")["sessions"][0]["state"]["kind"] == "idle");
+    assert_eq!(page.see(id)["items"][1]["body"]["files"][0]["name"], *name);
+    assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 204);
+    assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 404);
+}

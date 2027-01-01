@@ -6,6 +6,8 @@ mod driver;
 mod prompt;
 mod store;
 mod timeline;
+pub mod tools;
+mod waits;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,15 +17,21 @@ use anyhow::{Context, Result, ensure};
 use jiff::tz::TimeZone;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot};
+use store::Stored;
+use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::agents::{self, AgentId};
 use crate::db::{After, Db, Schema};
 use crate::execution::Execution;
+use crate::files::{File, Files};
 use crate::models::{ModelRef, Models, Part, Stop, Turn, Usage};
 use crate::refuse;
-use crate::tools::{Output, Running, Tool};
+use crate::refused::Refused;
+use crate::tools::{Answer, Ask, Card, CardReply, Output, Running, Tool};
+
+pub use waits::{Thread, Wait, What};
 
 pub const SCHEMA: Schema = store::SCHEMA;
 
@@ -65,6 +73,20 @@ impl std::str::FromStr for SessionId {
 pub struct Mail {
     pub source: Source,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<File>,
+}
+
+impl Mail {
+    /// 用户发来的一句话。
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { source: Source::User, text: text.into(), attachments: Vec::new() }
+    }
+
+    /// 别的来源，`label` 是给模型看的名字。
+    pub fn other(label: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { source: Source::Other { label: label.into() }, text: text.into(), attachments: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +104,8 @@ pub enum State {
     Idle,
     /// 有事在做：下一步由时间线决定，见 [`timeline::next`]
     Running,
+    /// 手里的活没完，在等答复、后台命令、委派出去的 thread 或约好的时间
+    Waiting,
     /// 出了错停下。重试或来了新消息就从停下的地方接着做
     Failed(String),
 }
@@ -140,6 +164,14 @@ pub enum End {
 pub enum Progress {
     /// 什么副作用都还没有
     Waiting,
+    /// 在等答复
+    Asking {
+        ask: Ask,
+    },
+    /// 等到了，还没接着做；也还没有副作用
+    Answered {
+        answer: Answer,
+    },
     Acting {
         running: Running,
     },
@@ -149,16 +181,31 @@ pub enum Progress {
 }
 
 impl Progress {
-    fn is_open(&self) -> bool {
+    /// 0 做完了，1 轮到平台做，2 在等别人答复。
+    fn open(&self) -> u8 {
         match self {
-            Self::Waiting | Self::Acting { .. } => true,
-            Self::Done { .. } => false,
+            Self::Done { .. } => 0,
+            Self::Waiting | Self::Answered { .. } | Self::Acting { .. } => 1,
+            Self::Asking { .. } => 2,
         }
     }
 }
 
+/// 在等答复的一次调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub session: SessionId,
+    pub agent: AgentId,
+    /// 时间线上的哪条回复、里面的第几个调用
+    pub entry: i64,
+    pub position: usize,
+    pub ask: Ask,
+    /// 什么时候问的，Unix 毫秒
+    pub at: i64,
+}
+
 /// 一个会话的全部内容。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub agent: AgentId,
     pub model: Option<ModelRef>,
@@ -167,6 +214,12 @@ pub struct Snapshot {
     pub queued: Vec<Mail>,
     /// 时间线上最后一条的编号，没有就是 0
     pub last: i64,
+    /// 在等的事；在等的答复在时间线里
+    pub waits: Vec<Wait>,
+    /// 委派开出的会话
+    pub threads: Vec<Thread>,
+    /// 它自己是谁委派开出的
+    pub parent: Option<SessionId>,
 }
 
 /// 列表里的一行。
@@ -224,6 +277,8 @@ pub enum SessionError {
     NotFailed,
     #[error("the agent is archived")]
     Archived,
+    #[error("the session is still working")]
+    Busy,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -237,14 +292,26 @@ pub struct Sessions(Arc<Inner>);
 pub struct Engine {
     pub execution: Execution,
     pub models: Models,
+    pub files: Files,
     pub tools: Vec<Tool>,
     pub watchers: Vec<Box<dyn Watcher>>,
 }
 
 /// 想知道会话什么时候做完的领域，登记在 [`Engine::watchers`]。
 pub trait Watcher: Send + Sync {
-    /// 一次运行结束了，没有别的消息在排队。在存下结束的那个事务里，所以不会漏也不会重。被停掉的不算。
+    /// 手里的活都做完了，也没在等什么（失败的总会说）。在存下结束的那个事务里，所以不会漏也不会重。被停掉的不算。
+    /// 有没有用户在等它，问 [`is_awaited`]。
     fn ended(&self, tx: &Transaction, session: SessionId, end: &Ended) -> Result<After>;
+
+    /// 它要被删掉了。随 agent 一起删的不说。
+    fn removed(&self, _: &Transaction, _: SessionId) -> Result<()> {
+        Ok(())
+    }
+
+    /// 它出了一张卡等用户处理，在存下它的那个事务里。
+    fn asked(&self, _: &Transaction, _: SessionId, _: &Card) -> Result<After> {
+        Ok(After::default())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +329,10 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     drivers: Mutex<HashMap<SessionId, driver::Slot>>,
     live: Mutex<HashMap<SessionId, Live>>,
+    /// 在等结局的后台命令，按 [`Wait::id`]
+    following: Mutex<HashMap<i64, AbortHandle>>,
+    /// 约好的时间有了变化
+    clock: Notify,
     news: broadcast::Sender<News>,
 }
 
@@ -276,6 +347,8 @@ impl Sessions {
             runtime: tokio::runtime::Handle::current(),
             drivers: Mutex::default(),
             live: Mutex::default(),
+            following: Mutex::default(),
+            clock: Notify::new(),
             news: broadcast::channel(1024).0,
         }))
     }
@@ -283,6 +356,7 @@ impl Sessions {
     /// 开始干活，接着做上次没做完的。只能一次。
     pub async fn start(&self, engine: Engine) -> Result<()> {
         ensure!(self.0.engine.set(engine).is_ok(), "the sessions have already started");
+        self.resume_waits().await?;
         self.0.db.read(store::unfinished).await?.into_iter().for_each(|id| self.kick(id));
         Ok(())
     }
@@ -325,8 +399,63 @@ impl Sessions {
         if !works(tx, id)? {
             return Err(SessionError::Archived);
         }
+        if mail.source == Source::User {
+            decline_all(tx, id, "用户没有在卡上答，直接发来了消息，见后面")?;
+        }
         store::enqueue(tx, id, &mail)?;
         Ok(self.wake(id))
+    }
+
+    /// 用户处理了一张卡。
+    pub async fn answer(
+        &self,
+        id: SessionId,
+        entry: i64,
+        position: usize,
+        reply: CardReply,
+    ) -> Result<(), SessionError> {
+        let me = self.clone();
+        let answer = move |tx: &Transaction| {
+            works(tx, id)?;
+            let found = store::asks(tx, Some(id))?.into_iter().find(|a| a.entry == entry && a.position == position);
+            let Some(Asked { ask: Ask::User { card }, .. }) = found else {
+                return Err(SessionError::Internal(Refused("这张卡已经处理过了".into()).into()));
+            };
+            card.check(&reply)?;
+            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { reply } })?;
+            Ok(((), me.wake(id)))
+        };
+        self.change(answer).await
+    }
+
+    /// 压缩上下文：空闲就现在做，在运行就在下一次请求模型之前。
+    pub async fn compact(&self, id: SessionId) -> Result<(), SessionError> {
+        let me = self.clone();
+        let compact = move |tx: &Transaction| {
+            if !works(tx, id)? {
+                return Err(SessionError::Archived);
+            }
+            if let State::Failed(_) = store::state(tx, id)? {
+                return Err(SessionError::Internal(Refused("它停在失败上，先重试或发一条消息".into()).into()));
+            }
+            if !store::visible(tx, id)?.iter().any(|e| matches!(e.body, Body::Reply(_))) {
+                return Err(SessionError::Internal(Refused("没有可以压缩的内容".into()).into()));
+            }
+            store::set_compact(tx, id, true)?;
+            Ok(((), me.wake(id)))
+        };
+        self.change(compact).await
+    }
+
+    /// 删掉它和它委派开出的会话。有在做的不删。
+    pub async fn delete(&self, id: SessionId) -> Result<(), SessionError> {
+        let me = self.clone();
+        let delete = move |tx: &Transaction| {
+            works(tx, id)?;
+            me.remove_tree(tx, id)?;
+            Ok(((), After::default()))
+        };
+        self.change(delete).await
     }
 
     /// 失败的会话从停下的地方接着做。
@@ -336,18 +465,18 @@ impl Sessions {
             let archived = !works(tx, id)?;
             let store::Situation { state, queued, .. } = store::situation(tx, id)?;
             match state {
-                State::Idle | State::Running => return Err(SessionError::NotFailed),
-                State::Failed(_) if archived => return Err(SessionError::Archived),
+                Stored::Idle | Stored::Running => return Err(SessionError::NotFailed),
+                Stored::Failed(_) if archived => return Err(SessionError::Archived),
                 // 还有消息没收下：重新开始这一次运行
-                State::Failed(_) if queued => store::set_state(tx, id, &State::Idle)?,
-                State::Failed(_) => store::set_state(tx, id, &State::Running)?,
+                Stored::Failed(_) if queued => store::set_state(tx, id, &Stored::Idle)?,
+                Stored::Failed(_) => store::set_state(tx, id, &Stored::Running)?,
             }
             Ok(((), me.wake(id)))
         };
         self.change(retry).await
     }
 
-    /// 停下，返回时已经停好。做到一半的都留下来；排着队的消息留在时间线里，不再处理。
+    /// 停下，返回时已经停好。做到一半的都留下来；排着队的消息留在时间线里，不再处理；在等的都放弃，委派出去的一起停。
     pub async fn stop(&self, id: SessionId) -> Result<(), SessionError> {
         if !self.0.db.read(move |tx| store::exists(tx, id)).await? {
             return Err(SessionError::NoSuchSession);
@@ -420,6 +549,17 @@ impl Sessions {
         self.lives().get(&id).cloned()
     }
 
+    fn remove_tree(&self, tx: &Transaction, id: SessionId) -> Result<(), SessionError> {
+        if store::is_busy(tx, id)? {
+            return Err(SessionError::Busy);
+        }
+        for (thread, _) in store::threads(tx, id)? {
+            self.remove_tree(tx, thread)?;
+        }
+        self.engine().watchers.iter().try_for_each(|w| w.removed(tx, id))?;
+        Ok(store::remove(tx, id)?)
+    }
+
     /// 改库，提交后一定接着做 [`After`]，即使调用方中途不等了。
     async fn change<T: Send + 'static>(
         &self,
@@ -457,45 +597,66 @@ fn works(tx: &Transaction, id: SessionId) -> Result<bool, SessionError> {
     Ok(!agents::get(tx, store::agent(tx, id)?)?.archived)
 }
 
-/// 它手里有没有活：在运行，或有消息在排队。已经删掉的没有。
-pub fn is_working(tx: &Transaction, id: SessionId) -> Result<bool> {
-    if !store::exists(tx, id)? {
-        return Ok(false);
-    }
-    let store::Situation { state, queued, .. } = store::situation(tx, id)?;
-    Ok(working(&state, queued))
+/// 它手里有没有没收尾的：同 [`is_working`]，还算上失败时留下的后台命令和做到一半的调用。停掉它就没有了。
+pub fn is_busy(tx: &Transaction, id: SessionId) -> Result<bool> {
+    store::is_busy(tx, id)
 }
 
-/// 失败了还有消息在排队：这一次连开始都没开始成（如记忆读不出来），没有人在做。别的时候来了新消息，失败就翻篇了，
-/// 见 [`store::enqueue`]。
-fn working(state: &State, queued: bool) -> bool {
-    match state {
-        State::Running => true,
-        State::Idle => queued,
-        State::Failed(_) => false,
-    }
+/// 它手里有没有活：在运行、有消息在排队，或在等什么。已经删掉的没有。
+pub fn is_working(tx: &Transaction, id: SessionId) -> Result<bool> {
+    Ok(matches!(state(tx, id)?, Some(State::Running | State::Waiting)))
 }
 
 /// 它现在怎么样；已经删掉的是 None。
 pub fn state(tx: &Transaction, id: SessionId) -> Result<Option<State>> {
-    if !store::exists(tx, id)? {
-        return Ok(None);
+    store::exists(tx, id)?.then(|| store::state(tx, id)).transpose()
+}
+
+/// 有没有用户在等它做完：上次做完以后，用户又亲手发过消息。
+pub fn is_awaited(tx: &Transaction, id: SessionId) -> Result<bool> {
+    store::is_awaited(tx, id)
+}
+
+/// 全部在等用户处理的卡，早问的在前。
+pub fn cards(tx: &Transaction) -> Result<Vec<(Asked, Card)>> {
+    let card = |asked: Asked| match asked.ask.clone() {
+        Ask::User { card } => Some((asked, card)),
+        Ask::Thread { .. } => None,
+    };
+    Ok(store::asks(tx, None)?.into_iter().filter_map(card).collect())
+}
+
+/// 它在等的卡都当作用户不答。
+fn decline_all(tx: &Transaction, id: SessionId, why: &str) -> Result<()> {
+    for Asked { entry, position, ask, .. } in store::asks(tx, Some(id))? {
+        if let Ask::User { .. } = ask {
+            let reply = CardReply::Declined { reason: why.into() };
+            store::advance(tx, entry, position, &Progress::Answered { answer: Answer::User { reply } })?;
+        }
     }
-    let store::Situation { state, queued, .. } = store::situation(tx, id)?;
-    Ok(Some(if working(&state, queued) { State::Running } else { state }))
+    Ok(())
+}
+
+/// 说出来的文字。
+fn said(parts: &[Part]) -> String {
+    let text = parts.iter().filter_map(|part| match part {
+        Part::Text { text, .. } => Some(text.as_str()),
+        Part::ToolCall(_) | Part::Opaque { .. } => None,
+    });
+    text.collect()
 }
 
 // ---- 随 agent 一起改的 ----
 
 /// 有会话还有事没做完就拒绝。
 pub fn require_idle(tx: &Transaction, agent: AgentId) -> Result<()> {
-    if store::is_busy(tx, agent)? {
-        refuse!("它还有会话没做完（在运行，或有命令没收尾），等它做完，或请用户先停掉");
+    if store::any_busy(tx, agent)? {
+        refuse!("它还有会话没做完（在运行、在等什么，或有命令没收尾），等它做完，或请用户先停掉");
     }
     Ok(())
 }
 
 /// agent 要删除了：它的会话全部删掉。要先 [`require_idle`]。
 pub fn release_agent(tx: &Transaction, agent: AgentId) -> Result<()> {
-    store::remove_all(tx, agent)
+    store::of_agent(tx, agent)?.into_iter().try_for_each(|id| store::remove(tx, id))
 }

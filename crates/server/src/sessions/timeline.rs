@@ -1,7 +1,8 @@
 //! 从时间线推出下一步做什么、给模型看什么。纯函数。
 
-use super::store::Situation;
-use super::{Body, End, Entry, Mail, Progress, Reply, Source, State};
+use super::store::{Situation, Stored};
+use super::{Body, End, Entry, Mail, Progress, Reply, Source};
+use crate::files::{File, Pictures};
 use crate::models::{Message, Part, Stop, ToolCall, UserPart};
 use crate::tools::{Order, Output};
 
@@ -15,15 +16,25 @@ pub enum Step {
     Call,
     /// 请求模型
     Ask,
+    /// 没在运行，只压缩
+    Compact,
+    /// 上级停了，它也停下
+    Stop,
 }
 
-pub fn next(Situation { state, open_calls, queued }: &Situation) -> Step {
-    match (state, queued, open_calls) {
-        (State::Idle, true, _) => Step::Begin,
+pub fn next(Situation { state, open_calls, asking, queued, compact, stopping }: &Situation) -> Step {
+    if *stopping {
+        return Step::Stop;
+    }
+    match state {
+        Stored::Idle if *queued => Step::Begin,
+        Stored::Idle if *compact => Step::Compact,
         // 失败了等人：重试或来了新消息，会先把状态改回去
-        (State::Idle, false, _) | (State::Failed(_), ..) => Step::Rest,
-        (State::Running, _, true) => Step::Call,
-        (State::Running, _, false) => Step::Ask,
+        Stored::Idle | Stored::Failed(_) => Step::Rest,
+        Stored::Running if *open_calls => Step::Call,
+        // 等答复
+        Stored::Running if *asking => Step::Rest,
+        Stored::Running => Step::Ask,
     }
 }
 
@@ -55,7 +66,8 @@ pub struct Open {
     pub progress: Progress,
 }
 
-/// 接下来可以一起做的调用：最前面没做完的那个，它能并行的话再加上紧接着的、也能并行的。
+/// 接下来可以一起做的调用：最前面没做完的那个，它能并行的话再加上紧接着的、也能并行的。在等答复的做不了，
+/// 它要讲先后的话，后面的也得等。
 /// 没做完的只会在最近一条回复里：都做完了才会再请求模型。
 pub fn next_calls(visible: &[Entry], order: impl Fn(&str) -> Order) -> Vec<Open> {
     let mut open = visible.iter().flat_map(|entry| match &entry.body {
@@ -65,12 +77,13 @@ pub fn next_calls(visible: &[Entry], order: impl Fn(&str) -> Order) -> Vec<Open>
     let Some(first) = open.next() else { return Vec::new() };
     let concurrent = |open: &Open| order(&open.call.name) == Order::Concurrent;
     let together = if concurrent(&first) { open.take_while(concurrent).collect() } else { Vec::new() };
-    std::iter::once(first).chain(together).collect()
+    let batch = std::iter::once(first).chain(together);
+    batch.filter(|open| !matches!(open.progress, Progress::Asking { .. })).collect()
 }
 
 fn open_calls(entry: &Entry, reply: &Reply) -> Vec<Open> {
     let calls = calls(reply).zip(&entry.calls).enumerate();
-    let open = calls.filter(|(_, (_, progress))| progress.is_open());
+    let open = calls.filter(|(_, (_, progress))| progress.open() > 0);
     open.map(|(position, (call, progress))| Open {
         entry: entry.id,
         position,
@@ -80,31 +93,68 @@ fn open_calls(entry: &Entry, reply: &Reply) -> Vec<Open> {
     .collect()
 }
 
-/// 给模型的消息。时间线只在末尾加，所以同一段时间线得到的总是同样的开头。
-pub fn messages(visible: &[Entry]) -> Vec<Message> {
+/// 给模型看的图片。
+pub fn pictures(visible: &[Entry]) -> impl Iterator<Item = &File> {
+    visible.iter().flat_map(|entry| {
+        let mail = match &entry.body {
+            Body::Mail(Mail { attachments, .. }) => attachments.as_slice(),
+            Body::Context { .. } | Body::Reply(_) | Body::Summary { .. } | Body::Notice { .. } => &[],
+        };
+        let results = entry.calls.iter().flat_map(|progress| match progress {
+            Progress::Done { output } => output.pictures.as_slice(),
+            Progress::Waiting | Progress::Asking { .. } | Progress::Answered { .. } | Progress::Acting { .. } => &[],
+        });
+        mail.iter().filter(|f| f.is_image()).chain(results)
+    })
+}
+
+/// 给模型的消息。时间线只在末尾加，所以同一段时间线得到的总是同样的开头。`ready`：处理好的 [`pictures`]。
+pub fn messages(visible: &[Entry], ready: &Pictures) -> Vec<Message> {
+    let see = |file: &File| ready.get(&file.hash).filter(|p| !p.is_empty()).cloned();
     let mut messages = Vec::new();
     for Entry { body, calls: progress, .. } in visible {
         match body {
             Body::Reply(reply) => {
                 messages.push(Message::Assistant(reply.turn.clone()));
                 let results = calls(reply).zip(progress).filter_map(|(call, progress)| match progress {
-                    Progress::Done { output: Output { text, is_error } } => {
-                        Some(UserPart::ToolResult { call: call.id.clone(), text: text.clone(), is_error: *is_error })
-                    }
-                    Progress::Waiting | Progress::Acting { .. } => None,
+                    Progress::Done { output: Output { text, is_error, pictures, .. } } => Some(UserPart::ToolResult {
+                        call: call.id.clone(),
+                        text: text.clone(),
+                        is_error: *is_error,
+                        pictures: pictures.iter().filter_map(see).collect(),
+                    }),
+                    Progress::Waiting
+                    | Progress::Asking { .. }
+                    | Progress::Answered { .. }
+                    | Progress::Acting { .. } => None,
                 });
                 say(&mut messages, results);
             }
-            Body::Mail(Mail { source: Source::User, text }) | Body::Context { text } | Body::Summary { text, .. } => {
+            Body::Context { text } | Body::Summary { text, .. } => {
                 say(&mut messages, [UserPart::Text(text.clone())]);
             }
-            Body::Mail(Mail { source: Source::Other { label }, text }) => {
-                say(&mut messages, [UserPart::Text(format!("[来自{label}]\n{text}"))]);
+            Body::Mail(Mail { source, text, attachments }) => {
+                let text = match source {
+                    Source::User => text.clone(),
+                    Source::Other { label } => format!("[来自{label}]\n{text}"),
+                };
+                let files = attachments.iter().flat_map(|file| {
+                    let picture = Some(file).filter(|f| f.is_image()).and_then(see);
+                    std::iter::once(UserPart::Text(attached(file, picture.is_some())))
+                        .chain(picture.map(UserPart::Picture))
+                });
+                say(&mut messages, std::iter::once(UserPart::Text(text)).chain(files));
             }
             Body::Notice { text } => say(&mut messages, [UserPart::Text(format!("[平台] {text}"))]),
         }
     }
     messages
+}
+
+/// 附件怎么说给模型。
+fn attached(File { hash, name, size, mime }: &File, seen: bool) -> String {
+    let what = if seen { "图片如下" } else { "要看内容先用 save_attachment 存进工作目录" };
+    format!("[附件「{name}」，{mime}，{size} 字节，编号 {hash}；{what}]")
 }
 
 /// 接在用户这一方的最后一条里；没有就另起一条。
@@ -120,7 +170,11 @@ fn say(messages: &mut Vec<Message>, parts: impl IntoIterator<Item = UserPart>) {
 }
 
 /// 上下文是不是超了、该压缩。压缩后要先走两步再说，免得摘要本身就很长时压个没完。
-pub fn should_compact(visible: &[Entry], above: u64) -> bool {
+/// 图片太多时不看 token：各服务商限制的是请求的大小和张数。
+pub fn should_compact(visible: &[Entry], ready: &Pictures, above: u64) -> bool {
+    if too_many_pictures(visible, ready, 1.0) {
+        return true;
+    }
     let sizes: Vec<u64> = visible
         .iter()
         .filter_map(|e| match &e.body {
@@ -135,6 +189,21 @@ pub fn should_compact(visible: &[Entry], above: u64) -> bool {
     sizes.len() >= 2 && sizes.last().is_some_and(|size| *size > above)
 }
 
+fn too_many_pictures(visible: &[Entry], ready: &Pictures, times: f64) -> bool {
+    let seen = || pictures(visible).filter_map(|f| ready.get(&f.hash)).flat_map(|p| p.iter());
+    let size: usize = seen().map(|p| p.base64.len()).sum();
+    seen().count() as f64 > MOST_PICTURES as f64 * times || size as f64 > MOST_PICTURE_BYTES as f64 * times
+}
+
+/// 压缩那次请求用的图片。一次进来太多，连压缩的请求都装不下的，就一张也不带。
+pub fn affordable(visible: &[Entry], ready: Pictures) -> Option<Pictures> {
+    (!too_many_pictures(visible, &ready, 1.2)).then_some(ready)
+}
+
+/// 一次请求 Anthropic 最多收 100 张图、32 MB；压缩那次请求还要带着它们，所以早些压。
+const MOST_PICTURES: usize = 80;
+const MOST_PICTURE_BYTES: usize = 20 << 20;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,7 +214,7 @@ mod tests {
     }
 
     fn user(text: &str) -> Entry {
-        entry(Body::Mail(Mail { source: Source::User, text: text.into() }), vec![])
+        entry(Body::Mail(Mail::user(text)), vec![])
     }
 
     fn reply(calls: &[&str], stop: Stop, input: u64) -> Reply {
@@ -159,14 +228,16 @@ mod tests {
 
     #[test]
     fn decides_the_next_step() {
-        let step = |state: State, open_calls, queued| next(&Situation { state, open_calls, queued });
-        let failed = || State::Failed("e".into());
-        assert_eq!(step(State::Idle, false, false), Step::Rest);
-        assert_eq!(step(State::Idle, false, true), Step::Begin);
+        let step = |state, open_calls, queued| {
+            next(&Situation { state, open_calls, asking: false, queued, compact: false, stopping: false })
+        };
+        let failed = || Stored::Failed("e".into());
+        assert_eq!(step(Stored::Idle, false, false), Step::Rest);
+        assert_eq!(step(Stored::Idle, false, true), Step::Begin);
         assert_eq!(step(failed(), true, false), Step::Rest, "only a retry or new mail continues");
         assert_eq!(step(failed(), true, true), Step::Rest, "it could not even begin");
-        assert_eq!(step(State::Running, true, true), Step::Call);
-        assert_eq!(step(State::Running, false, false), Step::Ask);
+        assert_eq!(step(Stored::Running, true, true), Step::Call);
+        assert_eq!(step(Stored::Running, false, false), Step::Ask);
     }
 
     #[test]
@@ -178,11 +249,15 @@ mod tests {
             user("meanwhile"),
             entry(Body::Notice { text: "n".into() }, vec![]),
         ];
-        let messages = messages(&visible);
+        let messages = messages(&visible, &Pictures::new());
         assert_eq!(messages.len(), 3);
         let Message::User(last) = &messages[2] else { panic!("{messages:?}") };
-        let result =
-            |call: &str, text: &str| UserPart::ToolResult { call: call.into(), text: text.into(), is_error: false };
+        let result = |call: &str, text: &str| UserPart::ToolResult {
+            call: call.into(),
+            text: text.into(),
+            is_error: false,
+            pictures: vec![],
+        };
         let text = |t: &str| UserPart::Text(t.into());
         assert_eq!(*last, [result("a", "1"), result("b", "2"), text("meanwhile"), text("[平台] n")]);
     }
@@ -220,8 +295,8 @@ mod tests {
     #[test]
     fn compacts_only_after_some_progress() {
         let said = |input| entry(Body::Reply(reply(&[], Stop::Finished, input)), vec![]);
-        assert!(!should_compact(&[said(100)], 10));
-        assert!(should_compact(&[said(1), said(100)], 10));
-        assert!(!should_compact(&[said(100), said(10)], 10));
+        assert!(!should_compact(&[said(100)], &Pictures::new(), 10));
+        assert!(should_compact(&[said(1), said(100)], &Pictures::new(), 10));
+        assert!(!should_compact(&[said(100), said(10)], &Pictures::new(), 10));
     }
 }

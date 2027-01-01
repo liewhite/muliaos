@@ -207,7 +207,7 @@ fn acting(snapshot: &sessions::Snapshot) -> Vec<(i64, usize, crate::tools::Runni
     calls
         .filter_map(|(id, position, progress)| match progress {
             Progress::Acting { running } => Some((id, position, running.clone())),
-            Progress::Waiting | Progress::Done { .. } => None,
+            Progress::Waiting | Progress::Asking { .. } | Progress::Answered { .. } | Progress::Done { .. } => None,
         })
         .collect()
 }

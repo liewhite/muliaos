@@ -215,6 +215,7 @@ pub fn state(state: &State) -> &'static str {
     match state {
         State::Idle => "idle",
         State::Running => "running",
+        State::Waiting => "waiting",
         State::Failed(_) => "failed",
     }
 }

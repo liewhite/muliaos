@@ -7,5 +7,12 @@ use crate::tools::Tool;
 use crate::vault::Vault;
 
 pub fn tools(vault: &Vault) -> Vec<Tool> {
-    vec![shell::run_shell(vault.clone()), files::read_file(), files::write_file(), files::edit_file()]
+    vec![
+        shell::run_shell(vault.clone()),
+        files::read_file(),
+        files::write_file(),
+        files::edit_file(),
+        files::share_file(),
+        files::save_attachment(),
+    ]
 }

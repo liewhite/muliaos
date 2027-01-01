@@ -1,5 +1,6 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { reason } from './api/client'
+import { reason, upload } from './api/client'
+import type { File as Stored, Say } from './api/types'
 import { go, type Route, url } from './route'
 
 /** 一次只做一件；失败了留下原因，直到下一次。 */
@@ -106,10 +107,12 @@ export function time(at: number): string {
   return Date.now() - at < 300 * DAY ? `${date.getMonth() + 1}/${date.getDate()} ${clock}` : date.toLocaleDateString('zh-CN')
 }
 
-/** 写消息。发成功了才清空。`children`：按钮左边放什么。 */
-export function Composer({ submit, hint = '发消息…', children }: { submit: (text: string) => Promise<unknown>; hint?: string; children?: ReactNode }) {
+/** 写消息。`attach`：可以粘贴、拖入或选附件。发成功了才清空。`children`：按钮左边放什么。 */
+export function Composer({ submit, attach = true, hint = '发消息…', children }: { submit: (say: Say) => Promise<unknown>; attach?: boolean; hint?: string; children?: ReactNode }) {
   const [text, setText] = useState('')
+  const [files, setFiles] = useState<Stored[]>([])
   const { busy, error, run } = useAction()
+  const picker = useRef<HTMLInputElement>(null)
   const area = useRef<HTMLTextAreaElement>(null)
 
   // 跟着内容长高，到头了就在里面滚
@@ -125,12 +128,24 @@ export function Composer({ submit, hint = '发消息…', children }: { submit: 
     if (matchMedia('(pointer: fine)').matches) area.current?.focus()
   }, [])
 
+  const empty = text.trim() === '' && files.length === 0
   const send = (e?: FormEvent) => {
     e?.preventDefault()
-    if (text.trim() === '') return
+    if (empty) return
     void run(async () => {
-      await submit(text)
+      await submit({ text, files: files.map(({ hash, name }) => ({ hash, name })) })
       setText('')
+      setFiles([])
+    })
+  }
+  const add = (all: FileList | null) => {
+    const picked = attach ? [...(all ?? [])] : []
+    if (picked.length === 0) return
+    void run(async () => {
+      for (const file of picked) {
+        const stored = await upload(file)
+        setFiles((had) => [...had, stored])
+      }
     })
   }
   const key = (e: KeyboardEvent) => {
@@ -142,8 +157,28 @@ export function Composer({ submit, hint = '发消息…', children }: { submit: 
     }
   }
   return (
-    <form onSubmit={send} className="flex flex-col gap-2">
+    <form
+      onSubmit={send}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault()
+        add(e.dataTransfer.files)
+      }}
+      className="flex flex-col gap-2"
+    >
       {error !== null && <Alert>{error}</Alert>}
+      {files.length > 0 && (
+        <ul className="flex flex-wrap gap-2">
+          {files.map((file, i) => (
+            <li key={i} className="flex max-w-full items-center gap-1 rounded-lg border border-separator px-2 py-1 text-xs">
+              <span className="truncate">{file.name}</span>
+              <button type="button" aria-label={`去掉 ${file.name}`} disabled={busy} onClick={() => setFiles(files.filter((_, j) => j !== i))}>
+                ✕
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <textarea
         ref={area}
         rows={1}
@@ -151,13 +186,33 @@ export function Composer({ submit, hint = '发消息…', children }: { submit: 
         readOnly={busy}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={key}
+        onPaste={(e) => {
+          if (!attach || e.clipboardData.files.length === 0) return
+          e.preventDefault()
+          add(e.clipboardData.files)
+        }}
         aria-label="消息"
         placeholder={hint}
         className="textarea textarea--primary w-full resize-none"
       />
       <div className="flex items-center justify-end gap-2">
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            add(e.target.files)
+            e.target.value = ''
+          }}
+        />
+        {attach && (
+          <button type="button" disabled={busy} onClick={() => picker.current?.click()} className="button button--ghost button--sm mr-auto">
+            {busy ? <Spinner /> : '附件'}
+          </button>
+        )}
         {children}
-        <button type="submit" disabled={busy || text.trim() === ''} className="button button--primary button--sm">
+        <button type="submit" disabled={busy || empty} className="button button--primary button--sm">
           发送
         </button>
       </div>

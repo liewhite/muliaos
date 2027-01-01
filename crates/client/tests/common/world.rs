@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use muliao_server::agents::AgentId;
 use muliao_server::execution::ClientId;
-use muliao_server::sessions::{Mail, SessionId, Snapshot, Source, State};
+use muliao_server::sessions::{Mail, SessionId, Snapshot, State};
 use serde_json::{Value, json};
 
 use super::model::{Answer, FakeModel};
@@ -64,12 +64,12 @@ impl World {
     }
 
     pub fn open_with(&self, agent: AgentId, text: &str) -> SessionId {
-        let mail = Mail { source: Source::User, text: text.into() };
+        let mail = Mail::user(text);
         self.server.block(self.server.sessions.create(agent, None, mail)).unwrap()
     }
 
     pub fn send(&self, id: SessionId, text: &str) {
-        let mail = Mail { source: Source::User, text: text.into() };
+        let mail = Mail::user(text);
         self.server.block(self.server.sessions.send(id, mail)).unwrap();
     }
 
@@ -81,11 +81,17 @@ impl World {
         self.server.block(self.server.sessions.snapshot(id)).unwrap()
     }
 
-    /// 等它不再运行。
+    /// 等它在等着什么。
+    pub fn waits(&self, id: SessionId) -> Snapshot {
+        until("the session waits", || self.see(id).state == State::Waiting);
+        self.see(id)
+    }
+
+    /// 等它都做完，或者失败。
     pub fn rest(&self, id: SessionId) -> Snapshot {
         until("the session rests", || {
             let now = self.see(id);
-            now.state != State::Running && now.queued.is_empty()
+            !matches!(now.state, State::Running | State::Waiting) && now.queued.is_empty()
         });
         self.see(id)
     }

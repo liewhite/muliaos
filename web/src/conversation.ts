@@ -1,6 +1,6 @@
 // 把服务端推来的事件接成一个会话现在的样子。纯函数。
 
-import type { Event, Grown, Item, Live, Running, State } from './api/types'
+import type { Event, Grown, Live, Running, Saved } from './api/types'
 
 export type Part = { call: string | null; text: string }
 
@@ -11,19 +11,18 @@ export type Conversation =
   | { kind: 'loading' }
   | { kind: 'gone' }
   | { kind: 'broken'; error: string }
-  | { kind: 'open'; agent: string; state: State; queued: string[]; items: Item[]; now: Now | null; outputs: Running[] }
+  | ({ kind: 'open'; now: Now | null; outputs: Running[] } & Omit<Saved, 'next'>)
 
 export function apply(c: Conversation, event: Exclude<Event, { kind: 'overview' }>): Conversation {
   if (event.kind === 'gone' || event.kind === 'broken') return event
   if (event.kind === 'saved') {
-    const { agent, state, queued, items } = event.saved
+    const { next: _, ...saved } = event.saved
+    const { items } = saved
     const was = c.kind === 'open' ? c : null
     const first = items[0]?.id ?? Infinity
     return {
       kind: 'open',
-      agent,
-      state,
-      queued,
+      ...saved,
       // 来的是从某一条起的全部，那之后的旧的都作废
       items: [...(was?.items.filter((i) => i.id < first) ?? []), ...items],
       now: live(was?.now ?? null, event.live),

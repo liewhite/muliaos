@@ -210,6 +210,11 @@ pub fn retire(tx: &Transaction, session: SessionId) -> Result<()> {
     Ok(())
 }
 
+pub fn forget(tx: &Transaction, session: SessionId) -> Result<()> {
+    tx.execute("DELETE FROM worker WHERE session = ?1", [session.to_string()])?;
+    Ok(())
+}
+
 pub fn set_nudged(tx: &Transaction, session: SessionId, nudged: bool) -> Result<()> {
     tx.execute("UPDATE worker SET nudged = ?2 WHERE session = ?1", (session.to_string(), nudged))?;
     Ok(())

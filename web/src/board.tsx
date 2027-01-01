@@ -205,7 +205,7 @@ function Shown({ detail, trouble, issues, edit }: { detail: IssueDetail; trouble
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
           {trouble !== null && <Alert>没有更新：{trouble}</Alert>}
-          <Actions issue={issue} running={detail.workers.find((w) => w.current && w.state.kind === 'running')?.session ?? null} act={act} />
+          <Actions issue={issue} running={detail.workers.find((w) => w.current && BUSY[w.state.kind])?.session ?? null} act={act} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dt]:text-muted">
             <dt>状态</dt>
             <dd>{STATUS[issue.status]}</dd>
@@ -256,7 +256,7 @@ function Shown({ detail, trouble, issues, edit }: { detail: IssueDetail; trouble
       </div>
       <div className="border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div className="mx-auto max-w-3xl">
-          <Composer hint="写评论…" submit={(text) => act({ kind: 'comment', text })} />
+          <Composer hint="写评论…" attach={false} submit={({ text }) => act({ kind: 'comment', text })} />
         </div>
       </div>
     </div>
@@ -299,7 +299,8 @@ function Links({ links, issues }: { links: IssueDetail['upstream']; issues: Issu
   )
 }
 
-const DOING = { idle: '歇着', running: '在做', failed: '失败了' }
+const BUSY = { idle: false, running: true, waiting: true, failed: false }
+const DOING = { idle: '歇着', running: '在做', waiting: '等待中', failed: '失败了' }
 
 function Workers({ workers, act }: { workers: IssueDetail['workers']; act: (action: IssueAction) => Promise<unknown> }) {
   const { busy, error, run } = useAction()
@@ -311,7 +312,7 @@ function Workers({ workers, act }: { workers: IssueDetail['workers']; act: (acti
             {agent}
           </Link>
           <span className={`text-xs ${state.kind === 'failed' ? 'text-danger' : 'text-muted'}`}>{current ? DOING[state.kind] : '已经换下'}</span>
-          {current && state.kind !== 'running' && (
+          {current && !BUSY[state.kind] && (
             <button
               type="button"
               disabled={busy}

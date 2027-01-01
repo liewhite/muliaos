@@ -20,6 +20,8 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use crate::files::Picture;
+
 /// `<服务商>:<模型名>`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -140,7 +142,8 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserPart {
     Text(String),
-    ToolResult { call: String, text: String, is_error: bool },
+    Picture(Arc<Vec<Picture>>),
+    ToolResult { call: String, text: String, is_error: bool, pictures: Vec<Arc<Vec<Picture>>> },
 }
 
 /// 模型说过的一条，原样传回。收好的不以 [`Part::Opaque`] 结尾。
@@ -172,13 +175,21 @@ fn without_stale_seals(messages: &[Message], now: Prefix) -> Vec<Message> {
     };
     let usable_from = messages.iter().rposition(stale).map_or(0, |i| i + 1);
     let strip = |(i, message): (usize, &Message)| match message {
-        Message::Assistant(turn) if i < usable_from => {
-            let parts = turn.parts.iter().filter_map(Part::unsealed).collect();
-            Message::Assistant(Turn { parts, sealed: None })
-        }
+        Message::Assistant(_) if i < usable_from => unsealed(message),
         Message::Assistant(_) | Message::User(_) => message.clone(),
     };
     messages.iter().enumerate().map(strip).collect()
+}
+
+/// 去掉它的全部 [`Seal`]：前面的内容要改时用。
+pub fn unsealed(message: &Message) -> Message {
+    match message {
+        Message::Assistant(turn) => {
+            let parts = turn.parts.iter().filter_map(Part::unsealed).collect();
+            Message::Assistant(Turn { parts, sealed: None })
+        }
+        Message::User(_) => message.clone(),
+    }
 }
 
 // ---- 回复 ----

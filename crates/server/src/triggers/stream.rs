@@ -306,7 +306,7 @@ impl Triggers {
             command: format!("{sweep}{command}"),
             timeout_ms: None,
             output_limit: Limit::try_from(4000).expect("well below the protocol limit"),
-            streams: Streams::Logged { output: log(call.id()), errors: errors(trigger.id) },
+            streams: Streams::Logged { output: log(call.id()), errors: Some(errors(trigger.id)) },
         };
         match self.execution().submit(tx, call, workspace.request(shell, secrets)) {
             Ok(notice) => {

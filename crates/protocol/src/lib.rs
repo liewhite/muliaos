@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// 协议版本：两边不同就拒绝连接。
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// 客户端连接的路径。
 pub const PATH: &str = "/client";
@@ -113,7 +113,7 @@ impl From<Limit> for usize {
 }
 
 /// 内容的 sha256，写成十六进制。
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256([u8; 32]);
 
@@ -121,6 +121,12 @@ impl Sha256 {
     pub fn of(content: &[u8]) -> Self {
         use sha2::Digest;
         Self(sha2::Sha256::digest(content).into())
+    }
+}
+
+impl From<[u8; 32]> for Sha256 {
+    fn from(hash: [u8; 32]) -> Self {
+        Self(hash)
     }
 }
 
@@ -277,8 +283,8 @@ pub enum Streams {
     Merged,
     /// 分开收
     Apart,
-    /// 分开收，标准输出完整写进 `output`（写不进就结束命令，算没做成），标准错误写进 `errors`，太大就轮换
-    Logged { output: String, errors: String },
+    /// 标准输出完整写进 `output`（写不进就结束命令，算没做成）。标准错误分开收，写进 `errors`，太大就轮换；不给就和标准输出合在一起
+    Logged { output: String, errors: Option<String> },
 }
 
 /// 读文件的一段字节。

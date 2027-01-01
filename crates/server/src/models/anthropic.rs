@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use crate::files::Picture;
+
 use super::{
     Message, ModelError, Part, Reader, Request, Seal, Step, Stop, ToolCall, Update, Usage, UserPart, Wire, text,
 };
@@ -60,7 +62,7 @@ fn blocks_by_role(all: &[Message]) -> Vec<(&'static str, Vec<Value>)> {
     let mut out: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for message in all {
         let (role, blocks): (_, Vec<Value>) = match message {
-            Message::User(parts) => ("user", parts.iter().filter_map(user_block).collect()),
+            Message::User(parts) => ("user", parts.iter().flat_map(user_blocks).collect()),
             Message::Assistant(turn) => ("assistant", turn.parts.iter().filter_map(assistant_block).collect()),
         };
         match out.last_mut() {
@@ -77,13 +79,22 @@ fn text_block(text: &str) -> Option<Value> {
     (!text.is_empty()).then(|| json!({ "type": "text", "text": text }))
 }
 
-fn user_block(part: &UserPart) -> Option<Value> {
+fn user_blocks(part: &UserPart) -> Vec<Value> {
     match part {
-        UserPart::Text(text) => text_block(text),
-        UserPart::ToolResult { call, text, is_error } => {
-            Some(json!({ "type": "tool_result", "tool_use_id": call, "content": text, "is_error": is_error }))
+        UserPart::Text(text) => text_block(text).into_iter().collect(),
+        UserPart::Picture(segments) => segments.iter().map(picture).collect(),
+        UserPart::ToolResult { call, text, is_error, pictures } => {
+            let content = match pictures.as_slice() {
+                [] => json!(text),
+                all => text_block(text).into_iter().chain(all.iter().flat_map(|p| p.iter()).map(picture)).collect(),
+            };
+            vec![json!({ "type": "tool_result", "tool_use_id": call, "content": content, "is_error": is_error })]
         }
     }
+}
+
+fn picture(Picture { mime, base64 }: &Picture) -> Value {
+    json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": base64 } })
 }
 
 fn assistant_block(part: &Part) -> Option<Value> {

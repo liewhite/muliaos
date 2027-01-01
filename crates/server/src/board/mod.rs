@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::agents::{self, AgentId};
 use crate::db::{After, Db};
 use crate::refuse;
-use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, Source, State, Watcher};
+use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, State, Watcher};
 use render::Reader;
 pub use render::Render;
 pub use rules::Handling;
@@ -303,7 +303,7 @@ pub struct Row {
 impl Row {
     /// 该有人处理，却没人在处理。
     pub fn is_stalled(&self) -> bool {
-        let working = matches!(self.session, Some((_, State::Running)));
+        let working = matches!(self.session, Some((_, State::Running | State::Waiting)));
         self.handling.worker().is_some() && !working
     }
 
@@ -505,7 +505,7 @@ impl Board {
             let workers = store::workers(tx, id)?.into_iter().filter(|w| w.current).map(|w| w.session);
             let mut working = Vec::new();
             for session in workers {
-                if sessions::is_working(tx, session)? {
+                if sessions::is_busy(tx, session)? {
                     working.push(session);
                 }
             }
@@ -538,7 +538,7 @@ impl Board {
         let Some(worker) = store::work_of(tx, old)?.filter(|w| w.issue == id) else {
             refuse!("这个会话现在不在处理 {id}，可能已经换过了");
         };
-        if sessions::is_working(tx, old)? {
+        if sessions::is_busy(tx, old)? {
             refuse!("它还在做，先停下来再换");
         }
         store::retire(tx, old)?;
@@ -552,7 +552,7 @@ impl Board {
     pub fn remove(&self, tx: &Transaction, id: IssueId) -> Result<After> {
         store::get(tx, id)?;
         for worker in store::workers(tx, id)?.into_iter().filter(|w| w.current) {
-            if sessions::is_working(tx, worker.session)? {
+            if sessions::is_busy(tx, worker.session)? {
                 refuse!("{id} 还有 agent 在做，先停下来再删");
             }
         }
@@ -632,7 +632,7 @@ impl Board {
 
     /// 投进这个 agent 处理这个 issue 的会话，没有就开一个。
     fn deliver(&self, tx: &Transaction, id: IssueId, agent: AgentId, text: String) -> Result<Result<After, String>> {
-        let mail = Mail { source: Source::Other { label: format!("issue {id}") }, text };
+        let mail = Mail::other(format!("issue {id}"), text);
         let posted = match store::current(tx, id, agent)? {
             Some(session) => {
                 store::set_nudged(tx, session, false)?;
@@ -646,7 +646,7 @@ impl Board {
         match posted {
             Ok(wake) => Ok(Ok(wake)),
             Err(SessionError::Archived) => Ok(Err("它已经归档，不接新活".into())),
-            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed)) => Err(e.into()),
+            Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed | SessionError::Busy)) => Err(e.into()),
             Err(SessionError::Internal(e)) => Err(e),
         }
     }
@@ -660,6 +660,11 @@ pub struct Halted {
 }
 
 impl Watcher for Board {
+    /// 处理过的记录跟着没有了；以后的动态会另开会话。
+    fn removed(&self, tx: &Transaction, session: SessionId) -> Result<()> {
+        store::forget(tx, session)
+    }
+
     /// 处理某个 issue 的会话歇下了：失败就记一条；做完了 issue 却还挂在它名下，就问它一次。
     fn ended(&self, tx: &Transaction, session: SessionId, end: &Ended) -> Result<After> {
         let Some(worker) = store::work_of(tx, session)? else { return Ok(After::default()) };
@@ -676,12 +681,14 @@ impl Watcher for Board {
                     return Ok(After::default());
                 }
                 store::set_nudged(tx, session, true)?;
-                let source = Source::Other { label: format!("issue {}", worker.issue) };
-                match self.sessions.post(tx, session, Mail { source, text: render::nudge(&issue) }) {
+                let label = format!("issue {}", worker.issue);
+                match self.sessions.post(tx, session, Mail::other(label, render::nudge(&issue))) {
                     Ok(wake) => Ok(wake),
                     // 归档的不催，看板上会显示没人在处理
                     Err(SessionError::Archived) => Ok(After::default()),
-                    Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed)) => Err(e.into()),
+                    Err(e @ (SessionError::NoSuchSession | SessionError::NotFailed | SessionError::Busy)) => {
+                        Err(e.into())
+                    }
                     Err(SessionError::Internal(e)) => Err(e),
                 }
             }

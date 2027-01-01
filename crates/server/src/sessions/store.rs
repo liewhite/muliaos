@@ -1,18 +1,28 @@
 //! 会话领域的表，只有本领域读写。
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 
-use super::{Body, Entry, Line, Mail, Progress, SessionId, Snapshot, State};
+use super::{Asked, Body, Entry, Line, Mail, Progress, Reply, SessionId, Snapshot, Source, State, waits};
 use crate::agents::AgentId;
 use crate::db::{json, now};
 use crate::models::ModelRef;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "sessions", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "sessions", steps: &[include_str!("schema.sql"), include_str!("2-waits.sql")] };
+
+/// 存着的状态。看起来怎样见 [`state`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stored {
+    Idle,
+    /// 一次运行开始了、还没结束
+    Running,
+    Failed(String),
+}
 
 pub fn create(tx: &Transaction, id: SessionId, agent: AgentId, model: Option<&ModelRef>) -> Result<()> {
     tx.execute(
-        "INSERT INTO session (id, agent, model, state, created_at) VALUES (?1, ?2, ?3, 'idle', ?4)",
+        "INSERT INTO session (id, agent, model, state, created_at, active_at) VALUES (?1, ?2, ?3, 'idle', ?4, ?4)",
         (id.to_string(), agent.to_string(), model.map(ModelRef::to_string), now()),
     )?;
     Ok(())
@@ -25,24 +35,24 @@ pub fn exists(tx: &Transaction, id: SessionId) -> Result<bool> {
 /// 还有事要做的会话。失败的不算：要等用户重试，或者来了新消息。
 pub fn unfinished(tx: &Transaction) -> Result<Vec<SessionId>> {
     let mut stmt = tx.prepare(
-        "SELECT id FROM session WHERE state = 'running'
-           OR (state = 'idle' AND EXISTS (SELECT 1 FROM mail WHERE session_id = session.id))",
+        "SELECT id FROM session WHERE stopping OR state = 'running'
+           OR (state = 'idle' AND (compact OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)))",
     )?;
     stmt.query_map([], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
 }
 
-pub fn set_state(tx: &Transaction, id: SessionId, state: &State) -> Result<()> {
+pub fn set_state(tx: &Transaction, id: SessionId, state: &Stored) -> Result<()> {
     let (state, error) = match state {
-        State::Idle => ("idle", None),
-        State::Running => ("running", None),
-        State::Failed(error) => ("failed", Some(error)),
+        Stored::Idle => ("idle", None),
+        Stored::Running => ("running", None),
+        Stored::Failed(error) => ("failed", Some(error)),
     };
     let n = tx.execute("UPDATE session SET state = ?2, error = ?3 WHERE id = ?1", (id.to_string(), state, error))?;
     ensure!(n == 1, "no session {id}");
     Ok(())
 }
 
-fn head(tx: &Transaction, id: SessionId) -> Result<(AgentId, Option<ModelRef>, State)> {
+fn head(tx: &Transaction, id: SessionId) -> Result<(AgentId, Option<ModelRef>, Stored)> {
     type Row = (String, Option<String>, String, Option<String>);
     let (agent, model, state, error): Row = tx
         .query_row("SELECT agent, model, state, error FROM session WHERE id = ?1", [id.to_string()], |r| {
@@ -50,9 +60,9 @@ fn head(tx: &Transaction, id: SessionId) -> Result<(AgentId, Option<ModelRef>, S
         })
         .with_context(|| format!("session {id}"))?;
     let state = match (state.as_str(), error) {
-        ("idle", None) => State::Idle,
-        ("running", None) => State::Running,
-        ("failed", Some(error)) => State::Failed(error),
+        ("idle", None) => Stored::Idle,
+        ("running", None) => Stored::Running,
+        ("failed", Some(error)) => Stored::Failed(error),
         (other, error) => anyhow::bail!("session {id} is in an impossible state: {other} {error:?}"),
     };
     let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
@@ -63,87 +73,225 @@ pub fn agent(tx: &Transaction, id: SessionId) -> Result<AgentId> {
     Ok(head(tx, id)?.0)
 }
 
+pub fn model(tx: &Transaction, id: SessionId) -> Result<Option<ModelRef>> {
+    Ok(head(tx, id)?.1)
+}
+
+/// 它现在怎么样。
+pub fn state(tx: &Transaction, id: SessionId) -> Result<State> {
+    let Situation { state, asking, queued, compact, .. } = situation(tx, id)?;
+    Ok(match state {
+        Stored::Running if asking => State::Waiting,
+        Stored::Running => State::Running,
+        Stored::Idle if queued || compact => State::Running,
+        Stored::Idle if !waits::of(tx, id)?.is_empty() => State::Waiting,
+        Stored::Idle => State::Idle,
+        // 还有消息在排队：这一次连开始都没开始成（如记忆读不出来），没有人在做。别的时候来了新消息，失败就翻篇了
+        Stored::Failed(error) => State::Failed(error),
+    })
+}
+
+// ---- 委派开出的会话 ----
+
+pub fn set_thread(tx: &Transaction, id: SessionId, parent: SessionId, name: &str) -> Result<()> {
+    let set = "UPDATE session SET parent = ?2, thread = ?3 WHERE id = ?1";
+    tx.execute(set, (id.to_string(), parent.to_string(), name))?;
+    Ok(())
+}
+
+pub fn thread(tx: &Transaction, parent: SessionId, agent: AgentId, name: &str) -> Result<Option<SessionId>> {
+    let find = "SELECT id FROM session WHERE parent = ?1 AND agent = ?2 AND thread = ?3";
+    let args = (parent.to_string(), agent.to_string(), name);
+    tx.query_row(find, args, |r| r.get::<_, String>(0)).optional()?.map(|id| Ok(id.parse()?)).transpose()
+}
+
+pub fn parent(tx: &Transaction, id: SessionId) -> Result<Option<SessionId>> {
+    let found: Option<String> =
+        tx.query_row("SELECT parent FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?;
+    Ok(found.map(|id| id.parse()).transpose()?)
+}
+
+/// 编号和名字，先开的在前。
+pub fn threads(tx: &Transaction, parent: SessionId) -> Result<Vec<(SessionId, String)>> {
+    let mut stmt = tx.prepare("SELECT id, thread FROM session WHERE parent = ?1 ORDER BY created_at, id")?;
+    let rows = stmt.query_map([parent.to_string()], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    rows.map(|row| row.map_err(Into::into).and_then(|(id, name)| Ok((id.parse()?, name)))).collect()
+}
+
+/// 它最近说完的一条回复里的文字。
+pub fn last_answer(tx: &Transaction, id: SessionId) -> Result<Option<String>> {
+    let last = "SELECT body FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'reply' ORDER BY id DESC LIMIT 1";
+    let body: Option<String> = tx.query_row(last, [id.to_string()], |r| r.get(0)).optional()?;
+    Ok(match body.map(|b| json(&b)).transpose()? {
+        Some(Body::Reply(Reply { turn, .. })) => Some(super::said(&turn.parts)),
+        Some(Body::Context { .. } | Body::Mail(_) | Body::Summary { .. } | Body::Notice { .. }) | None => None,
+    })
+}
+
+// ---- 记号 ----
+
+/// 有没有用户在等它做完。
+pub fn is_awaited(tx: &Transaction, id: SessionId) -> Result<bool> {
+    Ok(tx.query_row("SELECT awaited FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?)
+}
+
+pub fn set_awaited(tx: &Transaction, id: SessionId, awaited: bool) -> Result<()> {
+    tx.execute("UPDATE session SET awaited = ?2 WHERE id = ?1", (id.to_string(), awaited))?;
+    Ok(())
+}
+
+/// 用户要不要它压缩。
+pub fn set_compact(tx: &Transaction, id: SessionId, compact: bool) -> Result<()> {
+    tx.execute("UPDATE session SET compact = ?2 WHERE id = ?1", (id.to_string(), compact))?;
+    Ok(())
+}
+
+/// 要不要它停下。
+pub fn set_stopping(tx: &Transaction, id: SessionId, stopping: bool) -> Result<()> {
+    tx.execute("UPDATE session SET stopping = ?2 WHERE id = ?1", (id.to_string(), stopping))?;
+    Ok(())
+}
+
+// ---- 在等答复的调用 ----
+
+/// `id`：只看这个会话的。早问的在前。
+pub fn asks(tx: &Transaction, id: Option<SessionId>) -> Result<Vec<Asked>> {
+    let mut stmt = tx.prepare(
+        "SELECT entry.session_id, entry_id, position, progress, entry.created_at, agent
+         FROM tool_call JOIN entry ON entry.id = entry_id JOIN session ON session.id = entry.session_id
+         WHERE open = 2 AND (?1 IS NULL OR entry.session_id = ?1) ORDER BY entry_id, position",
+    )?;
+    let rows = stmt.query_map([id.map(|id| id.to_string())], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, String>(5)?))
+    })?;
+    rows.map(|row| {
+        let (session, entry, position, progress, at, agent) = row?;
+        match json(&progress)? {
+            Progress::Asking { ask } => {
+                Ok(Asked { session: session.parse()?, agent: agent.parse()?, entry, position, ask, at })
+            }
+            Progress::Waiting | Progress::Answered { .. } | Progress::Acting { .. } | Progress::Done { .. } => {
+                anyhow::bail!("tool call {position} of entry {entry} is not asking")
+            }
+        }
+    })
+    .collect()
+}
+
 /// 开始一次运行。
 pub fn begin(tx: &Transaction, id: SessionId, system: &str) -> Result<()> {
     tx.execute("UPDATE session SET system = ?2 WHERE id = ?1", (id.to_string(), system))?;
-    set_state(tx, id, &State::Running)
+    set_state(tx, id, &Stored::Running)
 }
 
-/// 最近有动静的在前。
+/// 最近有动静的在前；委派开出的在发起它的会话里看，不在这里。
 pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
     let mut stmt = tx.prepare(
         "SELECT id, coalesce(
            (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
-           (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''),
-           max(created_at,
-             coalesce((SELECT created_at FROM entry WHERE session_id = session.id ORDER BY id DESC LIMIT 1), 0),
-             coalesce((SELECT created_at FROM mail WHERE session_id = session.id ORDER BY id DESC LIMIT 1), 0)) AS at
-         FROM session ORDER BY at DESC, id LIMIT ?1",
+           (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at
+         FROM session WHERE id IN (SELECT id FROM session WHERE parent IS NULL ORDER BY active_at DESC, id LIMIT ?1)
+         ORDER BY active_at DESC, id",
     )?;
     let rows = stmt.query_map([limit], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
     rows.map(|row| {
         let (id, first, at) = row?;
         let id = id.parse()?;
-        let (agent, _, state) = head(tx, id)?;
-        Ok(Line { id, agent, state, first, at })
+        Ok(Line { id, agent: agent(tx, id)?, state: state(tx, id)?, first, at })
     })
     .collect()
 }
 
-/// 有会话还有事要做，或者有命令没收尾。
-pub fn is_busy(tx: &Transaction, agent: AgentId) -> Result<bool> {
-    let busy = "SELECT EXISTS (
-        SELECT 1 FROM session WHERE agent = ?1 AND (
-          state = 'running'
-          OR (state = 'idle' AND EXISTS (SELECT 1 FROM mail WHERE session_id = session.id))
-          OR EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open)))";
-    Ok(tx.query_row(busy, [agent.to_string()], |r| r.get(0))?)
+/// 还有事要做、在等什么，或者有命令没收尾。失败了的也可能有。
+const BUSY: &str = "(stopping OR state = 'running'
+   OR (state = 'idle' AND (compact OR EXISTS (SELECT 1 FROM mail WHERE session_id = session.id)))
+   OR EXISTS (SELECT 1 FROM wait WHERE session_id = session.id)
+   OR EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = session.id AND open))";
+
+pub fn is_busy(tx: &Transaction, id: SessionId) -> Result<bool> {
+    let busy = format!("SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1 AND {BUSY})");
+    Ok(tx.query_row(&busy, [id.to_string()], |r| r.get(0))?)
 }
 
-pub fn remove_all(tx: &Transaction, agent: AgentId) -> Result<()> {
-    const ITS: &str = "session_id IN (SELECT id FROM session WHERE agent = ?1)";
+/// 它的哪个会话 [`is_busy`]。
+pub fn any_busy(tx: &Transaction, agent: AgentId) -> Result<bool> {
+    let busy = format!("SELECT EXISTS (SELECT 1 FROM session WHERE agent = ?1 AND {BUSY})");
+    Ok(tx.query_row(&busy, [agent.to_string()], |r| r.get(0))?)
+}
+
+/// 它的全部会话；它委派别人开出的留着，成为独立的会话。
+pub fn of_agent(tx: &Transaction, agent: AgentId) -> Result<Vec<SessionId>> {
+    let mut stmt = tx.prepare("SELECT id FROM session WHERE agent = ?1")?;
+    stmt.query_map([agent.to_string()], |r| r.get::<_, String>(0))?.map(|id| Ok(id?.parse()?)).collect()
+}
+
+pub fn remove(tx: &Transaction, id: SessionId) -> Result<()> {
     for delete in [
-        format!("DELETE FROM tool_call WHERE entry_id IN (SELECT id FROM entry WHERE {ITS})"),
-        format!("DELETE FROM entry WHERE {ITS}"),
-        format!("DELETE FROM mail WHERE {ITS}"),
-        "DELETE FROM session WHERE agent = ?1".into(),
+        "DELETE FROM tool_call WHERE entry_id IN (SELECT id FROM entry WHERE session_id = ?1)",
+        "DELETE FROM entry WHERE session_id = ?1",
+        "DELETE FROM mail WHERE session_id = ?1",
+        "DELETE FROM wait WHERE session_id = ?1",
+        "UPDATE session SET parent = NULL, thread = NULL WHERE parent = ?1",
+        "DELETE FROM session WHERE id = ?1",
     ] {
-        tx.execute(&delete, [agent.to_string()])?;
+        tx.execute(delete, [id.to_string()])?;
     }
     Ok(())
 }
 
 /// 决定下一步要看的。
 pub struct Situation {
-    pub state: State,
-    /// 有没做完的工具调用
+    pub state: Stored,
+    /// 有轮到平台做的工具调用
     pub open_calls: bool,
+    /// 有工具调用在等别人答复
+    pub asking: bool,
     pub queued: bool,
+    /// 用户要求压缩
+    pub compact: bool,
+    pub stopping: bool,
 }
 
 pub fn situation(tx: &Transaction, id: SessionId) -> Result<Situation> {
     let (_, _, state) = head(tx, id)?;
-    let (open_calls, queued) = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE session_id = ?1 AND open),
-                EXISTS (SELECT 1 FROM mail WHERE session_id = ?1)",
+    // 没做完的调用只会有几个，从它们找起
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE open AND open = 1 AND session_id = ?1),
+                EXISTS (SELECT 1 FROM tool_call JOIN entry ON entry.id = entry_id WHERE open = 2 AND session_id = ?1),
+                EXISTS (SELECT 1 FROM mail WHERE session_id = ?1),
+                compact, stopping
+         FROM session WHERE id = ?1",
         [id.to_string()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(Situation { state, open_calls, queued })
+        |r| {
+            Ok(Situation {
+                state,
+                open_calls: r.get(0)?,
+                asking: r.get(1)?,
+                queued: r.get(2)?,
+                compact: r.get(3)?,
+                stopping: r.get(4)?,
+            })
+        },
+    )?)
 }
 
 // ---- 消息 ----
 
 /// 排上一条消息。之前失败了的就此翻篇：马上会开始新的一次运行。
 pub fn enqueue(tx: &Transaction, id: SessionId, mail: &Mail) -> Result<()> {
-    if let (.., State::Failed(_)) = head(tx, id)? {
-        set_state(tx, id, &State::Idle)?;
+    if let (.., Stored::Failed(_)) = head(tx, id)? {
+        set_state(tx, id, &Stored::Idle)?;
     }
     tx.execute(
         "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, ?3)",
         (id.to_string(), serde_json::to_string(mail)?, now()),
     )?;
-    Ok(())
+    touch(tx, id)
+}
+
+/// 有没有这个来源的消息还在排队。
+pub fn has_queued(tx: &Transaction, id: SessionId, label: &str) -> Result<bool> {
+    Ok(queued(tx, id)?.iter().any(|m| matches!(&m.source, Source::Other { label: l } if l == label)))
 }
 
 fn queued(tx: &Transaction, id: SessionId) -> Result<Vec<Mail>> {
@@ -154,6 +302,9 @@ fn queued(tx: &Transaction, id: SessionId) -> Result<Vec<Mail>> {
 /// 把排着队的消息移进时间线。
 pub fn take_mail(tx: &Transaction, id: SessionId) -> Result<()> {
     for mail in queued(tx, id)? {
+        if mail.source == Source::User {
+            set_awaited(tx, id, true)?;
+        }
         append(tx, id, &Body::Mail(mail), &[])?;
     }
     tx.execute("DELETE FROM mail WHERE session_id = ?1", [id.to_string()])?;
@@ -172,9 +323,15 @@ pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) 
     for (position, progress) in calls.iter().enumerate() {
         tx.execute(
             "INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, ?4)",
-            (entry, position, serde_json::to_string(progress)?, progress.is_open()),
+            (entry, position, serde_json::to_string(progress)?, progress.open()),
         )?;
     }
+    touch(tx, id)
+}
+
+/// 它有了动静。
+fn touch(tx: &Transaction, id: SessionId) -> Result<()> {
+    tx.execute("UPDATE session SET active_at = ?2 WHERE id = ?1", (id.to_string(), now()))?;
     Ok(())
 }
 
@@ -182,7 +339,7 @@ pub fn append(tx: &Transaction, id: SessionId, body: &Body, calls: &[Progress]) 
 pub fn advance(tx: &Transaction, entry: i64, position: usize, progress: &Progress) -> Result<()> {
     let n = tx.execute(
         "UPDATE tool_call SET progress = ?3, open = ?4 WHERE entry_id = ?1 AND position = ?2 AND open",
-        (entry, position, serde_json::to_string(progress)?, progress.is_open()),
+        (entry, position, serde_json::to_string(progress)?, progress.open()),
     )?;
     ensure!(n == 1, "tool call {position} of entry {entry} is already done");
     Ok(())
@@ -208,10 +365,20 @@ fn entries(tx: &Transaction, id: SessionId, from: i64) -> Result<Vec<Entry>> {
 }
 
 pub fn snapshot(tx: &Transaction, id: SessionId, from: i64) -> Result<Snapshot> {
-    let (agent, model, state) = head(tx, id)?;
+    let (agent, model, _) = head(tx, id)?;
     let last = "SELECT coalesce(max(id), 0) FROM entry WHERE session_id = ?1";
     let last = tx.query_row(last, [id.to_string()], |r| r.get(0))?;
-    Ok(Snapshot { agent, model, state, entries: entries(tx, id, from)?, queued: queued(tx, id)?, last })
+    Ok(Snapshot {
+        agent,
+        model,
+        state: state(tx, id)?,
+        entries: entries(tx, id, from)?,
+        queued: queued(tx, id)?,
+        last,
+        waits: waits::of(tx, id)?,
+        threads: waits::threads(tx, id)?,
+        parent: parent(tx, id)?,
+    })
 }
 
 /// 模型看得到的时间线。
@@ -228,6 +395,8 @@ pub struct Work {
     pub system: String,
     /// 模型看得到的时间线
     pub visible: Vec<Entry>,
+    /// 用户要求压缩
+    pub compact: bool,
 }
 
 pub fn work(tx: &Transaction, id: SessionId) -> Result<Work> {
@@ -235,7 +404,7 @@ pub fn work(tx: &Transaction, id: SessionId) -> Result<Work> {
     let system: Option<String> =
         tx.query_row("SELECT system FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?;
     let system = system.with_context(|| format!("session {id} has never run"))?;
-    Ok(Work { agent, model, system, visible: visible(tx, id)? })
+    Ok(Work { agent, model, system, visible: visible(tx, id)?, compact: situation(tx, id)?.compact })
 }
 
 /// 用户亲手发的全部消息，从新到旧。

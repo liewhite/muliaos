@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 
 use super::{Entry, SessionId, timeline};
 use crate::agents::{self, Agent, Config};
+use crate::files::Pictures;
 use crate::models::{Message, Request, ToolDef, UserPart};
 use crate::tools::Tool;
 use crate::{execution, library};
@@ -28,13 +29,19 @@ muliao 是用户自己的个人多 agent 平台：用户在网页上和多个 ag
     ))
 }
 
-pub fn request<'a>(id: SessionId, system: String, tools: impl Iterator<Item = &'a Tool>, visible: &[Entry]) -> Request {
+pub fn request<'a>(
+    id: SessionId,
+    system: String,
+    tools: impl Iterator<Item = &'a Tool>,
+    visible: &[Entry],
+    pictures: &Pictures,
+) -> Request {
     let tool =
         |t: &Tool| ToolDef { name: t.name.into(), description: t.description.into(), parameters: t.parameters.clone() };
     Request {
         system,
         tools: tools.map(tool).collect(),
-        messages: timeline::messages(visible),
+        messages: timeline::messages(visible, pictures),
         cache_key: id.to_string(),
     }
 }
@@ -45,6 +52,15 @@ pub fn context(now: &ZonedDateTime) -> String {
 }
 
 // ---- 压缩 ----
+
+/// 图片一次进来太多、连压缩的请求都装不下时：一张也不带，说清楚没看到。
+pub fn without_pictures(mut request: Request) -> Request {
+    let text =
+        "[平台] 图片太多，这次请求没有带上它们：前面说附上的图片你现在看不到。摘要里写明哪些图片还没看，之后分几次看。";
+    request.messages = request.messages.iter().map(crate::models::unsealed).collect();
+    request.messages.push(Message::User(vec![UserPart::Text(text.into())]));
+    request
+}
 
 /// 前面原样不动（接着用提示缓存），只在最后加上要求。
 pub fn compaction(mut request: Request) -> Request {

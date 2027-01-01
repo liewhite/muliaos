@@ -327,3 +327,19 @@ fn a_session_that_cannot_begin_is_a_failure() {
     w.rest(session);
     assert!(matches!(w.issue(id).workers[0].state, State::Idle | State::Running));
 }
+
+#[test]
+fn an_issue_goes_on_after_its_session_is_deleted() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let id = w.file_issue(draft("做事", w.agent, Assignee::Agent(w.agent)));
+    let old = w.workers(id)[0];
+    until("it has been asked once", || w.mails(old).len() == 2);
+    w.rest(old);
+    w.server.block(w.server.sessions.delete(old)).unwrap();
+    assert!(w.workers(id).is_empty());
+    w.comment(id, "接着做");
+    let new = w.workers(id);
+    assert!(new.len() == 1 && new[0] != old, "a new session takes over");
+    w.rest(new[0]);
+    assert!(w.mails(new[0])[0].contains("接着做"));
+}

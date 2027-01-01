@@ -9,7 +9,7 @@ use common::model::Answer;
 use common::until;
 use common::world::World;
 use muliao_server::execution::{RevealError, SecretSource};
-use muliao_server::sessions::{Body, Mail, Progress, SessionError, Snapshot, Source, State};
+use muliao_server::sessions::{Body, Mail, Progress, SessionError, Snapshot, State};
 use muliao_server::vault::{Purpose, Secret, Usage};
 use serde_json::{Value, json};
 
@@ -522,7 +522,7 @@ fn deleting_an_agent_waits_for_its_work_and_hands_over_what_others_use() {
     w.rest(busy);
 
     assert!(!outputs(&w.rest(w.open_with(admin, "归档")))[0].1);
-    let mail = Mail { source: Source::User, text: "还在吗".into() };
+    let mail = Mail::user("还在吗");
     assert!(matches!(w.server.block(w.server.sessions.send(busy, mail.clone())), Err(SessionError::Archived)));
     assert!(matches!(w.server.block(w.server.sessions.create(old, None, mail)), Err(SessionError::Archived)));
 
