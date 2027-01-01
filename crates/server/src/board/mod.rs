@@ -28,7 +28,7 @@ use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, Stat
 use render::Reader;
 pub use render::Render;
 pub use rules::Handling;
-pub use store::SCHEMA;
+pub use store::{SCHEMA, Worker, restore, restore_event, restore_last_id, restore_worker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -142,7 +142,12 @@ pub struct Issue {
 pub enum Actor {
     User,
     Platform,
-    Agent { agent: AgentId, session: SessionId },
+    Agent {
+        agent: AgentId,
+        /// 在哪个会话里做的；旧系统搬来的有的没记
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+    },
 }
 
 impl Actor {
@@ -816,8 +821,8 @@ fn history(tx: &Transaction, id: IssueId) -> Result<Vec<Event>> {
 /// 它正在处理哪个 issue 的会话里。
 fn inside(tx: &Transaction, actor: &Actor) -> Result<Option<IssueId>> {
     match actor {
-        Actor::User | Actor::Platform => Ok(None),
-        Actor::Agent { session, .. } => Ok(store::work_of(tx, *session)?.map(|w| w.issue)),
+        Actor::User | Actor::Platform | Actor::Agent { session: None, .. } => Ok(None),
+        Actor::Agent { session: Some(session), .. } => Ok(store::work_of(tx, *session)?.map(|w| w.issue)),
     }
 }
 

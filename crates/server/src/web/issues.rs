@@ -252,7 +252,7 @@ async fn detail(State(web): State<Web>, Path(id): Path<i64>) -> Result<Json<Issu
                 files: event.what.files().iter().cloned().map(Into::into).collect(),
                 said: matches!(event.what, Activity::Commented { .. } | Activity::HandedOver { .. }),
                 session: match event.actor {
-                    Actor::Agent { session, .. } => Some(session.to_string()),
+                    Actor::Agent { session, .. } => session.map(|id| id.to_string()),
                     Actor::User | Actor::Platform => None,
                 },
             }

@@ -147,6 +147,21 @@ pub fn create(tx: &Transaction, id: AgentId, config: Config) -> Result<Agent> {
     Ok(agent)
 }
 
+/// 从旧系统搬来的，原来什么时候建的、归没归档照旧。
+pub fn restore(tx: &Transaction, agent: &Agent, created_at: i64) -> Result<()> {
+    check_workspace(tx, &agent.config.workspace)?;
+    save(tx, agent)?;
+    let keep = "UPDATE agent SET archived = ?2, created_at = ?3 WHERE id = ?1";
+    tx.execute(keep, (agent.id.to_string(), agent.archived, created_at))?;
+    Ok(())
+}
+
+/// 只在旧系统的记录里提到、早已删掉的 agent 叫什么。
+pub fn restore_departed(tx: &Transaction, id: AgentId, name: &str) -> Result<()> {
+    tx.execute("INSERT INTO departed (id, name) VALUES (?1, ?2)", (id.to_string(), name))?;
+    Ok(())
+}
+
 /// 换掉可以改的部分。
 pub fn update(tx: &Transaction, id: AgentId, config: Config) -> Result<Agent> {
     let before = get(tx, id)?;

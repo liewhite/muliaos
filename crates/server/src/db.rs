@@ -197,6 +197,26 @@ impl Db {
     }
 }
 
+/// 在一个事务里填满一个新库，别处不能开着它。出错就什么都不留下；做完才一次落盘，所以比 [`Db::write`] 快得多。
+/// 引用可以先指向后面才存的行，提交时才核对。
+pub fn fill<T>(path: &Path, schemas: &[Schema], work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+    let mut conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    configure(&conn)?;
+    // 新加的页不用记进回滚日志；WAL 则要把全部内容多写一遍
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))?;
+    ensure!(mode == "delete", "the database is in use (journal_mode is {mode})");
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    conn.pragma_update(None, "cache_size", -(256 << 10))?;
+    migrate(&mut conn, schemas)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.pragma_update(None, "defer_foreign_keys", true)?;
+    let value = work(&tx)?;
+    tx.commit()?;
+    conn.close().map_err(|(_, e)| e)?;
+    std::fs::File::open(path)?.sync_all()?;
+    Ok(value)
+}
+
 /// 存库用的时间：Unix 毫秒。
 pub fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

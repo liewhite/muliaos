@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::agents::AgentId;
 use crate::board::Board;
 use crate::calendar::Calendar;
-use crate::db::{After, Db};
+use crate::db::{After, Db, now};
 use crate::refuse;
 use crate::sessions::{self, Ended, SessionId, Watcher};
-pub use store::SCHEMA;
+pub use store::{SCHEMA, add_failure, restore};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema, ts_rs::TS,
@@ -49,7 +49,7 @@ impl Importance {
         }
     }
 
-    fn of(level: i64) -> Result<Self> {
+    pub fn of(level: i64) -> Result<Self> {
         let found = Self::ALL.into_iter().find(|i| i.level() == level);
         found.ok_or_else(|| anyhow::anyhow!("unknown importance {level}"))
     }
@@ -95,11 +95,11 @@ pub struct Query {
 
 /// 失败了的一次运行。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Failure {
-    agent: AgentId,
-    session: SessionId,
-    error: String,
-    at: i64,
+pub struct Failure {
+    pub agent: AgentId,
+    pub session: SessionId,
+    pub error: String,
+    pub at: i64,
 }
 
 #[derive(Clone)]
@@ -159,7 +159,8 @@ impl Watcher for History {
         match end {
             Ended::Finished => {}
             Ended::Failed(error) => {
-                store::add_failure(tx, sessions::activity::agent(tx, session)?, session, error)?;
+                let agent = sessions::activity::agent(tx, session)?;
+                store::add_failure(tx, &Failure { agent, session, error: error.clone(), at: now() })?;
             }
         }
         Ok(After::default())

@@ -188,6 +188,12 @@ fn authorization(key: &SecretKey, subject: &str, endpoint: &reqwest::Url) -> Res
     Ok(format!("vapid t={signed}.{signature}, k={}", public(key)))
 }
 
+/// 沿用旧系统的推送私钥（P-256 的 32 字节）。
+pub fn restore_key(tx: &Transaction, secret: &[u8]) -> Result<()> {
+    SecretKey::from_slice(secret).map_err(|_| anyhow!("the old push key is not a P-256 key"))?;
+    store::push_key(tx, secret).map(drop)
+}
+
 /// 浏览器订阅时要的公钥。
 fn public(key: &SecretKey) -> String {
     URL_SAFE_NO_PAD.encode(key.public_key().to_sec1_bytes())

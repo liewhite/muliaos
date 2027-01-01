@@ -19,8 +19,8 @@ use crate::db::{After, Db};
 use crate::sessions::{self, Ended, LastRun, SessionId, Watcher};
 use crate::text;
 use crate::tools::Card;
-pub use push::{Device, Settings, release_login};
-pub use store::SCHEMA;
+pub use push::{Device, Settings, release_login, restore_key};
+pub use store::{SCHEMA, restore};
 pub use tool::notify_user;
 
 /// 点开去哪个页面；打开了那个页面，指向它的通知就都算看过了。要存库并按写法查，改写法时要加一步迁移。

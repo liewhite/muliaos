@@ -163,7 +163,7 @@ mod tests {
     }
 
     fn agent(agent: AgentId) -> Actor {
-        Actor::Agent { agent, session: "00000000-0000-0000-0000-000000000000".parse().unwrap() }
+        Actor::Agent { agent, session: None }
     }
 
     fn comment() -> Activity {

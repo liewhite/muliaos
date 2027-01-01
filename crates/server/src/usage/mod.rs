@@ -13,12 +13,33 @@ use crate::sessions::SessionId;
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql")] };
 
 pub fn record(tx: &Transaction, agent: AgentId, session: SessionId, model: &ModelRef, used: &Usage) -> Result<()> {
+    record_at(tx, agent, session, model, used, now())
+}
+
+/// `at`：什么时候用的，Unix 毫秒。
+pub fn record_at(
+    tx: &Transaction,
+    agent: AgentId,
+    session: SessionId,
+    model: &ModelRef,
+    used: &Usage,
+    at: i64,
+) -> Result<()> {
     let Usage { input, output, cache_read, cache_write } = *used;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO usage (agent, session, model, input, output, cache_read, cache_write, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        (agent.to_string(), session.to_string(), model.to_string(), input, output, cache_read, cache_write, now()),
-    )?;
+    )?
+    .execute((
+        agent.to_string(),
+        session.to_string(),
+        model.to_string(),
+        input,
+        output,
+        cache_read,
+        cache_write,
+        at,
+    ))?;
     Ok(())
 }
 

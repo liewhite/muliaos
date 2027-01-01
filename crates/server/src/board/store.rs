@@ -142,6 +142,30 @@ pub fn remove(tx: &Transaction, id: IssueId) -> Result<()> {
     Ok(())
 }
 
+/// 从旧系统搬来的，编号和时间照旧；上游和它们的先后无关。
+pub fn restore(tx: &Transaction, issue: &Issue) -> Result<()> {
+    tx.execute(
+        "INSERT INTO issue (id, title, description, status, priority, created_at, updated_at)
+         VALUES (?1, '', '', '', '', ?2, ?3)",
+        (issue.id.0, issue.created_at, issue.updated_at),
+    )?;
+    save(tx, issue)
+}
+
+/// 新的编号从 `last` 之后起：用过又删掉的不再用。
+pub fn restore_last_id(tx: &Transaction, last: i64) -> Result<()> {
+    tx.execute("UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'issue'", [last])?;
+    Ok(())
+}
+
+pub fn restore_event(tx: &Transaction, issue: IssueId, Event { id, at, actor, what }: &Event) -> Result<()> {
+    tx.execute(
+        "INSERT INTO activity (id, issue, actor, what, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (id, issue.0, serde_json::to_string(actor)?, serde_json::to_string(what)?, at),
+    )?;
+    Ok(())
+}
+
 // ---- 时间线 ----
 
 pub fn append(tx: &Transaction, id: IssueId, actor: &Actor, what: Activity) -> Result<Event> {
@@ -217,6 +241,15 @@ pub fn add_worker(tx: &Transaction, id: IssueId, agent: AgentId, session: Sessio
     tx.execute(
         "INSERT INTO worker (session, issue, agent, current, nudged) VALUES (?1, ?2, ?3, TRUE, FALSE)",
         (session.to_string(), id.0, agent.to_string()),
+    )?;
+    Ok(())
+}
+
+pub fn restore_worker(tx: &Transaction, worker: &Worker) -> Result<()> {
+    let Worker { session, issue, agent, current, nudged } = worker;
+    tx.execute(
+        "INSERT INTO worker (session, issue, agent, current, nudged) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (session.to_string(), issue.0, agent.to_string(), current, nudged),
     )?;
     Ok(())
 }

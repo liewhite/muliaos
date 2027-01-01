@@ -284,7 +284,7 @@ fn an_issue_handed_to_the_user_says_what_to_do() {
         Ok((made[0].reach.issue, after))
     };
     let id = w.server.block(w.server.db.write_after(file)).unwrap();
-    let by = Actor::Agent { agent, session };
+    let by = Actor::Agent { agent, session: Some(session) };
     w.hand_over(id, Status::InReview, by.clone(), Some("看看结果"));
     w.hand_over(id, Status::Blocked, by, Some("看看结果"));
     w.hand_over(id, Status::InReview, Actor::User, None);

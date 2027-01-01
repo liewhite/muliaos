@@ -21,6 +21,16 @@ pub fn insert(tx: &Transaction, Notice { title, body, target, review }: &Notice)
     Ok(tx.last_insert_rowid())
 }
 
+/// 从旧系统搬来的，编号照旧，不往设备上推。
+pub fn restore(tx: &Transaction, Received { id, at, unread, notice }: &Received) -> Result<()> {
+    let Notice { title, body, target, review } = notice;
+    tx.execute(
+        "INSERT INTO notice (id, title, body, target, review, unread, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (id, title, body, key(target)?, review, unread, at),
+    )?;
+    Ok(())
+}
+
 const COLUMNS: &str = "id, created_at, unread, title, body, target, review";
 
 fn received(r: &Row) -> rusqlite::Result<Result<Received>> {

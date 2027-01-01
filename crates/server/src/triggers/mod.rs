@@ -35,6 +35,13 @@ pub use store::SCHEMA;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TriggerId(Uuid);
 
+impl From<i64> for TriggerId {
+    /// 旧系统的编号。
+    fn from(id: i64) -> Self {
+        Self(Uuid::from_u128(id as u128))
+    }
+}
+
 impl fmt::Display for TriggerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -70,6 +77,45 @@ pub struct Trigger {
     stream: stream::Progress,
     /// 已经为哪个挡路的会话告诉过用户
     warned: Option<SessionId>,
+}
+
+/// 从旧系统搬来的。没有「启用着」这一种：搬来的都要用户再打开。
+pub struct Past {
+    pub id: TriggerId,
+    pub name: String,
+    pub agent: AgentId,
+    pub prompt: String,
+    pub how: How,
+    /// 已经过去了的一次性触发器：什么时候结束的，没触发的话是为什么
+    pub finished: Option<(i64, Option<String>)>,
+    pub skipped: i64,
+    pub last_session: Option<SessionId>,
+    pub last_fired: Option<i64>,
+    pub baseline: Option<String>,
+    pub fault: Option<Fault>,
+}
+
+pub fn restore(tx: &Transaction, past: Past) -> Result<()> {
+    let Past { id, name, agent, prompt, how, finished, skipped, last_session, last_fired, baseline, fault } = past;
+    let phase = finished.map_or(Phase::Off, |(at, missed)| Phase::Finished { at, missed });
+    let (revision, stream, warned) = (0, stream::Progress::default(), None);
+    let trigger = Trigger {
+        id,
+        name,
+        agent,
+        prompt,
+        how,
+        phase,
+        revision,
+        skipped,
+        last_session,
+        last_fired,
+        baseline,
+        fault,
+        stream,
+        warned,
+    };
+    store::save(tx, &trigger)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

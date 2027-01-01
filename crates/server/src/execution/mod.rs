@@ -426,10 +426,24 @@ pub async fn add_client(db: &Db, name: &str) -> Result<(ClientId, String)> {
     if name.is_empty() {
         refuse!("客户端要有名字");
     }
-    let (id, token) = (ClientId(Uuid::new_v4()), format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+    let (id, token) = (ClientId(Uuid::new_v4()), new_token());
     let hash = token_hash(&token);
     db.write(move |tx| store::add_client(tx, id, &name, &hash)).await?;
     Ok((id, token))
+}
+
+/// 库里还没有这个编号的客户端就加上，返回它的令牌；已经有的不动。
+pub fn adopt_client(tx: &Transaction, id: ClientId, name: &str) -> Result<Option<String>> {
+    if store::clients(tx)?.iter().any(|c| c.id == id) {
+        return Ok(None);
+    }
+    let token = new_token();
+    store::add_client(tx, id, name, &token_hash(&token))?;
+    Ok(Some(token))
+}
+
+fn new_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// 还在、没被移除的客户端。
