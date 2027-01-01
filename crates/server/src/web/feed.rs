@@ -4,8 +4,8 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::response::sse;
-use tokio::sync::{broadcast, mpsc};
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 
 use super::ApiError;
 use super::view::{self, Event, Grown, Running, Saved};
@@ -16,6 +16,8 @@ use crate::sessions::{self, Changed, News, Progress, SessionError, SessionId, Se
 const PACE: Duration = Duration::from_millis(80);
 /// 多久看一次在跑的命令的输出。
 const LOOK: Duration = Duration::from_secs(1);
+/// 列表变了，两次之间至少隔多久说：页面每次都要整个重新取。
+const LISTS: Duration = Duration::from_millis(400);
 
 pub type Sent = mpsc::Sender<Result<sse::Event, Infallible>>;
 
@@ -36,19 +38,27 @@ struct Watched {
 struct Left;
 
 /// 一直推到页面走了。`watch`：在看哪个会话，编号从几起的还没有。
-pub async fn run(sessions: Sessions, watch: Option<(SessionId, i64)>, page: Sent) {
+pub async fn run(sessions: Sessions, mut commits: watch::Receiver<u64>, watch: Option<(SessionId, i64)>, page: Sent) {
     let mut news = sessions.news();
     let new = |(id, from)| Watched { id, from, last: 0, parts: Vec::new(), acting: Vec::new(), outputs: Vec::new() };
     let mut feed = Feed { sessions, page, watched: watch.map(new) };
     // 订阅之后先整个推一次，取快照到订阅之间的变化才不会漏
     let mut pending = Pending::all();
+    let mut told = None::<Instant>;
     let mut look = interval(LOOK);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         while let Some(next) = news.try_recv().map_or_else(lagged, |news| Some(Heard::News(news))) {
             pending.add(next, feed.watched.as_ref().map(|w| w.id));
         }
-        if feed.push(std::mem::take(&mut pending)).await.is_err() {
+        // 刚说过就先记着，下一次看输出时再说
+        let held = pending.overview && told.is_some_and(|at| at.elapsed() < LISTS);
+        if pending.overview && !held {
+            told = Some(Instant::now());
+        }
+        let now = Pending { overview: pending.overview && !held, ..pending };
+        pending = Pending { overview: held, ..Pending::default() };
+        if feed.push(now).await.is_err() {
             return;
         }
         tokio::select! {
@@ -57,6 +67,7 @@ pub async fn run(sessions: Sessions, watch: Option<(SessionId, i64)>, page: Sent
                 Err(broadcast::error::RecvError::Lagged(_)) => pending = Pending::all(),
                 Err(broadcast::error::RecvError::Closed) => return,
             },
+            Ok(()) = commits.changed(), if !pending.overview => pending.overview = true,
             _ = look.tick() => if feed.outputs().await.is_err() { return },
             () = feed.page.closed() => return,
         }
@@ -96,7 +107,7 @@ impl Pending {
             Heard::News(News { session, what }) => {
                 let mine = Some(session) == watched;
                 match what {
-                    Changed::Saved => (self.overview, self.saved) = (true, self.saved || mine),
+                    Changed::Saved => self.saved |= mine,
                     Changed::Live => self.live |= mine,
                 }
             }

@@ -57,7 +57,7 @@ impl World {
 
 fn ended(settled: &Settled<ShellDone>) -> (ShellEnd, &str) {
     match settled {
-        Settled::Done(ShellDone { end, output }) => (*end, std::str::from_utf8(&output.head.0).unwrap()),
+        Settled::Done(ShellDone { end, output, .. }) => (*end, std::str::from_utf8(&output.head.0).unwrap()),
         other => panic!("{other:?}"),
     }
 }
@@ -189,7 +189,7 @@ fn awkward_sizes_do_not_poison_the_connection() {
     let w = World::new();
     let _client = w.client();
     let command = format!("head -c {MAX_CONTENT} /dev/zero");
-    let zeros = Shell { command, timeout_ms: None, output_limit: Limit::MAX, log: None };
+    let zeros = Shell { command, timeout_ms: None, output_limit: Limit::MAX, streams: Streams::Merged };
     let zeros = w.submit(zeros);
     assert!(ended(&w.server.wait(zeros)) == (OK, &*"\0".repeat(MAX_CONTENT)));
 

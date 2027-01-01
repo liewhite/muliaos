@@ -66,3 +66,128 @@ export type Running = { item: number,
  * 是那条回复里的第几个调用
  */
 position: number, output: string, };
+export type Who = { agent: string | null, name: string, };
+export type Status = "backlog" | "in_progress" | "in_review" | "blocked" | "done" | "cancelled";
+export type Priority = "none" | "low" | "medium" | "high" | "urgent";
+export type Issues = { 
+/**
+ * 最近有动静的在前；已经结束的只给最近一批
+ */
+issues: Array<Issue>, 
+/**
+ * 还有多少个结束的没给
+ */
+omitted: number, };
+export type Issue = { id: number, title: string, status: Status, priority: Priority, owner: Who | null, assignee: Who | null, upstream: Array<number>, standing: Standing, 
+/**
+ * 指派的 agent 处理它的会话
+ */
+session: string | null, 
+/**
+ * Unix 毫秒
+ */
+at: number, };
+export type Standing = "closed" | "with_user" | "working" | "stalled" | "waiting" | "parked";
+export type IssueDetail = { issue: Issue, description: string, 
+/**
+ * 谁在处理、在等什么
+ */
+handling: string, upstream: Array<IssueLink>, downstream: Array<IssueLink>, events: Array<IssueEvent>, workers: Array<IssueWorker>, };
+export type IssueLink = { id: number, status: Status, };
+export type IssueEvent = { id: number, 
+/**
+ * Unix 毫秒
+ */
+at: number, who: string, what: string, 
+/**
+ * 评论、错误等的正文
+ */
+body: string | null, 
+/**
+ * 说的话，而不是改动
+ */
+said: boolean, 
+/**
+ * 在哪个会话里做的
+ */
+session: string | null, };
+export type IssueWorker = { session: string, agent: string, 
+/**
+ * 新的动态投给它
+ */
+current: boolean, state: State, };
+export type NewIssue = { title: string, description: string, status: Status, priority: Priority, owner: string, assignee: AssignTo, upstream: Array<number>, };
+export type AssignTo = { "kind": "nobody" } | { "kind": "user" } | { "kind": "agent", id: string, };
+export type IssueCreated = { id: number, };
+export type IssueAction = { "kind": "comment", text: string, } | { "kind": "edit" } & IssueEdit | { "kind": "approve" } | { "kind": "send_back", reason: string, } | { "kind": "start" } | { "kind": "stop", status: Status, message: string | null, } | { "kind": "replace_session", session: string, } | { "kind": "delete" };
+export type IssueEdit = { title?: string, description?: string, status?: Status, priority?: Priority, owner?: string, assignee?: AssignTo, upstream: Array<number>, };
+export type Trigger = { id: string, name: string, agent: Who, prompt: string, how: How, phase: Phase, 
+/**
+ * 上一次开的会话没做完，连续跳过了几次
+ */
+skipped: number, last_session: string | null, 
+/**
+ * Unix 毫秒
+ */
+last_fired: number | null, fault: Fault | null, };
+export type How = { "kind": "schedule", 
+/**
+ * 5 段 cron（分 时 日 月 周），如 `0 9 * * 1-5`；用平台配置的时区
+ */
+cron: string, 
+/**
+ * 触发前先跑的检查，省得没事也开会话
+ */
+check: Check | null, } | { "kind": "once", 
+/**
+ * ISO 8601，如 `2027-03-01T09:30`；不带时区就用平台配置的。必须在将来
+ */
+at: string, check: Check | null, } | { "kind": "stream", 
+/**
+ * bash 命令，在 agent 的工作目录里跑。断线重连、去重由它自己负责
+ */
+command: string, 
+/**
+ * 作为同名环境变量注入的 secret
+ */
+secrets: Array<string>, 
+/**
+ * 第一个事件到了之后再等几秒，这期间的合在一起触发一次；省略是 5
+ */
+debounce_seconds: number, };
+export type Check = { 
+/**
+ * bash 命令，只看它的标准输出
+ */
+command: string, fire_when: FireWhen, 
+/**
+ * 作为同名环境变量注入的 secret
+ */
+secrets: Array<string>, 
+/**
+ * 最多跑几秒；省略是 60
+ */
+timeout_seconds: number, };
+export type FireWhen = "output" | "changed";
+export type Phase = { "kind": "off" } | { "kind": "on", 
+/**
+ * 什么时候到期，Unix 毫秒；常驻流没有
+ */
+next: number | null, } | { "kind": "finished", at: number, missed: string | null, };
+export type Fault = { error: string, 
+/**
+ * 从什么时候起，Unix 毫秒
+ */
+at: number, };
+export type NewTrigger = { name: string, agent: string, prompt: string, how: How, enabled: boolean, };
+export type TriggerAction = { "kind": "edit" } & TriggerEdit | { "kind": "run" } | { "kind": "delete" };
+export type TriggerEdit = { name?: string, prompt?: string, how?: How, enabled?: boolean, };
+export type TriggerDone = { 
+/**
+ * 立即运行开的会话
+ */
+session: string | null, 
+/**
+ * 立即运行了却没开会话，为什么
+ */
+quiet: string | null, };

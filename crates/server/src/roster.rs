@@ -9,16 +9,19 @@ use serde_json::{Value, json};
 
 use crate::agents::access::{Action, Asset, Item, Rule, Rules};
 use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
+use crate::db::After;
 use crate::execution::{self, ClientId};
 use crate::models::{ModelRef, Models};
 use crate::refuse;
 use crate::tools::{Order, Output, Plan, Tool};
-use crate::{library, sessions, vault};
+use crate::triggers::Triggers;
+use crate::{board, library, sessions, vault};
 
 /// 建和改 agent 时要对照的：有哪些工具、哪些模型能用。
 #[derive(Clone)]
 pub struct Roster {
     models: Models,
+    triggers: Triggers,
     /// 名字，是不是管理类的
     tools: Vec<(&'static str, bool)>,
 }
@@ -106,21 +109,21 @@ struct RoleName {
 struct Nothing {}
 
 /// 在 `others` 之外加上管理 agent 的工具。
-pub fn with_tools(others: Vec<Tool>, models: Models) -> (Roster, Vec<Tool>) {
+pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Roster, Vec<Tool>) {
     let build = |roster: &Roster| {
         vec![
             list_agents(),
             get_agent(roster.clone()),
             create_agent(roster.clone()),
             update_agent(roster.clone()),
-            delete_agent(),
+            delete_agent(roster.clone()),
             set_role(roster.clone()),
             delete_role(),
         ]
     };
     let names = |tools: &[Tool]| tools.iter().map(|t| (t.name, t.admin)).collect::<Vec<_>>();
     // 规则也能指着这几个工具自己，所以先建一遍取名字
-    let mut roster = Roster { models, tools: Vec::new() };
+    let mut roster = Roster { models, triggers, tools: Vec::new() };
     roster.tools = [names(&others), names(&build(&roster))].concat();
     let tools = others.into_iter().chain(build(&roster)).collect();
     (roster, tools)
@@ -217,6 +220,19 @@ impl Roster {
         Ok(Rules { allow: parse(allow, &before.allow)?, deny: parse(deny, &before.deny)? })
     }
 
+    /// 连同它的会话和资源；忙着就拒绝。工作目录可能是用户自己的项目，留着不动。
+    fn delete(&self, tx: &Transaction, id: AgentId) -> Result<After> {
+        sessions::require_idle(tx, id)?;
+        let after = self.triggers.release_agent(tx, id)?;
+        board::release_agent(tx, id)?;
+        sessions::release_agent(tx, id)?;
+        let others = agents::permissions_of_others(tx, id)?;
+        library::release_agent(tx, id, &others)?;
+        vault::release_agent(tx, id, &others)?;
+        agents::remove(tx, id)?;
+        Ok(after)
+    }
+
     fn view(&self, tx: &Transaction, Agent { id, archived, config }: Agent) -> Result<Value> {
         let permissions = agents::permissions(tx, id)?;
         let may = |item: &Item| permissions.may(Action::Use, item);
@@ -247,16 +263,6 @@ impl Roster {
 /// 权限管的全部资源。
 fn assets(tx: &Transaction) -> Result<Vec<Asset>> {
     Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?].concat())
-}
-
-/// 连同它的会话和资源；忙着就拒绝。工作目录可能是用户自己的项目，留着不动。
-fn delete(tx: &Transaction, id: AgentId) -> Result<()> {
-    sessions::require_idle(tx, id)?;
-    sessions::release_agent(tx, id)?;
-    let others = agents::permissions_of_others(tx, id)?;
-    library::release_agent(tx, id, &others)?;
-    vault::release_agent(tx, id, &others)?;
-    agents::remove(tx, id)
 }
 
 fn pretty(value: &Value) -> Result<String> {
@@ -333,22 +339,25 @@ fn update_agent(roster: Roster) -> Tool {
     .admin()
 }
 
-fn delete_agent() -> Tool {
+fn delete_agent(roster: Roster) -> Tool {
     Tool::new(
         "delete_agent",
-        "删除另一个 agent，连同它的会话、记忆、别人没在用的 skill 和 secret（有规则让别人用的转给平台），不可撤销。\
+        "删除另一个 agent，连同它的会话、触发器、记忆、别人没在用的 skill 和 secret（有规则让别人用的转给平台），不可撤销。\
          它忙时拒绝。工作目录里的文件不动。",
         Order::InTurn,
-        |AgentName { agent }, context| async move {
-            Ok(Plan::commit(move |tx| {
-                let Agent { id, config, .. } = agents::named(tx, &agent)?;
-                if id == context.agent {
-                    refuse!("不能删除自己");
-                }
-                delete(tx, id)?;
-                let Config { name, workspace, .. } = config;
-                Ok(Output::ok(format!("已删除 agent {name}。它的工作目录 {} 还在。", workspace.path)))
-            }))
+        move |AgentName { agent }, context| {
+            let roster = roster.clone();
+            async move {
+                Ok(Plan::commit_after(move |tx| {
+                    let Agent { id, config, .. } = agents::named(tx, &agent)?;
+                    if id == context.agent {
+                        refuse!("不能删除自己");
+                    }
+                    let after = roster.delete(tx, id)?;
+                    let Config { name, workspace, .. } = config;
+                    Ok((Output::ok(format!("已删除 agent {name}。它的工作目录 {} 还在。", workspace.path)), after))
+                }))
+            }
         },
     )
     .admin()

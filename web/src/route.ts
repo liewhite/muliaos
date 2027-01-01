@@ -1,21 +1,38 @@
 import { useSyncExternalStore } from 'react'
 
-export type Route = { page: 'home' } | { page: 'new' } | { page: 'session'; id: string }
+export type Route =
+  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' }
+  | { page: 'session' | 'trigger'; id: string }
+  | { page: 'issue'; id: number }
+
+const PLAIN = {
+  home: '/',
+  new: '/new',
+  issues: '/issues',
+  graph: '/issues/graph',
+  newIssue: '/issues/new',
+  triggers: '/triggers',
+  newTrigger: '/triggers/new',
+} as const
 
 export function parse(path: string): Route {
-  if (path === '/new') return { page: 'new' }
-  const id = /^\/s\/([0-9a-f-]{36})$/.exec(path)?.[1]
-  return id === undefined ? { page: 'home' } : { page: 'session', id }
+  for (const page of Object.keys(PLAIN) as (keyof typeof PLAIN)[]) if (PLAIN[page] === path) return { page }
+  const [, kind, id] = /^\/(s|triggers)\/([0-9a-f-]{36})$/.exec(path) ?? []
+  if (id !== undefined) return { page: kind === 's' ? 'session' : 'trigger', id }
+  const issue = /^\/issues\/(\d{1,15})$/.exec(path)?.[1]
+  return issue === undefined ? { page: 'home' } : { page: 'issue', id: Number(issue) }
 }
 
 export function url(route: Route): string {
   switch (route.page) {
-    case 'home':
-      return '/'
-    case 'new':
-      return '/new'
     case 'session':
       return `/s/${route.id}`
+    case 'issue':
+      return `/issues/${route.id}`
+    case 'trigger':
+      return `/triggers/${route.id}`
+    default:
+      return PLAIN[route.page]
   }
 }
 

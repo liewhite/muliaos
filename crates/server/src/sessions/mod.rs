@@ -9,16 +9,17 @@ mod timeline;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use jiff::tz::TimeZone;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 use crate::agents::{self, AgentId};
-use crate::db::{Db, Schema};
+use crate::db::{After, Db, Schema};
 use crate::execution::Execution;
 use crate::models::{ModelRef, Models, Part, Stop, Turn, Usage};
 use crate::refuse;
@@ -32,13 +33,11 @@ pub const SCHEMA: Schema = store::SCHEMA;
 pub struct Settings {
     /// 上下文超过多少 token 就压缩
     pub compact_above: u64,
-    /// 告诉 agent 的时间用哪个时区，如 `Asia/Shanghai`；不给就用这台机器的
-    pub timezone: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { compact_above: 700_000, timezone: None }
+        Self { compact_above: 700_000 }
     }
 }
 
@@ -234,13 +233,31 @@ pub enum SessionError {
 #[derive(Clone)]
 pub struct Sessions(Arc<Inner>);
 
+/// 会话要用的其余各方。它们有的反过来要用会话（看板的工具要投信），所以晚一步给，见 [`Sessions::start`]。
+pub struct Engine {
+    pub execution: Execution,
+    pub models: Models,
+    pub tools: Vec<Tool>,
+    pub watchers: Vec<Box<dyn Watcher>>,
+}
+
+/// 想知道会话什么时候做完的领域，登记在 [`Engine::watchers`]。
+pub trait Watcher: Send + Sync {
+    /// 一次运行结束了，没有别的消息在排队。在存下结束的那个事务里，所以不会漏也不会重。被停掉的不算。
+    fn ended(&self, tx: &Transaction, session: SessionId, end: &Ended) -> Result<After>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Finished,
+    Failed(String),
+}
+
 struct Inner {
     db: Db,
-    execution: Execution,
-    models: Models,
-    tools: Vec<Tool>,
+    engine: OnceLock<Engine>,
     compact_above: u64,
-    timezone: jiff::tz::TimeZone,
+    timezone: TimeZone,
     /// 驱动在哪里跑：写线程上也要能开
     runtime: tokio::runtime::Handle,
     drivers: Mutex<HashMap<SessionId, driver::Slot>>,
@@ -249,80 +266,85 @@ struct Inner {
 }
 
 impl Sessions {
-    /// 接着做上次没做完的。
-    pub async fn start(
-        db: Db,
-        execution: Execution,
-        models: Models,
-        tools: Vec<Tool>,
-        settings: Settings,
-    ) -> Result<Self> {
-        let Settings { compact_above, timezone } = settings;
-        let timezone = match timezone {
-            Some(name) => jiff::tz::TimeZone::get(&name).context("sessions.timezone")?,
-            None => jiff::tz::TimeZone::system(),
-        };
-        let unfinished = db.read(store::unfinished).await?;
-        let me = Self(Arc::new(Inner {
+    /// 还没开始干活：可以收消息，[`Self::start`] 之后才做。要在 tokio 里调。
+    pub fn new(db: Db, Settings { compact_above }: Settings, timezone: TimeZone) -> Self {
+        Self(Arc::new(Inner {
             db,
-            execution,
-            models,
-            tools,
+            engine: OnceLock::new(),
             compact_above,
             timezone,
             runtime: tokio::runtime::Handle::current(),
             drivers: Mutex::default(),
             live: Mutex::default(),
             news: broadcast::channel(1024).0,
-        }));
-        unfinished.into_iter().for_each(|id| me.kick(id));
-        Ok(me)
+        }))
+    }
+
+    /// 开始干活，接着做上次没做完的。只能一次。
+    pub async fn start(&self, engine: Engine) -> Result<()> {
+        ensure!(self.0.engine.set(engine).is_ok(), "the sessions have already started");
+        self.0.db.read(store::unfinished).await?.into_iter().for_each(|id| self.kick(id));
+        Ok(())
+    }
+
+    fn engine(&self) -> &Engine {
+        self.0.engine.get().expect("sessions are only driven after they start")
     }
 
     /// 新建，带着第一条消息开始。`model` 只用于这个会话，以后不变；不给就跟着 agent。
     pub async fn create(&self, agent: AgentId, model: Option<ModelRef>, mail: Mail) -> Result<SessionId, SessionError> {
-        let id = SessionId(Uuid::new_v4());
-        let create = move |tx: &Transaction| {
-            if agents::get(tx, agent)?.archived {
-                return Ok(Err(SessionError::Archived));
-            }
-            store::create(tx, id, agent, model.as_ref())?;
-            store::enqueue(tx, id, &mail)?;
-            Ok(Ok(id))
-        };
         let me = self.clone();
-        let committed = move |done: &Result<SessionId, SessionError>| {
-            if done.is_ok() {
-                me.tell(id, Changed::Saved);
-                me.kick(id);
-            }
-        };
-        self.0.db.write_then(create, committed).await?
+        self.change(move |tx| me.open(tx, agent, model, mail)).await
+    }
+
+    /// 同 [`Self::create`]，在调用方的事务里。返回错误时什么也没写。
+    pub fn open(
+        &self,
+        tx: &Transaction,
+        agent: AgentId,
+        model: Option<ModelRef>,
+        mail: Mail,
+    ) -> Result<(SessionId, After), SessionError> {
+        if agents::get(tx, agent)?.archived {
+            return Err(SessionError::Archived);
+        }
+        let id = SessionId(Uuid::new_v4());
+        store::create(tx, id, agent, model.as_ref())?;
+        store::enqueue(tx, id, &mail)?;
+        Ok((id, self.wake(id)))
     }
 
     /// 发一条消息。正在运行就在下一次请求模型时一起交给它，否则开始运行。
     pub async fn send(&self, id: SessionId, mail: Mail) -> Result<(), SessionError> {
-        self.change(id, move |tx| match works(tx, id)? {
-            true => store::enqueue(tx, id, &mail).map(Ok),
-            false => Ok(Err(SessionError::Archived)),
-        })
-        .await
+        let me = self.clone();
+        self.change(move |tx| Ok(((), me.post(tx, id, mail)?))).await
+    }
+
+    /// 同 [`Self::send`]，在调用方的事务里。返回错误时什么也没写。
+    pub fn post(&self, tx: &Transaction, id: SessionId, mail: Mail) -> Result<After, SessionError> {
+        if !works(tx, id)? {
+            return Err(SessionError::Archived);
+        }
+        store::enqueue(tx, id, &mail)?;
+        Ok(self.wake(id))
     }
 
     /// 失败的会话从停下的地方接着做。
     pub async fn retry(&self, id: SessionId) -> Result<(), SessionError> {
+        let me = self.clone();
         let retry = move |tx: &Transaction| {
+            let archived = !works(tx, id)?;
             let store::Situation { state, queued, .. } = store::situation(tx, id)?;
             match state {
-                State::Idle | State::Running => return Ok(Err(SessionError::NotFailed)),
-                State::Failed(_) if !works(tx, id)? => return Ok(Err(SessionError::Archived)),
-                // 还有消息没收下：叫醒之后会开始新的一次运行
-                State::Failed(_) if queued => {}
+                State::Idle | State::Running => return Err(SessionError::NotFailed),
+                State::Failed(_) if archived => return Err(SessionError::Archived),
+                // 还有消息没收下：重新开始这一次运行
+                State::Failed(_) if queued => store::set_state(tx, id, &State::Idle)?,
                 State::Failed(_) => store::set_state(tx, id, &State::Running)?,
             }
-            Ok(Ok(()))
+            Ok(((), me.wake(id)))
         };
-        self.change(id, retry).await
+        self.change(retry).await
     }
 
     /// 停下，返回时已经停好。做到一半的都留下来；排着队的消息留在时间线里，不再处理。
@@ -333,6 +355,18 @@ impl Sessions {
         let (reply, stopped) = oneshot::channel();
         self.halt(id, reply);
         Ok(stopped.await.context("the session's driver is gone")??)
+    }
+
+    /// 等到它手里没有活：做完、失败或停下了，也没有消息在排队。已经删掉的也算。
+    pub async fn rested(&self, id: SessionId) -> Result<()> {
+        let mut commits = self.0.db.commits();
+        loop {
+            commits.mark_unchanged();
+            if !self.0.db.read(move |tx| is_working(tx, id)).await? {
+                return Ok(());
+            }
+            commits.changed().await.context("the database is gone")?;
+        }
     }
 
     pub async fn snapshot(&self, id: SessionId) -> Result<Snapshot, SessionError> {
@@ -378,7 +412,7 @@ impl Sessions {
 
     /// 正在跑的那次调用最近的输出，只用于展示。
     pub fn recent_output(&self, running: &Running) -> Option<String> {
-        running.recent_output(&self.0.execution)
+        running.recent_output(&self.engine().execution)
     }
 
     /// 正在生成的回复等；没有就是 None。
@@ -386,24 +420,23 @@ impl Sessions {
         self.lives().get(&id).cloned()
     }
 
-    /// 改库，提交后一定叫醒驱动，即使调用方中途不等了。
-    async fn change(
+    /// 改库，提交后一定接着做 [`After`]，即使调用方中途不等了。
+    async fn change<T: Send + 'static>(
         &self,
-        id: SessionId,
-        work: impl FnOnce(&Transaction) -> Result<Result<(), SessionError>> + Send + 'static,
-    ) -> Result<(), SessionError> {
+        work: impl FnOnce(&Transaction) -> Result<(T, After), SessionError> + Send + 'static,
+    ) -> Result<T, SessionError> {
+        // 不成立的请求要连同已经写下的一起撤回，所以当作错误穿过事务，出来再认回去
+        let work = move |tx: &Transaction| work(tx).map_err(anyhow::Error::from);
+        self.0.db.write_after(work).await.map_err(|e| e.downcast().unwrap_or_else(SessionError::Internal))
+    }
+
+    /// 它有了新消息。
+    fn wake(&self, id: SessionId) -> After {
         let me = self.clone();
-        let work = move |tx: &Transaction| match store::exists(tx, id)? {
-            true => work(tx),
-            false => Ok(Err(SessionError::NoSuchSession)),
-        };
-        let committed = move |done: &Result<(), SessionError>| {
-            if done.is_ok() {
-                me.tell(id, Changed::Saved);
-                me.kick(id);
-            }
-        };
-        self.0.db.write_then(work, committed).await?
+        After::new(move || {
+            me.tell(id, Changed::Saved);
+            me.kick(id);
+        })
     }
 
     /// 没人在听也没关系。
@@ -417,8 +450,39 @@ impl Sessions {
 }
 
 /// 这个会话的 agent 接不接活。
-fn works(tx: &Transaction, id: SessionId) -> Result<bool> {
+fn works(tx: &Transaction, id: SessionId) -> Result<bool, SessionError> {
+    if !store::exists(tx, id)? {
+        return Err(SessionError::NoSuchSession);
+    }
     Ok(!agents::get(tx, store::agent(tx, id)?)?.archived)
+}
+
+/// 它手里有没有活：在运行，或有消息在排队。已经删掉的没有。
+pub fn is_working(tx: &Transaction, id: SessionId) -> Result<bool> {
+    if !store::exists(tx, id)? {
+        return Ok(false);
+    }
+    let store::Situation { state, queued, .. } = store::situation(tx, id)?;
+    Ok(working(&state, queued))
+}
+
+/// 失败了还有消息在排队：这一次连开始都没开始成（如记忆读不出来），没有人在做。别的时候来了新消息，失败就翻篇了，
+/// 见 [`store::enqueue`]。
+fn working(state: &State, queued: bool) -> bool {
+    match state {
+        State::Running => true,
+        State::Idle => queued,
+        State::Failed(_) => false,
+    }
+}
+
+/// 它现在怎么样；已经删掉的是 None。
+pub fn state(tx: &Transaction, id: SessionId) -> Result<Option<State>> {
+    if !store::exists(tx, id)? {
+        return Ok(None);
+    }
+    let store::Situation { state, queued, .. } = store::situation(tx, id)?;
+    Ok(Some(if working(&state, queued) { State::Running } else { state }))
 }
 
 // ---- 随 agent 一起改的 ----

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::agents::AgentId;
 use crate::models::{Part, Stop};
 use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source};
 use crate::tools::Output;
@@ -44,6 +45,17 @@ pub enum State {
     Failed { error: String },
 }
 
+/// 谁。`agent` 没有就是用户。
+#[derive(Debug, Serialize, TS)]
+pub struct Who {
+    pub agent: Option<String>,
+    pub name: String,
+}
+
+pub fn who(agent: AgentId, name: String) -> Who {
+    Who { agent: Some(agent.to_string()), name }
+}
+
 /// 新建会话。
 #[derive(Debug, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +79,7 @@ pub struct Say {
 #[derive(Debug, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
-    /// [`Overview`] 变了，重新取
+    /// 存下的东西变了：会话列表、看板、触发器，页面上显示着的重新取
     Overview,
     /// 在看的会话存下了新东西。同时带着进展，所以说完的话不会少一下或重一下
     Saved { saved: Saved, live: Option<Live> },
@@ -261,7 +273,10 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{issues::*, triggers::*};
     use super::*;
+    use crate::board::{Priority, Status};
+    use crate::triggers::{Check, Fault, FireWhen, How, Phase};
 
     /// 生成给前端的类型。
     fn typescript() -> String {
@@ -288,6 +303,31 @@ mod tests {
             Doing,
             Grown,
             Running,
+            Who,
+            Status,
+            Priority,
+            Issues,
+            Issue,
+            Standing,
+            IssueDetail,
+            IssueLink,
+            IssueEvent,
+            IssueWorker,
+            NewIssue,
+            AssignTo,
+            IssueCreated,
+            IssueAction,
+            IssueEdit,
+            Trigger,
+            How,
+            Check,
+            FireWhen,
+            Phase,
+            Fault,
+            NewTrigger,
+            TriggerAction,
+            TriggerEdit,
+            TriggerDone,
         ];
         format!("// 由服务端生成，不要手改：UPDATE_TYPES=1 cargo test -p muliao-server --lib typescript\n\n{types}")
     }

@@ -153,15 +153,7 @@ impl Vault {
         names: Vec<String>,
         purpose: Purpose,
     ) -> Result<BTreeMap<String, SecretRef>> {
-        let issue = move |tx: &Transaction| {
-            let me = agents::permissions(tx, agent)?;
-            let ticket = |name: String| {
-                sealed(tx, &me, &name, purpose)?;
-                Ok((name.clone(), SecretRef(serde_json::to_string(&Ticket { agent, purpose, name })?)))
-            };
-            names.into_iter().map(ticket).collect()
-        };
-        self.db.read(issue).await
+        self.db.read(move |tx| issue(tx, agent, names, purpose)).await
     }
 
     fn open_ticket(&self, tx: &Transaction, SecretRef(ticket): &SecretRef) -> Result<String> {
@@ -192,6 +184,21 @@ impl SecretSource for Vault {
             }
         })
     }
+}
+
+/// 同 [`Vault::issue`]，在调用方的事务里。
+pub fn issue(
+    tx: &Transaction,
+    agent: AgentId,
+    names: Vec<String>,
+    purpose: Purpose,
+) -> Result<BTreeMap<String, SecretRef>> {
+    let me = agents::permissions(tx, agent)?;
+    let ticket = |name: String| {
+        sealed(tx, &me, &name, purpose)?;
+        Ok((name.clone(), SecretRef(serde_json::to_string(&Ticket { agent, purpose, name })?)))
+    };
+    names.into_iter().map(ticket).collect()
 }
 
 /// 找到这个 agent 为这件事能用的那个，还没解开。

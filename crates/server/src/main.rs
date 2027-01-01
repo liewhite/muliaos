@@ -4,12 +4,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use muliao_server::execution::{self, Execution};
-use muliao_server::models::Models;
 use muliao_server::roster::NewAgent;
-use muliao_server::sessions::Sessions;
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
-use muliao_server::{Config, DataLock, agents, db::Db};
+use muliao_server::{Config, DataLock, Platform, agents, db::Db};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server key                                      print a new vault.key
@@ -42,7 +40,7 @@ async fn main() -> Result<()> {
             let new: NewAgent = toml::from_str(&text).with_context(|| format!("parse {agent}"))?;
             let (db, _lock) = open(&config)?;
             let vault = Vault::open(db.clone(), config.vault).await?;
-            let (roster, _) = muliao_server::tools(&db, &vault, Models::new(config.models)?);
+            let Platform { roster, .. } = Platform::new(&db, &vault, config.models, config.sessions, config.timezone)?;
             let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
             println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
             Ok(())
@@ -80,12 +78,11 @@ fn open(config: &Config) -> Result<(Db, Option<DataLock>)> {
 async fn serve(config: Config) -> Result<()> {
     let Some(lock) = config.lock()? else { bail!("another muliao-server is using {}", config.data_dir.display()) };
     let db = config.migrate_db(&lock)?;
-    let models = Models::new(config.models)?;
     let vault = Vault::open(db.clone(), config.vault).await?;
-    let (_, tools) = muliao_server::tools(&db, &vault, models.clone());
+    let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone)?;
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
-    let sessions = Sessions::start(db.clone(), execution.clone(), models, tools, config.sessions).await?;
-    let web = Web::new(db, sessions, config.web)?;
+    platform.start(&execution).await?;
+    let web = Web::new(db, &platform, config.web)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端

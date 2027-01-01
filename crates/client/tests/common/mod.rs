@@ -14,18 +14,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use muliao_protocol::{CallId, Primitive, Secrets, Shell};
+use muliao_protocol::{CallId, Primitive, Secrets, Shell, Streams};
 use muliao_server::agents::AgentId;
 use muliao_server::db::Db;
 use muliao_server::execution::{
     self, Call, ClientId, Execution, Request, Reveal, RevealError, SecretRef, SecretSource, Settled, SubmitError,
 };
-use muliao_server::models::Models;
-use muliao_server::roster::{NewAgent, Roster};
+use muliao_server::roster::NewAgent;
 use muliao_server::sessions::Sessions;
 use muliao_server::vault::Vault;
 use muliao_server::web::Web;
-use muliao_server::{Config, DataLock};
+use muliao_server::{Config, DataLock, Platform};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
@@ -54,11 +53,11 @@ impl SecretSource for TestVault {
 
 pub struct Server {
     runtime: Runtime,
-    db: Db,
+    pub db: Db,
     pub execution: Execution,
     pub sessions: Sessions,
     pub vault: Vault,
-    roster: Roster,
+    pub platform: Platform,
     models: SocketAddr,
     pub address: SocketAddr,
     _lock: DataLock,
@@ -81,26 +80,31 @@ impl Server {
         models: SocketAddr,
         secrets: impl FnOnce(&Vault) -> Arc<dyn SecretSource>,
     ) -> Self {
-        let listener = TcpListener::bind(address.unwrap_or("127.0.0.1:0".parse().unwrap())).unwrap();
+        // 原地重起时，那个端口可能正被别的测试的连接临时占着
+        let mut listener = None;
+        until("the address is free", || {
+            listener = TcpListener::bind(address.unwrap_or("127.0.0.1:0".parse().unwrap())).ok();
+            listener.is_some()
+        });
+        let listener = listener.unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let runtime = Runtime::new().unwrap();
         let config = config(data, address, models);
         let lock = config.lock().unwrap().expect("no other server uses this data");
-        let (db, execution, sessions, vault, roster) = runtime.block_on(async {
+        let (db, execution, vault, platform) = runtime.block_on(async {
             let db = config.migrate_db(&lock).unwrap();
             let vault = Vault::open(db.clone(), config.vault).await.unwrap();
             let execution = Execution::start(db.clone(), secrets(&vault)).await.unwrap();
-            let models = Models::new(config.models).unwrap();
-            let (roster, tools) = muliao_server::tools(&db, &vault, models.clone());
-            let sessions = Sessions::start(db.clone(), execution.clone(), models, tools, config.sessions);
-            let sessions = sessions.await.unwrap();
-            let web = Web::new(db.clone(), sessions.clone(), config.web).unwrap();
+            let mut platform = Platform::new(&db, &vault, config.models, config.sessions, config.timezone).unwrap();
+            platform.start(&execution).await.unwrap();
+            let web = Web::new(db.clone(), &platform, config.web).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             tokio::spawn(axum_serve(listener, execution.clone(), web));
-            (db, execution, sessions, vault, roster)
+            (db, execution, vault, platform)
         });
-        Self { runtime, db, execution, sessions, vault, roster, models, address, _lock: lock }
+        let sessions = platform.sessions.clone();
+        Self { runtime, db, execution, sessions, vault, platform, models, address, _lock: lock }
     }
 
     /// 像进程被杀一样停下，返回地址以便原地重起。
@@ -136,7 +140,7 @@ impl Server {
 
     /// 其余字段见 [`NewAgent`]。
     pub fn add_agent(&self, client: ClientId, new: serde_json::Value) -> AgentId {
-        let (roster, new): (_, NewAgent) = (self.roster.clone(), serde_json::from_value(new).unwrap());
+        let (roster, new): (_, NewAgent) = (self.platform.roster.clone(), serde_json::from_value(new).unwrap());
         self.block(self.db.write(move |tx| Ok(roster.create(tx, new, Some(client))?.id))).unwrap()
     }
 
@@ -182,6 +186,7 @@ fn config(data: &Path, listen: SocketAddr, models: SocketAddr) -> Config {
         r#"
         data_dir = "{}"
         listen = "{listen}"
+        timezone = "Asia/Shanghai"
         [vault]
         key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
         [web]
@@ -212,7 +217,7 @@ async fn axum_serve(listener: tokio::net::TcpListener, execution: Execution, web
 
 pub fn shell(command: &str) -> Shell {
     let output_limit = 10_000.try_into().unwrap();
-    Shell { command: command.into(), timeout_ms: Some(30_000), output_limit, log: None }
+    Shell { command: command.into(), timeout_ms: Some(30_000), output_limit, streams: Streams::Merged }
 }
 
 pub fn until(what: &str, mut ready: impl FnMut() -> bool) {

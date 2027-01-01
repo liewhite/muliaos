@@ -1,7 +1,7 @@
 //! 平台写给模型的话。
 
 use anyhow::Result;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rusqlite::Transaction;
 
 use super::{Entry, SessionId, timeline};
@@ -40,7 +40,7 @@ pub fn request<'a>(id: SessionId, system: String, tools: impl Iterator<Item = &'
 }
 
 /// 每次运行变化的信息，不放进固定说明。
-pub fn context(now: &Zoned) -> String {
+pub fn context(now: &ZonedDateTime) -> String {
     format!("[本次运行上下文]\n- 当前时间：{}", now.strftime("%Y-%m-%dT%H:%M%:z（%Q）"))
 }
 
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn tells_the_time_with_its_zone() {
-        let at: Zoned = "2026-01-02T03:04:05+08:00[Asia/Shanghai]".parse().unwrap();
+        let at: ZonedDateTime = "2026-01-02T03:04:05+08:00[Asia/Shanghai]".parse().unwrap();
         assert!(context(&at).ends_with("2026-01-02T03:04+08:00（Asia/Shanghai）"), "{}", context(&at));
     }
 }

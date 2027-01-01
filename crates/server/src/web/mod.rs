@@ -1,7 +1,9 @@
 //! 对网页的 HTTP 接口。只做转换：登录、取数据、发消息、推变化；事情都由各领域做。
 
 mod feed;
+mod issues;
 mod login;
+mod triggers;
 mod view;
 
 use std::net::IpAddr;
@@ -24,10 +26,13 @@ use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
-use crate::agents;
+use crate::Platform;
+use crate::agents::{self, AgentId};
+use crate::board::Board;
 use crate::db::Db;
 use crate::refused::Refused;
 use crate::sessions::{Mail, SessionError, SessionId, Sessions, Source};
+use crate::triggers::Triggers;
 use view::{Agent, Created, Line, NewSession, Overview, Say};
 
 pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "web", steps: &[include_str!("schema.sql")] };
@@ -57,6 +62,8 @@ pub struct Web(Arc<Inner>);
 struct Inner {
     db: Db,
     sessions: Sessions,
+    board: Board,
+    triggers: Triggers,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -71,12 +78,15 @@ const POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'
                       object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 impl Web {
-    pub fn new(db: Db, sessions: Sessions, Settings { password, dir, proxies }: Settings) -> Result<Self> {
+    pub fn new(db: Db, platform: &Platform, Settings { password, dir, proxies }: Settings) -> Result<Self> {
         ensure!(!password.is_empty(), "web.password must not be empty");
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        Ok(Self(Arc::new(Inner { db, sessions, logins: login::Logins::new(password, proxies), dir })))
+        let Platform { sessions, board, triggers, .. } = platform;
+        let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
+        let logins = login::Logins::new(password, proxies);
+        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, logins, dir })))
     }
 
     pub fn router(self) -> Router {
@@ -86,6 +96,8 @@ impl Web {
             .route("/sessions/{id}/messages", post(send))
             .route("/sessions/{id}/stop", post(stop))
             .route("/sessions/{id}/retry", post(retry))
+            .merge(issues::routes())
+            .merge(triggers::routes())
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -218,9 +230,12 @@ async fn create(
     State(web): State<Web>,
     Body(NewSession { agent, text }): Body<NewSession>,
 ) -> Result<Json<Created>, ApiError> {
-    let agent = agent.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "agent 的编号不对"))?;
-    let id = web.0.sessions.create(agent, None, mail(text)?).await?;
+    let id = web.0.sessions.create(agent_id(&agent)?, None, mail(text)?).await?;
     Ok(Json(Created { id: id.to_string() }))
+}
+
+fn agent_id(id: &str) -> Result<AgentId, ApiError> {
+    id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "agent 的编号不对"))
 }
 
 fn session_id(id: &str) -> Result<SessionId, ApiError> {
@@ -263,7 +278,7 @@ async fn events(
     let (page, events) = mpsc::channel(8);
     tokio::spawn(async move {
         tokio::select! {
-            () = feed::run(web.0.sessions.clone(), watch, page) => {}
+            () = feed::run(web.0.sessions.clone(), web.0.db.commits(), watch, page) => {}
             () = login::ended(&web, &headers) => {}
         }
     });

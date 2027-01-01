@@ -36,7 +36,13 @@ impl World {
     }
 
     pub fn restart_server(self) -> Self {
+        self.while_down(|| {})
+    }
+
+    /// 服务端停着的时候做点什么，再原地重起。
+    pub fn while_down(self, work: impl FnOnce()) -> Self {
         let address = self.server.kill();
+        work();
         let server = Server::with_models(&self.dir.path().join("data"), Some(address), self.model.address);
         Self { server, ..self }
     }

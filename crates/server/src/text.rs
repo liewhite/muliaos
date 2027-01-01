@@ -1,6 +1,17 @@
-//! 按行列出与修改文本。纯函数。
+//! 文字怎么写、怎么改。纯函数。
 
 use std::ops::Range;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
+/// 给人和模型看的时刻，到分钟。`at`：Unix 毫秒。
+pub fn time(at: i64, timezone: &TimeZone) -> String {
+    match Timestamp::from_millisecond(at) {
+        Ok(at) => at.to_zoned_datetime(timezone.clone()).strftime("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => "（时间不明）".into(),
+    }
+}
 
 /// serde 说类型或值不对时会带上原值，里面可能有密钥；只取「应当是什么」。别的原因是 None。
 pub fn expected(why: &str) -> Option<&str> {

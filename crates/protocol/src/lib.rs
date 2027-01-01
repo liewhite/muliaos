@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// 协议版本：两边不同就拒绝连接。
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// 客户端连接的路径。
 pub const PATH: &str = "/client";
@@ -266,8 +266,19 @@ pub struct Shell {
     pub timeout_ms: Option<u64>,
     /// 结果里最多带多少字节的输出，超出的从中间省略。
     pub output_limit: Limit,
-    /// 完整输出另写进这个文件。
-    pub log: Option<String>,
+    pub streams: Streams,
+}
+
+/// 标准输出和标准错误怎么收。落到盘上的和报上来的一样打过码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Streams {
+    /// 合在一起，先后对得上
+    Merged,
+    /// 分开收
+    Apart,
+    /// 分开收，标准输出完整写进 `output`（写不进就结束命令，算没做成），标准错误写进 `errors`，太大就轮换
+    Logged { output: String, errors: String },
 }
 
 /// 读文件的一段字节。
@@ -334,6 +345,8 @@ pub enum Effect {
 pub struct ShellDone {
     pub end: ShellEnd,
     pub output: Output,
+    /// 标准错误；和标准输出合在一起收的没有
+    pub errors: Option<Output>,
 }
 
 /// 读到的一段。
@@ -514,7 +527,7 @@ mod tests {
         let json = serde_json::to_string(&start).unwrap();
         assert_eq!(serde_json::from_str::<ToClient>(&json).unwrap(), start);
         assert!(!format!("{start:?}").contains("hunter2"));
-        let shell = ShellDone { end: ShellEnd::Exited { code: 1 }, output: Output::default() };
+        let shell = ShellDone { end: ShellEnd::Exited { code: 1 }, output: Output::default(), errors: None };
         for outcome in [
             Outcome::Done(Done::Shell(shell)),
             Outcome::Done(Done::WriteFiles),

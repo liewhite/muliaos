@@ -7,7 +7,9 @@
 use std::pin::Pin;
 
 use anyhow::Result;
-use muliao_protocol::{CallId, Effect, Failure, Primitive, Shell, ShellDone, ShellEnd, WriteFiles};
+use muliao_protocol::{
+    CallId, Effect, Failure, Output as Collected, Primitive, Shell, ShellDone, ShellEnd, WriteFiles,
+};
 use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -16,13 +18,17 @@ use serde_json::Value;
 
 use crate::agents::access::Item;
 use crate::agents::{AgentId, Workspace};
+use crate::db::After;
 use crate::execution::{self, Call, Execution, Notice, Request, Settled, SubmitError, WhyNot, WhyUnknown};
 use crate::refused::Refused;
+use crate::sessions::SessionId;
 use crate::text::expected;
 
 /// 准备时用得到的。
 #[derive(Clone)]
 pub struct Context {
+    /// 在哪个会话里调用的
+    pub session: SessionId,
     pub agent: AgentId,
     pub workspace: Workspace,
     pub execution: Execution,
@@ -73,10 +79,15 @@ pub enum Plan {
 }
 
 /// 返回 [`Refused`] 就撤回它写下的，把原因告诉模型。
-pub type Change = Box<dyn FnOnce(&Transaction) -> Result<Output> + Send>;
+pub type Change = Box<dyn FnOnce(&Transaction) -> Result<(Output, After)> + Send>;
 
 impl Plan {
     pub fn commit(change: impl FnOnce(&Transaction) -> Result<Output> + Send + 'static) -> Self {
+        Self::commit_after(|tx| Ok((change(tx)?, After::default())))
+    }
+
+    /// 同 [`Self::commit`]，提交之后还要叫醒谁。
+    pub fn commit_after(change: impl FnOnce(&Transaction) -> Result<(Output, After)> + Send + 'static) -> Self {
         Self::Commit(Box::new(change))
     }
 }
@@ -302,22 +313,28 @@ impl Running {
 const NO_CLIENT: &str = "工作目录所在的客户端已经被移除";
 
 /// 跑过了的命令怎么说给模型。
-fn describe(ShellDone { end, output }: &ShellDone) -> String {
+fn describe(ShellDone { end, output, errors }: &ShellDone) -> String {
     let end = match end {
         ShellEnd::Exited { code } => format!("exit_code: {code}"),
         ShellEnd::Signaled { signal } => format!("killed by signal {signal}"),
         ShellEnd::TimedOut => "killed after timeout".into(),
         ShellEnd::Canceled => "killed: canceled".into(),
     };
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let mut all = format!("{end}\n{}", text(&output.head.0));
-    if output.omitted > 0 {
-        all += &format!("\n[这里省略了 {} 字节]\n{}", output.omitted, text(&output.tail.0));
-    }
-    all.trim_end().to_string()
+    let all: Vec<_> = [Some(output), errors.as_ref()].into_iter().flatten().map(printed).collect();
+    format!("{end}\n{}", all.join("\n")).trim_end().to_string()
 }
 
-fn shell_output(settled: Settled<ShellDone>) -> Output {
+/// 收到的输出；太长的中间省略了。
+pub fn printed(Collected { head, omitted, tail }: &Collected) -> String {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match omitted {
+        0 => text(&head.0),
+        n => format!("{}\n[这里省略了 {n} 字节]\n{}", text(&head.0), text(&tail.0)),
+    }
+}
+
+/// 一条命令的结局怎么说给模型。
+pub fn shell_output(settled: Settled<ShellDone>) -> Output {
     done(settled).map_or_else(|not| not, |ran| Output::ok(describe(&ran)))
 }
 

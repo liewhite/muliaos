@@ -25,6 +25,7 @@ uuid.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+jiff = "1"
 axum = "0.8"
 muliao-server = { path = "../server" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

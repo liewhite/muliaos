@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::db::{Db, Schema};
+use crate::db::{After, Db, Schema};
 
 pub const SCHEMA: Schema = store::SCHEMA;
 
@@ -323,21 +323,31 @@ impl Execution {
 
     /// 等到有结局。不再等不影响执行。没提交过的编号是错误。
     pub async fn wait<P: Primitive>(&self, call: Call<P>) -> Result<Settled<P::Done>> {
-        let id = call.id();
         loop {
             let mut changed = std::pin::pin!(self.0.settled.notified());
             // 先登记再查，查完到开始等之间的变化才不会漏
             changed.as_mut().enable();
-            if let Some(settled) = self.0.db.read(move |tx| store::settled(tx, id)).await? {
-                return settled.of::<P>();
+            if let Some(settled) = self.settled(call).await? {
+                return Ok(settled);
             }
             changed.await;
         }
     }
 
+    /// 有了结局没有，不等。没提交过的编号是错误。
+    pub async fn settled<P: Primitive>(&self, call: Call<P>) -> Result<Option<Settled<P::Done>>> {
+        let id = call.id();
+        self.0.db.read(move |tx| store::settled(tx, id)).await?.map(Settled::of::<P>).transpose()
+    }
+
     /// 在跑的命令最近的输出，只用于展示。
     pub fn recent_output(&self, id: CallId) -> Option<String> {
         self.live().get(&id).map(|l| l.text.clone())
+    }
+
+    /// 在跑的命令到现在输出了多少字节，可能偏少；不知道就是 None。
+    pub fn produced(&self, id: CallId) -> Option<u64> {
+        self.live().get(&id).map(|l| l.end)
     }
 
     async fn settle(&self, client: ClientId, id: CallId, settled: Settled) -> Result<()> {
@@ -391,6 +401,12 @@ impl Notice {
     }
 }
 
+impl From<Notice> for After {
+    fn from(notice: Notice) -> Self {
+        Self::new(move || notice.send())
+    }
+}
+
 /// 在调用方的写事务里：结局已经和自己的数据一起存好，忘掉它。还没有结局的不能忘；已经忘掉的什么也不做。
 pub fn release(tx: &Transaction, id: CallId) -> Result<()> {
     store::release(tx, id)
@@ -413,6 +429,11 @@ pub struct Client {
     pub name: String,
     /// 连上过才知道
     pub machine: Option<Machine>,
+}
+
+/// 它还在，没被移除。
+pub fn has_client(tx: &Transaction, id: ClientId) -> Result<bool> {
+    Ok(clients(tx)?.iter().any(|c| c.id == id))
 }
 
 pub fn clients(tx: &Transaction) -> Result<Vec<Client>> {

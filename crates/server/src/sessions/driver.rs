@@ -15,9 +15,13 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
 
 use super::timeline::{self, Open, Step};
-use super::{Body, Changed, Doing, End, Entry, Live, Progress, Reply, SessionId, Sessions, State, prompt, store};
+use super::{
+    Body, Changed, Doing, End, Ended, Entry, Live, Progress, Reply, SessionId, Sessions, State, is_working, prompt,
+    store,
+};
 use crate::agents::access::{Action, Permissions};
 use crate::agents::{self, Agent};
+use crate::db::After;
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
 use crate::refused::{self, Refused};
 use crate::tools::{Context, Order, Output, Plan, Problem, Submitted, Tool};
@@ -39,6 +43,7 @@ pub struct Slot {
 }
 
 /// 做完一步之后。
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Did {
     Something,
     Nothing,
@@ -75,7 +80,11 @@ impl Sessions {
         });
     }
 
+    /// 还没 [`Self::start`] 就先不管：开始时会把有事做的都叫醒。
     fn drive(&self, id: SessionId, tell: impl FnOnce(&mut Slot)) {
+        if self.0.engine.get().is_none() {
+            return;
+        }
         self.drivers(|drivers| {
             let new = !drivers.contains_key(&id);
             let slot = drivers.entry(id).or_default();
@@ -130,8 +139,19 @@ impl Sessions {
     /// 出错停下。连这都存不进库就只能放手：库里还是运行中，重启后接着做。
     async fn failed(&self, id: SessionId, Trouble { error, then }: Trouble) -> Did {
         tracing::warn!(%id, "the session failed: {error:#}");
-        let state = State::Failed(format!("{error:#}"));
-        match self.settle(id, move |tx| store::set_state(tx, id, &state)).await {
+        let error = format!("{error:#}");
+        let me = self.clone();
+        let fail = move |tx: &Transaction| {
+            // 期间来了新消息，马上开始下一次：这次的失败只留在时间线上
+            if then == Did::Something && store::situation(tx, id)?.queued {
+                store::append(tx, id, &Body::Notice { text: format!("上一次运行失败了：{error}") }, &[])?;
+                store::set_state(tx, id, &State::Idle)?;
+                return Ok(After::default());
+            }
+            store::set_state(tx, id, &State::Failed(error.clone()))?;
+            me.ended(tx, id, Ended::Failed(error))
+        };
+        match self.settle(id, fail).await {
             Ok(()) => then,
             Err(e) => {
                 tracing::error!(%id, "record the failure: {e:#}");
@@ -154,7 +174,7 @@ impl Sessions {
     }
 
     async fn begin(&self, id: SessionId) -> Result<()> {
-        let context = prompt::context(&jiff::Zoned::now().with_time_zone(self.0.timezone.clone()));
+        let context = prompt::context(&jiff::ZonedDateTime::now().with_time_zone(self.0.timezone.clone()));
         let begin = move |tx: &Transaction| {
             let system = prompt::system(tx, &agents::get(tx, store::agent(tx, id)?)?)?;
             store::append(tx, id, &Body::Context { text: context }, &[])?;
@@ -169,7 +189,7 @@ impl Sessions {
         let store::Work { agent, model, system, visible } = store::work(tx, id)?;
         let (agent, permissions) = (agents::get(tx, agent)?, agents::permissions(tx, agent)?);
         let model = model.or_else(|| agent.config.model.clone());
-        let model = model.unwrap_or_else(|| self.0.models.default_model().clone());
+        let model = model.unwrap_or_else(|| self.engine().models.default_model().clone());
         Ok(Ready { agent, permissions, model, system, visible })
     }
 
@@ -184,7 +204,7 @@ impl Sessions {
         };
         let Ready { permissions, model, system, visible, .. } = self.save(id, work).await?;
         let after = visible.last().map_or(0, |e| e.id);
-        let tools = self.0.tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
         let request = prompt::request(id, system, tools, &visible);
         if timeline::should_compact(&visible, self.0.compact_above) {
             return self.compact(id, after, model, prompt::compaction(request)).await;
@@ -193,6 +213,7 @@ impl Sessions {
             .request(id, after, &model, &request, || Doing::Replying { model: model.clone(), parts: Vec::new() })
             .await?;
 
+        let me = self.clone();
         let reply = Reply { turn, model, end: End::Model { stop: stop.clone(), usage } };
         let calls = timeline::first_progress(&reply);
         let save = move |tx: &Transaction| {
@@ -202,7 +223,8 @@ impl Sessions {
                 let text = format!("这条回复没说完就停了（{reason}）。");
                 store::append(tx, id, &Body::Notice { text }, &[])?;
             }
-            store::set_state(tx, id, if over { &State::Idle } else { &State::Running })
+            store::set_state(tx, id, if over { &State::Idle } else { &State::Running })?;
+            if over { me.ended(tx, id, Ended::Finished) } else { Ok(After::default()) }
         };
         self.settle(id, save).await
     }
@@ -217,7 +239,8 @@ impl Sessions {
         }
         let save = move |tx: &Transaction| {
             let text = prompt::summary(&text, &store::user_messages(tx, id)?);
-            store::append(tx, id, &Body::Summary { text, model, usage }, &[])
+            store::append(tx, id, &Body::Summary { text, model, usage }, &[])?;
+            Ok(After::default())
         };
         self.settle(id, save).await
     }
@@ -249,7 +272,7 @@ impl Sessions {
                 }
                 self.tell(id, Changed::Live);
             };
-            let (message, wait) = match self.0.models.request(model, request, update).await {
+            let (message, wait) = match self.engine().models.request(model, request, update).await {
                 Ok(reply) => return Ok(reply),
                 Err(ModelError::Permanent(why)) => bail!(why),
                 Err(ModelError::Transient { message, retry_after }) => {
@@ -273,7 +296,7 @@ impl Sessions {
         let me = self.clone();
         let Ready { agent, permissions, visible, .. } = self.0.db.read(move |tx| me.ready(tx, id)).await?;
         let workspace = agent.config.workspace;
-        let context = Context { agent: agent.id, workspace, execution: self.0.execution.clone() };
+        let context = Context { session: id, agent: agent.id, workspace, execution: self.engine().execution.clone() };
         let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
         let batch = batch.into_iter().map(|open| self.call_tool(id, open, context.clone(), &permissions));
         // 一个出错，也等其余的做完
@@ -281,7 +304,7 @@ impl Sessions {
     }
 
     fn tool(&self, name: &str) -> Option<&Tool> {
-        self.0.tools.iter().find(|t| t.name == name)
+        self.engine().tools.iter().find(|t| t.name == name)
     }
 
     async fn call_tool(&self, id: SessionId, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
@@ -299,11 +322,14 @@ impl Sessions {
                 let action = match tool.prepare(&args, context).await {
                     Ok(Plan::Act(action)) => action,
                     Ok(Plan::Commit(change)) => {
+                        let me = self.clone();
                         let commit = move |tx: &Transaction| {
-                            let done = refused::attempt(tx, change)?;
-                            finish(tx, done.unwrap_or_else(|Refused(why)| Output::error(why)))
+                            let (output, after) = refused::attempt(tx, change)?
+                                .unwrap_or_else(|Refused(why)| (Output::error(why), After::default()));
+                            finish(tx, output)?;
+                            Ok(((), After::new(move || me.tell(id, Changed::Saved)).and(after)))
                         };
-                        return self.save(id, commit).await;
+                        return self.0.db.write_after(commit).await;
                     }
                     Ok(Plan::Answer(text)) => return self.save(id, move |tx| finish(tx, Output::ok(text))).await,
                     Err(Problem::Rejected(why)) => {
@@ -311,7 +337,7 @@ impl Sessions {
                     }
                     Err(Problem::Internal(e)) => return Err(e.context(format!("工具 {name}"))),
                 };
-                let execution = self.0.execution.clone();
+                let execution = self.engine().execution.clone();
                 let submit = move |tx: &Transaction| {
                     Ok(match action.submit(&execution, tx)? {
                         Submitted::Running(running, notice) => {
@@ -337,7 +363,7 @@ impl Sessions {
                 }
             }
         };
-        let output = running.wait(&self.0.execution).await?;
+        let output = running.wait(&self.engine().execution).await?;
         let save = move |tx: &Transaction| {
             running.release(tx)?;
             finish(tx, output)
@@ -360,9 +386,9 @@ impl Sessions {
                 for (position, progress) in calls.iter().enumerate() {
                     let output = match progress {
                         Progress::Done { .. } => continue,
-                        Progress::Waiting => Output::error("[没有执行：用户停止了这次运行。]"),
+                        Progress::Waiting => Output::error("[没有执行：这次运行被停止了。]"),
                         Progress::Acting { running } => {
-                            let (output, notice) = running.abandon(&me.0.execution, tx)?;
+                            let (output, notice) = running.abandon(&me.engine().execution, tx)?;
                             notices.push(notice);
                             output
                         }
@@ -374,7 +400,7 @@ impl Sessions {
                 store::append(tx, id, &Body::Reply(reply), &[])?;
             }
             store::take_mail(tx, id)?;
-            store::append(tx, id, &Body::Notice { text: "用户停止了这次运行。".into() }, &[])?;
+            store::append(tx, id, &Body::Notice { text: "这次运行被停止了。".into() }, &[])?;
             store::set_state(tx, id, &State::Idle)?;
             Ok(notices)
         };
@@ -402,14 +428,26 @@ impl Sessions {
     async fn settle(
         &self,
         id: SessionId,
-        work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static,
+        work: impl FnOnce(&Transaction) -> Result<After> + Send + 'static,
     ) -> Result<()> {
         let me = self.clone();
-        let committed = move |(): &()| {
-            me.lives().remove(&id);
-            me.tell(id, Changed::Saved);
+        let work = move |tx: &Transaction| {
+            let after = work(tx)?;
+            let settled = After::new(move || {
+                me.lives().remove(&id);
+                me.tell(id, Changed::Saved);
+            });
+            Ok(((), settled.and(after)))
         };
-        self.0.db.write_then(work, committed).await
+        self.0.db.write_after(work).await
+    }
+
+    /// 一次运行结束了，告诉登记过的各方。又有消息在排队、马上会开始下一次的，等那次。
+    fn ended(&self, tx: &Transaction, id: SessionId, end: Ended) -> Result<After> {
+        if is_working(tx, id)? {
+            return Ok(After::default());
+        }
+        self.engine().watchers.iter().map(|w| w.ended(tx, id, &end)).collect()
     }
 
     /// 改这个会话，存好就告诉在看的人。

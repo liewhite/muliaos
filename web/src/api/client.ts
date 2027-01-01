@@ -1,4 +1,18 @@
-import type { Created, NewSession, Overview, Say } from './types'
+import type {
+  Created,
+  IssueAction,
+  IssueCreated,
+  IssueDetail,
+  Issues,
+  NewIssue,
+  NewSession,
+  NewTrigger,
+  Overview,
+  Say,
+  Trigger,
+  TriggerAction,
+  TriggerDone,
+} from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -32,12 +46,23 @@ function errorIn(text: string): string | undefined {
   }
 }
 
+async function json<T>(response: Promise<Response>): Promise<T> {
+  return (await (await response).json()) as T
+}
+
 export const login = (password: string) => ask('POST', 'login', { password })
 export const logout = () => ask('POST', 'logout')
-export const overview = async () => (await (await ask('GET', 'overview')).json()) as Overview
-export const create = async (body: NewSession) => (await (await ask('POST', 'sessions', body)).json()) as Created
+export const overview = () => json<Overview>(ask('GET', 'overview'))
+export const create = (body: NewSession) => json<Created>(ask('POST', 'sessions', body))
 export const send = (id: string, body: Say) => ask('POST', `sessions/${id}/messages`, body)
 export const stop = (id: string) => ask('POST', `sessions/${id}/stop`)
 export const retry = (id: string) => ask('POST', `sessions/${id}/retry`)
+export const issues = () => json<Issues>(ask('GET', 'issues'))
+export const issue = (id: number) => json<IssueDetail>(ask('GET', `issues/${id}`))
+export const createIssue = (body: NewIssue) => json<IssueCreated>(ask('POST', 'issues', body))
+export const actOnIssue = (id: number, action: IssueAction) => ask('POST', `issues/${id}`, action)
+export const triggers = () => json<Trigger[]>(ask('GET', 'triggers'))
+export const createTrigger = (body: NewTrigger) => ask('POST', 'triggers', body)
+export const actOnTrigger = (id: string, action: TriggerAction) => json<TriggerDone>(ask('POST', `triggers/${id}`, action))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

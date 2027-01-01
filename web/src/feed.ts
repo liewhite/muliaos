@@ -9,6 +9,8 @@ const RETRY = 3000
 export type Feed = {
   /** 还没取到是 null */
   overview: Overview | null
+  /** 服务端存的东西每变一次就加一：页面上显示着的重新取 */
+  changes: number
   conversation: Conversation
   connected: boolean
   /** 会话列表为什么取不到，在自动重试 */
@@ -22,6 +24,7 @@ export function useFeed(session: string | null, signedOut: () => void): Feed {
     session,
     conversation: { kind: 'loading' },
   })
+  const [changes, setChanges] = useState(0)
   const [connected, setConnected] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const out = useRef(signedOut)
@@ -63,6 +66,7 @@ export function useFeed(session: string | null, signedOut: () => void): Feed {
       source.onmessage = ({ data }: MessageEvent<string>) => {
         const event = JSON.parse(data) as Event
         if (event.kind === 'overview') {
+          setChanges((n) => n + 1)
           void refresh()
           return
         }
@@ -82,8 +86,47 @@ export function useFeed(session: string | null, signedOut: () => void): Feed {
   }, [session])
 
   const conversation: Conversation = watched.session === session ? watched.conversation : { kind: 'loading' }
-  return { overview, conversation, connected, error }
+  return { overview, changes, conversation, connected, error }
 }
+
+export type Fetched<T> = { value: T | null; error: string | null }
+
+/** 取来显示着，`changes` 变了就重新取。`key` 说的是取哪一个，换了就从头来。 */
+export function useFetched<T>(key: string, changes: number, load: () => Promise<T>): Fetched<T> {
+  const [shown, setShown] = useState<Fetched<T> & { key: string }>({ key, value: null, error: null })
+  const now = useRef({ key, asked: 0, shown: 0 })
+  useEffect(() => {
+    if (now.current.key !== key) now.current = { key, asked: 0, shown: 0 }
+    const mine = now.current
+    let retrying: number | undefined
+    let over = false
+    const get = async () => {
+      const turn = ++mine.asked
+      // 后来又取过也照样显示这次的，不然变得比取得快时永远不更新；但晚到的旧结果不能盖掉新的
+      const late = () => now.current !== mine || turn < mine.shown
+      try {
+        const value = await load()
+        if (late()) return
+        mine.shown = turn
+        setShown({ key, value, error: null })
+      } catch (e) {
+        if (late()) return
+        mine.shown = turn
+        setShown((was) => ({ key, value: gone(e) || was.key !== key ? null : was.value, error: api.reason(e) }))
+        if (!over && !gone(e)) retrying = window.setTimeout(() => void get(), RETRY)
+      }
+    }
+    void get()
+    return () => {
+      over = true
+      clearTimeout(retrying)
+    }
+    // load 每次渲染都是新的，取哪一个由 key 说了算
+  }, [key, changes])
+  return shown.key === key ? shown : { value: null, error: null }
+}
+
+const gone = (e: unknown) => e instanceof ApiError && e.status === 404
 
 /** 正在做时又来了几次，做完后只再做一次。 */
 function latest(work: () => Promise<void>): () => Promise<void> {

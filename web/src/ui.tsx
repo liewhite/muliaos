@@ -33,14 +33,14 @@ export function Spinner() {
   return <span role="status" aria-label="进行中" className="inline-block size-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent opacity-70" />
 }
 
-export function Link({ to, className, children }: { to: Route; className: string; children: ReactNode }) {
+export function Link({ to, className, current = false, children }: { to: Route; className: string; current?: boolean; children: ReactNode }) {
   const follow = (e: React.MouseEvent) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
     e.preventDefault()
     go(to)
   }
   return (
-    <a href={url(to)} onClick={follow} className={className}>
+    <a href={url(to)} onClick={follow} aria-current={current ? 'page' : undefined} className={className}>
       {children}
     </a>
   )
@@ -54,6 +54,49 @@ export function Avatar({ name }: { name: string }) {
   )
 }
 
+export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      <span className="font-medium">{label}</span>
+      {children}
+      {hint !== undefined && <span className="text-xs text-muted">{hint}</span>}
+    </label>
+  )
+}
+
+export function Select<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (value: T) => void }) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value as T)} className="input input--primary w-full">
+      {options.map(([value, label]) => (
+        <option key={value} value={value}>
+          {label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+/** 左边列表、右边内容；窄屏只显示一个。`open`：右边开着东西。 */
+export function Panes({ label, list, open, children }: { label: string; list: ReactNode; open: boolean; children: ReactNode }) {
+  return (
+    <div className="flex min-h-0 flex-1">
+      <nav aria-label={label} className={`w-full flex-col md:flex md:w-80 md:shrink-0 md:border-r md:border-separator ${open ? 'hidden' : 'flex'}`}>
+        {list}
+      </nav>
+      <main className={`min-w-0 flex-1 ${open ? '' : 'hidden md:block'}`}>{children}</main>
+    </div>
+  )
+}
+
+export function Nothing({ children }: { children: ReactNode }) {
+  return <div className="flex h-full items-center justify-center gap-2 p-4 text-sm text-muted">{children}</div>
+}
+
+/** 还没取到，或取不到。 */
+export function Missing({ error }: { error: string | null }) {
+  return <Nothing>{error ?? <Spinner />}</Nothing>
+}
+
 const DAY = 86_400_000
 
 export function time(at: number): string {
@@ -64,7 +107,7 @@ export function time(at: number): string {
 }
 
 /** 写消息。发成功了才清空。`children`：按钮左边放什么。 */
-export function Composer({ submit, disabled = false, children }: { submit: (text: string) => Promise<unknown>; disabled?: boolean; children?: ReactNode }) {
+export function Composer({ submit, hint = '发消息…', children }: { submit: (text: string) => Promise<unknown>; hint?: string; children?: ReactNode }) {
   const [text, setText] = useState('')
   const { busy, error, run } = useAction()
   const area = useRef<HTMLTextAreaElement>(null)
@@ -84,7 +127,7 @@ export function Composer({ submit, disabled = false, children }: { submit: (text
 
   const send = (e?: FormEvent) => {
     e?.preventDefault()
-    if (disabled || text.trim() === '') return
+    if (text.trim() === '') return
     void run(async () => {
       await submit(text)
       setText('')
@@ -109,12 +152,12 @@ export function Composer({ submit, disabled = false, children }: { submit: (text
         onChange={(e) => setText(e.target.value)}
         onKeyDown={key}
         aria-label="消息"
-        placeholder="发消息…"
+        placeholder={hint}
         className="textarea textarea--primary w-full resize-none"
       />
       <div className="flex items-center justify-end gap-2">
         {children}
-        <button type="submit" disabled={busy || disabled || text.trim() === ''} className="button button--primary button--sm">
+        <button type="submit" disabled={busy || text.trim() === ''} className="button button--primary button--sm">
           发送
         </button>
       </div>

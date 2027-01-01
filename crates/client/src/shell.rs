@@ -1,13 +1,13 @@
 //! 跑一条命令：自成进程组，到时、被取消或客户端退出时整组结束。
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{PipeWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use muliao_protocol::{Done, Effect, Failure, Outcome, Secrets, Shell, ShellDone, ShellEnd};
+use muliao_protocol::{Done, Effect, Failure, Outcome, Secrets, Shell, ShellDone, ShellEnd, Streams};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
@@ -36,6 +36,14 @@ pub enum Stop {
 enum Cause {
     Stop(Stop),
     Timeout,
+    /// 完整的输出写不进文件了，再跑下去就丢了
+    Unlogged,
+}
+
+/// 一段输出。
+enum Chunk {
+    Output(Vec<u8>),
+    Errors(Vec<u8>),
 }
 
 /// 跑到哪一步了。
@@ -54,7 +62,10 @@ enum Phase {
     },
 }
 
-/// `show` 收到打过码的输出。
+/// 标准错误的文件到这么大就轮换，留一份旧的。
+const ERRORS: u64 = 1 << 20;
+
+/// `show` 收到打过码的输出；两路分开收的，只有标准输出。
 pub async fn run(
     op: &Shell,
     cwd: &Path,
@@ -63,12 +74,21 @@ pub async fn run(
     mut stop: watch::Receiver<Option<Stop>>,
     show: impl Fn(&[u8]),
 ) -> Outcome {
-    let started = open_log(op, cwd, home).and_then(|log| Ok((log, spawn(op, cwd, secrets)?)));
-    let (log, (mut child, mut chunks)) = match started {
+    let limit = op.output_limit.get();
+    let started = open(&op.streams, cwd, home, secrets, limit).and_then(|sinks| Ok((sinks, spawn(op, cwd, secrets)?)));
+    let ((mut sink, mut errors), (mut child, mut chunks)) = match started {
         Ok(started) => started,
         Err(e) => return Outcome::Failed(Failure { effect: Effect::Nothing, message: format!("{e:#}") }),
     };
-    let mut sink = Sink { masker: Masker::new(secrets), capture: Capture::new(op.output_limit.get()), log, show };
+    // 返回 false：标准输出写不进文件
+    let mut push = |chunk| match chunk {
+        Chunk::Output(bytes) => sink.push(&bytes, &show).is_ok(),
+        Chunk::Errors(bytes) => {
+            // 丢几行标准错误不要紧
+            let _ = errors.as_mut().unwrap_or(&mut sink).push(&bytes, |_| ());
+            true
+        }
+    };
     let group = child.id().expect("a child that has not been waited for has an id");
     let deadline = op.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let stopping = |cause| {
@@ -87,13 +107,16 @@ pub async fn run(
     let (cause, status) = loop {
         let next = match phase {
             Phase::Running => tokio::select! {
-                bytes = output(&mut chunks) => { sink.push(&bytes); Ok(Phase::Running) }
+                chunk = output(&mut chunks) => match push(chunk) {
+                    true => Ok(Phase::Running),
+                    false => Ok(stopping(Cause::Unlogged)),
+                },
                 status = child.wait() => draining(None, status),
                 why = stopped(&mut stop) => Ok(stopping(Cause::Stop(why))),
                 () = at(deadline) => Ok(stopping(Cause::Timeout)),
             },
             Phase::Stopping { cause, kill_at } => tokio::select! {
-                bytes = output(&mut chunks) => { sink.push(&bytes); Ok(Phase::Stopping { cause, kill_at }) }
+                chunk = output(&mut chunks) => { push(chunk); Ok(Phase::Stopping { cause, kill_at }) }
                 status = child.wait() => draining(Some(cause), status),
                 () = at(kill_at) => {
                     signal(group, Signal::Kill);
@@ -102,7 +125,10 @@ pub async fn run(
             },
             Phase::Draining { cause, status, until } => tokio::select! {
                 chunk = chunks.recv() => match chunk {
-                    Some(bytes) => { sink.push(&bytes); Ok(Phase::Draining { cause, status, until }) }
+                    Some(chunk) => {
+                        let cause = if push(chunk) { cause } else { cause.or(Some(Cause::Unlogged)) };
+                        Ok(Phase::Draining { cause, status, until })
+                    }
                     None => break (cause, status),
                 },
                 () = sleep_until(until) => break (cause, status),
@@ -116,20 +142,26 @@ pub async fn run(
             }
         };
     };
-    let output = sink.finish();
+    let (output, logged) = sink.finish(&show);
+    let errors = errors.map(|errors| errors.finish(|_| ()).0);
+    let cause = cause.or((!logged).then_some(Cause::Unlogged));
     let end = match cause {
+        Some(Cause::Unlogged) => {
+            let message = "the command was ended, because its output could not be written to the log".into();
+            return Outcome::Failed(Failure { effect: Effect::Unknown, message });
+        }
         Some(Cause::Stop(Stop::Shutdown)) => return Outcome::Interrupted,
         Some(Cause::Stop(Stop::Canceled)) => ShellEnd::Canceled,
         Some(Cause::Timeout) => ShellEnd::TimedOut,
         None => end_of(status),
     };
-    Outcome::Done(Done::Shell(ShellDone { end, output }))
+    Outcome::Done(Done::Shell(ShellDone { end, output, errors }))
 }
 
 /// 下一段输出；都关了就一直等，由别的事件往下走。
-async fn output(chunks: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+async fn output(chunks: &mut mpsc::Receiver<Chunk>) -> Chunk {
     match chunks.recv().await {
-        Some(bytes) => bytes,
+        Some(chunk) => chunk,
         None => std::future::pending().await,
     }
 }
@@ -150,62 +182,112 @@ async fn at(time: Option<Instant>) {
     }
 }
 
-fn open_log(op: &Shell, cwd: &Path, home: &Path) -> Result<Option<File>> {
-    let Some(path) = op.log.as_deref().map(|log| resolve(cwd, home, log)) else { return Ok(None) };
-    fs::create_dir_all(path.parent().context("the log has no parent directory")?)?;
-    let log = File::options().create(true).append(true).open(&path);
-    Ok(Some(log.with_context(|| format!("open log {}", path.display()))?))
+/// 收标准输出的，和单独收标准错误的。
+fn open(streams: &Streams, cwd: &Path, home: &Path, secrets: &Secrets, limit: usize) -> Result<(Sink, Option<Sink>)> {
+    let file = |path: &str, most: Option<u64>| -> Result<File> {
+        let path = resolve(cwd, home, path);
+        fs::create_dir_all(path.parent().context("the log has no parent directory")?)?;
+        if most.is_some_and(|most| fs::metadata(&path).is_ok_and(|m| m.len() > most)) {
+            fs::rename(&path, old(&path))?;
+        }
+        let file = File::options().create(true).append(true).open(&path);
+        file.with_context(|| format!("open log {}", path.display()))
+    };
+    let sink = |log| Sink { masker: Masker::new(secrets), capture: Capture::new(limit), log };
+    Ok(match streams {
+        Streams::Merged => (sink(Log::None), None),
+        Streams::Apart => (sink(Log::None), Some(sink(Log::None))),
+        Streams::Logged { output, errors } => {
+            let (output, errors_file) = (file(output, None)?, file(errors, Some(ERRORS))?);
+            let size = errors_file.metadata()?.len();
+            let errors = Log::Rotated { path: resolve(cwd, home, errors), file: errors_file, size };
+            (sink(Log::Whole(output)), Some(sink(errors)))
+        }
+    })
 }
 
-struct Sink<F> {
-    masker: Masker,
-    capture: Capture,
-    log: Option<File>,
-    show: F,
+/// 轮换下来的那一份。
+fn old(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    name.into()
 }
 
-impl<F: Fn(&[u8])> Sink<F> {
-    fn push(&mut self, raw: &[u8]) {
-        let bytes = self.masker.push(raw);
-        self.emit(&bytes);
-    }
+/// 输出另写到哪里。
+enum Log {
+    None,
+    Whole(File),
+    Rotated { path: PathBuf, file: File, size: u64 },
+}
 
-    fn emit(&mut self, bytes: &[u8]) {
-        self.capture.push(bytes);
-        (self.show)(bytes);
-        if let Some(Err(e)) = self.log.as_mut().map(|f| f.write_all(bytes)) {
-            self.log = None;
-            self.emit(format!("\n[muliao] the log is incomplete from here: {e}\n").as_bytes());
+impl Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Whole(file) => file.write_all(bytes),
+            Self::Rotated { path, file, size } => {
+                if *size > ERRORS {
+                    fs::rename(&*path, old(path))?;
+                    (*file, *size) = (File::options().create(true).append(true).open(&*path)?, 0);
+                }
+                *size += bytes.len() as u64;
+                file.write_all(bytes)
+            }
         }
     }
+}
 
-    fn finish(mut self) -> muliao_protocol::Output {
+/// 一路输出：打码，再分给结局、文件和展示。
+struct Sink {
+    masker: Masker,
+    capture: Capture,
+    log: Log,
+}
+
+impl Sink {
+    /// 返回错误：没写进文件，别处照样收到了。
+    fn push(&mut self, raw: &[u8], show: impl Fn(&[u8])) -> std::io::Result<()> {
+        let bytes = self.masker.push(raw);
+        self.emit(&bytes, show)
+    }
+
+    fn emit(&mut self, bytes: &[u8], show: impl Fn(&[u8])) -> std::io::Result<()> {
+        self.capture.push(bytes);
+        show(bytes);
+        self.log.write(bytes)
+    }
+
+    /// 收到的，和留着的最后一点写进文件没有。
+    fn finish(mut self, show: impl Fn(&[u8])) -> (muliao_protocol::Output, bool) {
         let rest = self.masker.finish();
-        self.emit(&rest);
-        self.capture.finish()
+        let logged = self.emit(&rest, show).is_ok();
+        (self.capture.finish(), logged)
     }
 }
 
-fn spawn(op: &Shell, cwd: &Path, secrets: &Secrets) -> Result<(tokio::process::Child, mpsc::Receiver<Vec<u8>>)> {
-    // 两路输出写同一根管道，先后才对得上
-    let (mut reader, writer) = std::io::pipe()?;
+fn spawn(op: &Shell, cwd: &Path, secrets: &Secrets) -> Result<(tokio::process::Child, mpsc::Receiver<Chunk>)> {
     let (tx, rx) = mpsc::channel(16);
     // 专用线程：读管道是阻塞的。一直读到没人再写：不收了也要读掉，否则留在后台的进程再输出就会被 SIGPIPE 杀掉。
     // 先于命令起好：命令起来之后就不该再有「没跑起来」
-    std::thread::Builder::new().name("command-output".into()).spawn(move || {
-        let mut buf = vec![0; 32 << 10];
-        while let Ok(n @ 1..) = reader.read(&mut buf) {
-            let _ = tx.blocking_send(buf[..n].to_vec());
-        }
-    })?;
+    let pipe = |chunk: fn(Vec<u8>) -> Chunk| -> Result<PipeWriter> {
+        let (mut reader, writer) = std::io::pipe()?;
+        let tx = tx.clone();
+        std::thread::Builder::new().name("command-output".into()).spawn(move || {
+            let mut buf = vec![0; 32 << 10];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let _ = tx.blocking_send(chunk(buf[..n].to_vec()));
+            }
+        })?;
+        Ok(writer)
+    };
+    let stdout = pipe(Chunk::Output)?;
+    let stderr = match op.streams {
+        // 写同一根管道，先后才对得上
+        Streams::Merged => stdout.try_clone()?,
+        Streams::Apart | Streams::Logged { .. } => pipe(Chunk::Errors)?,
+    };
     let mut command = shell_command(&op.command);
-    command
-        .current_dir(cwd)
-        .envs(&secrets.0)
-        .env(WORKSPACE, cwd)
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
+    command.current_dir(cwd).envs(&secrets.0).env(WORKSPACE, cwd).stdin(Stdio::null()).stdout(stdout).stderr(stderr);
     // command 还拿着管道的写端，随返回放掉，不然永远读不到头
     Ok((command.spawn().context("start the command")?, rx))
 }
@@ -257,14 +339,13 @@ mod tests {
             command: command.into(),
             timeout_ms,
             output_limit: 1000.try_into().unwrap(),
-            log: Some("jobs/1.log".into()),
+            streams: Streams::Merged,
         };
         let secrets = secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let secrets = Secrets(secrets);
         let (_stop, rx) = watch::channel(None);
         match run(&op, dir.path(), dir.path(), &secrets, rx, |_| ()).await {
-            Outcome::Done(Done::Shell(ShellDone { end, output })) => {
-                assert_eq!(fs::read(dir.path().join("jobs/1.log")).unwrap(), output.head.0);
+            Outcome::Done(Done::Shell(ShellDone { end, output, errors: None })) => {
                 (end, String::from_utf8(output.head.0).unwrap())
             }
             other => panic!("{other:?}"),
@@ -277,6 +358,33 @@ mod tests {
         assert_eq!(end, ShellEnd::Exited { code: 3 });
         assert_eq!(out, "1\n2\n[secret:TOKEN]\n");
         assert_eq!(sh("kill -9 $$", None, &[]).await.0, ShellEnd::Signaled { signal: 9 });
+    }
+
+    #[tokio::test]
+    async fn separate_streams_are_both_masked_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = Shell {
+            command: "echo out $TOKEN; echo err $TOKEN >&2; printf %s $TOKEN".into(),
+            timeout_ms: None,
+            output_limit: 1000.try_into().unwrap(),
+            streams: Streams::Logged { output: "logs/1.log".into(), errors: "logs/e.log".into() },
+        };
+        let secrets = Secrets([("TOKEN".to_string(), "hunter2".to_string())].into_iter().collect());
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        fs::write(dir.path().join("logs/e.log"), vec![b'x'; ERRORS as usize + 1]).unwrap();
+        let (_stop, rx) = watch::channel(None);
+        let shown = std::sync::Mutex::new(Vec::new());
+        let show = |bytes: &[u8]| shown.lock().unwrap().extend_from_slice(bytes);
+        let done = run(&op, dir.path(), dir.path(), &secrets, rx, show).await;
+        let Outcome::Done(Done::Shell(ShellDone { output, errors: Some(errors), .. })) = done else {
+            panic!("{done:?}")
+        };
+        let read = |name: &str| fs::read_to_string(dir.path().join("logs").join(name)).unwrap();
+        assert_eq!(read("1.log"), "out [secret:TOKEN]\n[secret:TOKEN]");
+        assert_eq!(read("e.log"), "err [secret:TOKEN]\n");
+        assert_eq!(read("e.log.1").len(), ERRORS as usize + 1);
+        assert_eq!((output.head.0, errors.head.0), (read("1.log").into_bytes(), read("e.log").into_bytes()));
+        assert_eq!(shown.into_inner().unwrap(), read("1.log").into_bytes());
     }
 
     #[tokio::test]

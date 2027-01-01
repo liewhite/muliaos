@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use muliao_protocol::{Limit, Shell};
+use muliao_protocol::{Limit, Shell, Streams};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -52,6 +52,6 @@ pub fn run_shell(vault: Vault) -> Tool {
 pub fn plan(workspace: &Workspace, command: String, timeout: NonZeroU64, secrets: BTreeMap<String, SecretRef>) -> Plan {
     let output_limit = Limit::try_from(OUTPUT).expect("well below the protocol limit");
     let timeout_ms = Some(timeout.get().saturating_mul(1000));
-    let shell = Shell { command, timeout_ms, output_limit, log: None };
+    let shell = Shell { command, timeout_ms, output_limit, streams: Streams::Merged };
     Plan::Act(Action::Shell(workspace.request(shell, secrets)))
 }

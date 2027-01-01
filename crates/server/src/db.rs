@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -19,9 +19,37 @@ pub struct Schema {
     pub steps: &'static [&'static str],
 }
 
+/// 事务提交之后要做的：叫醒谁。应当很快。漏了不会错，只会晚：要做什么都已经在库里。
+#[must_use = "return it from `Db::write_after`"]
+#[derive(Default)]
+pub struct After(Vec<Box<dyn FnOnce() + Send>>);
+
+impl After {
+    pub fn new(work: impl FnOnce() + Send + 'static) -> Self {
+        Self(vec![Box::new(work)])
+    }
+
+    pub fn and(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
+    fn run(self) {
+        self.0.into_iter().for_each(|work| work());
+    }
+}
+
+impl FromIterator<After> for After {
+    fn from_iter<I: IntoIterator<Item = After>>(all: I) -> Self {
+        all.into_iter().fold(Self::default(), Self::and)
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     writer: mpsc::Sender<Job>,
+    /// 提交过几次
+    commits: watch::Sender<u64>,
     path: Arc<PathBuf>,
     readers: Arc<Mutex<Vec<Connection>>>,
 }
@@ -64,7 +92,7 @@ impl Db {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
             }
         })?;
-        Ok(Self { writer, path: Arc::new(path.to_path_buf()), readers: Arc::default() })
+        Ok(Self { writer, commits: watch::channel(0).0, path: Arc::new(path.to_path_buf()), readers: Arc::default() })
     }
 
     /// 一个写事务：返回 `Ok` 就提交，`Err` 或 panic 就回滚。先查再改的，查和改放在同一个闭包里。
@@ -83,6 +111,7 @@ impl Db {
         committed: impl FnOnce(&T) + Send + 'static,
     ) -> Result<T> {
         let (reply, result) = oneshot::channel();
+        let commits = self.commits.clone();
         let job: Job = Box::new(move |conn| {
             let done = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -92,11 +121,33 @@ impl Db {
             })();
             if let Ok(value) = &done {
                 committed(value);
+                commits.send_modify(|n| *n += 1);
             }
             let _ = reply.send(done);
         });
         self.writer.send(job).map_err(|_| anyhow!("the database writer is gone"))?;
         result.await.context("the transaction panicked")?
+    }
+
+    /// 写事务，提交后接着做它交回来的 [`After`]，保证同 [`Self::write_then`]。
+    pub async fn write_after<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction) -> Result<(T, After)> + Send + 'static,
+    ) -> Result<T> {
+        let after = Arc::new(Mutex::new(After::default()));
+        let keep = after.clone();
+        let work = move |tx: &Transaction| {
+            let (value, after) = work(tx)?;
+            *keep.lock().expect("only this thread holds it") = after;
+            Ok(value)
+        };
+        let committed = move |_: &T| std::mem::take(&mut *after.lock().expect("only this thread holds it")).run();
+        self.write_then(work, committed).await
+    }
+
+    /// 每次提交都会变，给要跟着刷新的。
+    pub fn commits(&self) -> watch::Receiver<u64> {
+        self.commits.subscribe()
     }
 
     /// 只读；闭包里的全部查询看到同一个快照。

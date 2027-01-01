@@ -1,6 +1,7 @@
 //! muliao 服务端。设计见 docs/rewrite.md。
 
 pub mod agents;
+pub mod board;
 pub mod db;
 pub mod execution;
 pub mod library;
@@ -10,6 +11,7 @@ pub mod roster;
 pub mod sessions;
 mod text;
 pub mod tools;
+pub mod triggers;
 pub mod vault;
 pub mod web;
 mod workspace;
@@ -19,6 +21,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 
 /// 配置文件（TOML）。
@@ -34,6 +37,27 @@ pub struct Config {
     pub web: web::Settings,
     #[serde(default)]
     pub sessions: sessions::Settings,
+    /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
+    #[serde(default)]
+    pub timezone: Timezone,
+}
+
+/// 配置里写的时区，读配置时就认出来。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Timezone(pub TimeZone);
+
+impl TryFrom<String> for Timezone {
+    type Error = String;
+    fn try_from(name: String) -> Result<Self, String> {
+        TimeZone::get(&name).map(Self).map_err(|_| format!("there is no time zone {name}"))
+    }
+}
+
+impl Default for Timezone {
+    fn default() -> Self {
+        Self(TimeZone::system())
+    }
 }
 
 impl Config {
@@ -76,13 +100,63 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 6] =
-    [execution::SCHEMA, agents::SCHEMA, library::SCHEMA, vault::SCHEMA, sessions::SCHEMA, web::SCHEMA];
+const SCHEMAS: [db::Schema; 8] = [
+    execution::SCHEMA,
+    agents::SCHEMA,
+    library::SCHEMA,
+    vault::SCHEMA,
+    sessions::SCHEMA,
+    board::SCHEMA,
+    triggers::SCHEMA,
+    web::SCHEMA,
+];
 
-/// 平台自带的全部工具，和照着它们建 agent 的 [`roster::Roster`]。
-pub fn tools(db: &db::Db, vault: &vault::Vault, models: models::Models) -> (roster::Roster, Vec<tools::Tool>) {
-    let tools = workspace::tools(vault).into_iter().chain(library::tools::all(db, vault));
-    roster::with_tools(tools.collect(), models)
+/// 装配好的各领域。[`Self::start`] 之前什么都不会自己动。
+pub struct Platform {
+    pub sessions: sessions::Sessions,
+    pub board: board::Board,
+    pub triggers: triggers::Triggers,
+    pub roster: roster::Roster,
+    models: models::Models,
+    tools: Vec<tools::Tool>,
+}
+
+impl Platform {
+    /// 要在 tokio 里调用。
+    pub fn new(
+        db: &db::Db,
+        vault: &vault::Vault,
+        models: models::Settings,
+        settings: sessions::Settings,
+        Timezone(timezone): Timezone,
+    ) -> Result<Self> {
+        // cron 的库按名字认时区
+        ensure!(timezone.iana_name().is_some(), "this machine's time zone has no name; set `timezone` in the config");
+        let models = models::Models::new(models)?;
+        let sessions = sessions::Sessions::new(db.clone(), settings, timezone.clone());
+        let board = board::Board::new(db.clone(), sessions.clone(), timezone.clone());
+        let triggers = triggers::Triggers::new(db.clone(), sessions.clone(), vault.clone(), timezone);
+        let tools = workspace::tools(vault)
+            .into_iter()
+            .chain(library::tools::all(db, vault))
+            .chain(board::tools::all(&board))
+            .chain(triggers::tools::all(&triggers));
+        let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
+        Ok(Self { sessions, board, triggers, roster, models, tools })
+    }
+
+    /// 开始干活，接着做上次没做完的。只能一次。
+    pub async fn start(&mut self, execution: &execution::Execution) -> Result<()> {
+        // 会话一跑起来就可能用到触发器的工具，所以触发器先开始
+        self.triggers.start(execution.clone())?;
+        let engine = sessions::Engine {
+            execution: execution.clone(),
+            models: self.models.clone(),
+            tools: std::mem::take(&mut self.tools),
+            watchers: vec![Box::new(self.board.clone())],
+        };
+        self.sessions.start(engine).await
+    }
 }
 
 /// 占着一份数据：一份数据只许一个服务端。丢弃或进程退出时释放。

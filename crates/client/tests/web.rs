@@ -104,7 +104,7 @@ fn nothing_is_given_away_without_a_login() {
     let w = World::new(|_, _| Answer::Say("好"));
     let id = w.open("秘密");
     let stranger = Page { w: &w, http: Http::new(), cookie: "muliao_login=guess".into() };
-    let paths = ["overview", "events", &format!("events?session={id}")];
+    let paths = ["overview", "events", "issues", "issues/1", "triggers", &format!("events?session={id}")];
     for path in paths {
         assert_eq!(stranger.status(Method::GET, path, None), 401, "{path}");
     }
@@ -235,4 +235,71 @@ fn other_sites_cannot_act_for_the_user() {
     let huge = page.ask(Method::POST, "sessions", Some(json!({ "agent": "", "text": "x".repeat(2 << 20) })));
     assert_eq!(huge.status(), 413);
     assert!(w.server.block(huge.json::<Value>()).unwrap()["error"].as_str().unwrap().contains("1 MB"));
+}
+
+/// 页面上管看板：建、看、审核、删除，别处的变化推得到。
+#[test]
+fn the_board_is_run_from_the_page() {
+    let w = World::new(|n, _| match n {
+        0 => Answer::Call(vec![(
+            "issue_update",
+            json!({ "issue": 1, "status": "in_review", "assignee": "user", "message": "请审" }),
+        )]),
+        _ => Answer::Say("好"),
+    });
+    let page = Page::login(&w);
+    let agent = w.agent.to_string();
+    let new = |title: &str, upstream: Value| {
+        json!({ "title": title, "description": "细节", "status": "in_progress", "priority": "high", "owner": agent,
+                "assignee": { "kind": "agent", "id": agent }, "upstream": upstream })
+    };
+    let mut feed = page.watch("");
+    feed.until(|e| e["kind"] == "overview");
+    let created = page.ask(Method::POST, "issues", Some(new("做事", json!([]))));
+    assert_eq!(w.server.block(created.json::<Value>()).unwrap(), json!({ "id": 1 }));
+    feed.until(|e| e["kind"] == "overview");
+    assert_eq!(page.status(Method::POST, "issues", Some(new("下一步", json!([1])))), 200);
+    until("it is handed over", || page.get("issues/1")["issue"]["standing"] == "with_user");
+
+    let act = |id: i64, action: Value| page.status(Method::POST, &format!("issues/{id}"), Some(action));
+    let detail = page.get("issues/1");
+    assert_eq!(detail["downstream"], json!([{ "id": 2, "status": "in_progress" }]));
+    let handed = detail["events"].as_array().unwrap().iter().find(|e| e["said"] == true).unwrap();
+    assert_eq!((&handed["body"], &handed["who"]), (&json!("请审"), &json!("工人")));
+    assert_eq!(handed["session"], detail["workers"][0]["session"]);
+    assert_eq!(act(1, json!({ "kind": "send_back", "reason": " " })), 400);
+    assert_eq!(act(1, json!({ "kind": "edit", "title": "改了", "assignee": { "kind": "nobody" } })), 204);
+    assert_eq!(page.get("issues/1")["issue"]["assignee"], Value::Null);
+    assert_eq!(act(1, json!({ "kind": "approve" })), 400, "it is not with the user any more");
+    assert_eq!(act(1, json!({ "kind": "comment", "text": "算了" })), 204);
+    w.rest(detail["workers"][0]["session"].as_str().unwrap().parse().unwrap());
+    assert_eq!(act(1, json!({ "kind": "delete" })), 204);
+    assert_eq!(page.status(Method::GET, "issues/1", None), 404);
+    assert_eq!(act(2, json!({ "kind": "stop", "status": "cancelled", "message": null })), 204);
+    let all = page.get("issues");
+    assert_eq!((all["issues"].as_array().unwrap().len(), &all["issues"][0]["standing"]), (1, &json!("closed")));
+}
+
+#[test]
+fn triggers_are_run_from_the_page() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let new = |cron: &str| {
+        json!({ "name": "早报", "agent": w.agent.to_string(), "prompt": "写早报", "enabled": true,
+                "how": { "kind": "schedule", "cron": cron, "check": null } })
+    };
+    assert_eq!(page.status(Method::POST, "triggers", Some(new("0 9 * *"))), 400);
+    assert_eq!(page.status(Method::POST, "triggers", Some(new("0 9 * * *"))), 200);
+    let one = || page.get("triggers")[0].clone();
+    assert!(one()["phase"]["next"].is_i64() && one()["agent"]["name"] == "工人");
+    let path = format!("triggers/{}", one()["id"].as_str().unwrap());
+    let ran = page.ask(Method::POST, &path, Some(json!({ "kind": "run" })));
+    let ran: Value = w.server.block(ran.json()).unwrap();
+    assert_eq!(ran["session"], one()["last_session"]);
+    w.rest(ran["session"].as_str().unwrap().parse().unwrap());
+    assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "edit", "enabled": false }))), 200);
+    assert_eq!(one()["phase"], json!({ "kind": "off" }));
+    assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "delete" }))), 200);
+    assert_eq!(page.get("triggers"), json!([]));
+    assert_eq!(page.status(Method::POST, &path, Some(json!({ "kind": "run" }))), 400);
 }

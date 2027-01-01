@@ -80,7 +80,7 @@ impl Fake {
 const LOST: Settled<ShellDone> = Settled::Unknown(WhyUnknown::Lost);
 
 fn ran() -> ShellDone {
-    ShellDone { end: ShellEnd::Exited { code: 0 }, output: Output::default() }
+    ShellDone { end: ShellEnd::Exited { code: 0 }, output: Output::default(), errors: None }
 }
 
 /// 这里提交的都是命令。

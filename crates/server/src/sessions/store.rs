@@ -133,7 +133,11 @@ pub fn situation(tx: &Transaction, id: SessionId) -> Result<Situation> {
 
 // ---- 消息 ----
 
+/// 排上一条消息。之前失败了的就此翻篇：马上会开始新的一次运行。
 pub fn enqueue(tx: &Transaction, id: SessionId, mail: &Mail) -> Result<()> {
+    if let (.., State::Failed(_)) = head(tx, id)? {
+        set_state(tx, id, &State::Idle)?;
+    }
     tx.execute(
         "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, ?3)",
         (id.to_string(), serde_json::to_string(mail)?, now()),

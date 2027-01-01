@@ -609,6 +609,6 @@ fn retrying_a_failed_start_starts_over() {
     until("it fails", || state() == "failed");
     db.execute("DELETE FROM mail WHERE mail = '{}'", []).unwrap();
     w.server.block(w.server.sessions.retry(id)).unwrap();
-    until("it has run", || state() == "idle");
+    until("it has run", || state() == "idle" && !w.see(id).entries.is_empty());
     assert_eq!(kinds(&w.see(id)), ["context", "mail", "reply"]);
 }

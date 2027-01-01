@@ -2,7 +2,7 @@
 
 pub mod access;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use anyhow::{Result, anyhow};
@@ -16,7 +16,8 @@ use crate::models::ModelRef;
 use crate::refuse;
 use access::{Permissions, Rules};
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "agents", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "agents", steps: &[include_str!("schema.sql"), include_str!("departed.sql")] };
 
 /// 一个 agent 不变的编号，改名也不变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -223,8 +224,16 @@ pub fn set_archived(tx: &Transaction, id: AgentId, archived: bool) -> Result<()>
     Ok(())
 }
 
-/// 只删这一行；别的领域里它的东西由调用方先处理。
+/// 全部的名字，包括已经删除的：别处的记录里还提到它们。
+pub fn names(tx: &Transaction) -> Result<HashMap<AgentId, String>> {
+    let mut stmt = tx.prepare("SELECT id, name FROM agent UNION ALL SELECT id, name || '（已删除）' FROM departed")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    rows.map(|row| row.map_err(Into::into).and_then(|(id, name)| Ok((id.parse()?, name)))).collect()
+}
+
+/// 只删这一行，记下它叫过什么；别的领域里它的东西由调用方先处理。
 pub fn remove(tx: &Transaction, id: AgentId) -> Result<()> {
+    tx.execute("INSERT INTO departed (id, name) SELECT id, name FROM agent WHERE id = ?1", [id.to_string()])?;
     tx.execute("DELETE FROM agent WHERE id = ?1", [id.to_string()])?;
     Ok(())
 }
