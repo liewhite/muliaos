@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import * as api from './api/client'
 import type { Agent, Say } from './api/types'
+import { ModelPicker } from './model-picker'
 import { go } from './route'
 import { Avatar, Composer, Link } from './ui'
 
@@ -8,10 +9,11 @@ const LAST = 'muliao.agent'
 
 export function New({ agents }: { agents: Agent[] }) {
   const [chosen, choose] = useState(() => localStorage.getItem(LAST))
+  const [model, setModel] = useState('')
   const agent = agents.find((a) => a.id === chosen) ?? agents[0]
   const start = async (say: Say) => {
     if (agent === undefined) return
-    const { id } = await api.create({ agent: agent.id, ...say })
+    const { id } = await api.create({ agent: agent.id, ...say, ...(model !== '' && { model }) })
     localStorage.setItem(LAST, agent.id)
     go({ page: 'session', id }, 'replace')
   }
@@ -46,6 +48,7 @@ export function New({ agents }: { agents: Agent[] }) {
                 </button>
               ))}
             </div>
+            <ModelPicker value={model} onChange={setModel} unset="用这个 agent 的模型" />
             <Composer submit={start} />
           </>
         )}

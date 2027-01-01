@@ -12,6 +12,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::files;
 use crate::journal::Journal;
+use crate::mcp::Servers;
 use crate::output::Live;
 use crate::shell::{self, Stop};
 
@@ -23,6 +24,7 @@ enum Held {
 pub struct Runner {
     journal: Journal,
     home: PathBuf,
+    servers: Servers,
     calls: Mutex<HashMap<CallId, Held>>,
     /// 有了新结局
     finished: Notify,
@@ -31,7 +33,7 @@ pub struct Runner {
 impl Runner {
     pub fn new(journal: Journal, left: Vec<(CallId, Outcome)>, home: PathBuf) -> Arc<Self> {
         let calls = left.into_iter().map(|(id, outcome)| (id, Held::Finished(outcome))).collect();
-        Arc::new(Self { journal, home, calls: Mutex::new(calls), finished: Notify::new() })
+        Arc::new(Self { journal, home, servers: Servers::new(), calls: Mutex::new(calls), finished: Notify::new() })
     }
 
     fn calls(&self) -> MutexGuard<'_, HashMap<CallId, Held>> {
@@ -116,10 +118,7 @@ impl Runner {
         match operation {
             Operation::Shell(op) => {
                 let show = |bytes: &[u8]| lock(&live).push(bytes);
-                match shell::run(&op, &cwd, &home, &secrets, stop, show).await {
-                    Outcome::Failed(failure) => failed(failure),
-                    other @ (Outcome::Done(_) | Outcome::Interrupted) => other,
-                }
+                bounded(shell::run(&op, &cwd, &home, &secrets, stop, show).await)
             }
             Operation::ReadFile(op) => match blocking(move || files::read(&cwd, &home, &op)).await {
                 Ok(chunk) => Outcome::Done(Done::ReadFile(chunk)),
@@ -129,6 +128,8 @@ impl Runner {
                 Ok(()) => Outcome::Done(Done::WriteFiles),
                 Err(failure) => failed(failure),
             },
+            Operation::McpList(op) => bounded(self.servers.list(op, cwd, secrets, stop).await),
+            Operation::McpCall(op) => bounded(self.servers.call(op, cwd, secrets, stop).await),
         }
     }
 
@@ -204,7 +205,7 @@ impl Runner {
                 running.inspect(|stop| request(stop, Stop::Shutdown)).count()
             };
             if running == 0 {
-                return;
+                return self.servers.close().await;
             }
             self.finished.notified().await;
         }
@@ -225,6 +226,13 @@ fn lock(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
 
 fn nothing_done(e: anyhow::Error) -> Failure {
     Failure { effect: Effect::Nothing, message: format!("{e:#}") }
+}
+
+fn bounded(outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Failed(failure) => failed(failure),
+        other @ (Outcome::Done(_) | Outcome::Interrupted) => other,
+    }
 }
 
 /// 说明文字也要有界，结局才一定发得出去。

@@ -132,6 +132,8 @@ pub enum WhyUnknown {
     Mismatched,
     /// 已要求结束，没等它的结局
     Abandoned,
+    /// 服务端自己在做，中途重启了
+    ServerRestarted,
 }
 
 impl Settled {
@@ -309,6 +311,11 @@ impl Execution {
     pub fn abandon(&self, tx: &Transaction, id: CallId) -> Result<(Settled, Notice)> {
         let (settled, client) = store::abandon(tx, id)?;
         Ok((settled, Notice { execution: self.clone(), client }))
+    }
+
+    /// 没有要告诉谁的。
+    pub fn nothing_to_tell(&self) -> Notice {
+        Notice { execution: self.clone(), client: None }
     }
 
     /// 要求结束，结局照样等得到。已经有结局的不变。

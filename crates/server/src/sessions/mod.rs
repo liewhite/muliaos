@@ -28,6 +28,7 @@ use crate::agents::{self, AgentId};
 use crate::db::{After, Db, Schema};
 use crate::execution::Execution;
 use crate::files::{File, Files};
+use crate::mcp::Mcp;
 use crate::models::{ModelRef, Models, Part, Stop, Turn, Usage};
 use crate::refuse;
 use crate::refused::Refused;
@@ -297,7 +298,9 @@ pub struct Engine {
     pub execution: Execution,
     pub models: Models,
     pub files: Files,
+    /// 固定的，人人一样的那些
     pub tools: Vec<Tool>,
+    pub mcp: Mcp,
     pub watchers: Vec<Box<dyn Watcher>>,
 }
 

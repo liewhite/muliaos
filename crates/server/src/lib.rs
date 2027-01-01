@@ -8,6 +8,7 @@ pub mod execution;
 pub mod files;
 pub mod history;
 pub mod library;
+pub mod mcp;
 pub mod models;
 pub mod notices;
 pub mod refused;
@@ -16,10 +17,12 @@ mod search;
 pub mod sessions;
 mod text;
 pub mod tools;
+pub mod transcribe;
 pub mod triggers;
 pub mod usage;
 pub mod vault;
 pub mod web;
+pub mod web_tools;
 mod workspace;
 
 use std::fs::{self, File, TryLockError};
@@ -47,6 +50,10 @@ pub struct Config {
     pub files: files::Settings,
     /// 不给就不往设备上推，通知只在页面上看得到
     pub push: Option<notices::Settings>,
+    /// 有它才有网页搜索和抓取
+    pub web_tools: Option<web_tools::Settings>,
+    /// 有它才有语音输入
+    pub transcription: Option<transcribe::Settings>,
     /// 定时和显示时间用的时区，如 `Asia/Shanghai`；不给就用这台机器的
     #[serde(default)]
     pub timezone: Timezone,
@@ -114,7 +121,7 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 11] = [
+const SCHEMAS: [db::Schema; 12] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
@@ -126,6 +133,7 @@ const SCHEMAS: [db::Schema; 11] = [
     board::SCHEMA,
     triggers::SCHEMA,
     history::SCHEMA,
+    mcp::SCHEMA,
     web::SCHEMA,
 ];
 
@@ -138,26 +146,20 @@ pub struct Platform {
     pub history: history::History,
     pub roster: roster::Roster,
     pub files: files::Files,
+    mcp: mcp::Mcp,
     models: models::Models,
     tools: Vec<tools::Tool>,
 }
 
 impl Platform {
     /// 要在 tokio 里调用。
-    pub fn new(
-        db: &db::Db,
-        vault: &vault::Vault,
-        files: files::Files,
-        models: models::Settings,
-        settings: sessions::Settings,
-        push: Option<notices::Settings>,
-        Timezone(timezone): Timezone,
-    ) -> Result<Self> {
+    pub fn new(db: &db::Db, vault: &vault::Vault, files: files::Files, config: &Config) -> Result<Self> {
+        let Timezone(timezone) = config.timezone.clone();
         // cron 的库按名字认时区
         ensure!(timezone.iana_name().is_some(), "this machine's time zone has no name; set `timezone` in the config");
-        let models = models::Models::new(models)?;
-        let sessions = sessions::Sessions::new(db.clone(), settings, timezone.clone());
-        let notices = notices::Notices::new(db.clone(), push, models.http().clone(), |tx| {
+        let models = models::Models::new(config.models.clone())?;
+        let sessions = sessions::Sessions::new(db.clone(), config.sessions.clone(), timezone.clone());
+        let notices = notices::Notices::new(db.clone(), config.push.clone(), models.http().clone(), |tx| {
             Ok(sessions::cards(tx)?.into_iter().map(|(asked, _)| notices::Target::Session(asked.session)).collect())
         });
         let board = board::Board::new(db.clone(), sessions.clone(), notices.clone(), timezone.clone());
@@ -166,14 +168,16 @@ impl Platform {
         let history = history::History::new(db.clone(), board.clone(), calendar::Calendar(timezone.clone()));
         let tools = workspace::tools(vault)
             .into_iter()
-            .chain(sessions::tools::all(&sessions, timezone.clone()))
+            .chain(sessions::tools::all(&sessions, &models, timezone.clone()))
             .chain(library::tools::all(db, vault))
             .chain(board::tools::all(&board))
             .chain(triggers::tools::all(&triggers))
             .chain(history::tools::all(&history))
-            .chain([notices::notify_user(&notices)]);
+            .chain([notices::notify_user(&notices)])
+            .chain(config.web_tools.clone().map(web_tools::all).transpose()?.unwrap_or_default());
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
-        Ok(Self { sessions, notices, board, triggers, history, roster, files, models, tools })
+        let mcp = mcp::Mcp::new(db.clone(), vault.clone());
+        Ok(Self { sessions, notices, board, triggers, history, roster, files, mcp, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
@@ -186,6 +190,7 @@ impl Platform {
             models: self.models.clone(),
             files: self.files.clone(),
             tools: std::mem::take(&mut self.tools),
+            mcp: self.mcp.clone(),
             watchers: vec![
                 Box::new(self.board.clone()),
                 Box::new(self.notices.clone()),

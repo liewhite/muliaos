@@ -90,7 +90,11 @@ export type NewSession = { agent: string, text: string,
 /**
  * 已经传好的附件
  */
-files: Array<Attached>, };
+files: Array<Attached>, 
+/**
+ * `<服务商>:<模型名>`；不给就用 agent 的
+ */
+model?: string, };
 export type Created = { id: string, };
 export type Say = { text: string, 
 /**
@@ -342,3 +346,47 @@ export type FoundSession = { line: Line,
  * 最近一次提到的地方
  */
 excerpt: string, };
+export type Models = { 
+/**
+ * 没指定模型的 agent 用哪个
+ */
+default: string, providers: Array<ModelProvider>, };
+export type ModelProvider = { name: string, 
+/**
+ * 完整写法 `<服务商>:<模型名>`
+ */
+models: Array<string>, 
+/**
+ * 为什么查不到它的列表；这时名字写什么都收
+ */
+error: string | null, };
+export type Voice = { available: boolean, };
+export type Speech = { text: string, };
+export type McpServer = { name: string, 
+/**
+ * 没有就是平台的，按规则给谁用
+ */
+owner: Who | null, enabled: boolean, transport: McpTransport, };
+export type NewMcpServer = { name: string, 
+/**
+ * agent 编号；null 是平台的
+ */
+owner: string | null, enabled: boolean, transport: McpTransport, };
+export type McpAction = { "kind": "edit" } & McpEdit | { "kind": "delete" };
+export type McpEdit = { 
+/**
+ * agent 编号；空的是平台的
+ */
+owner?: string, enabled?: boolean, transport?: McpTransport, };
+export type McpTransport = { "kind": "stdio", command: string, args: Array<string>, env: { [key in string]: string }, } | { "kind": "http", url: string, headers: { [key in string]: string }, };
+export type McpTry = { 
+/**
+ * 以哪个 agent 的身份：用它的工作目录和它能用的 secret
+ */
+agent: string, };
+export type McpFound = { tools: Array<McpToolLine>, 
+/**
+ * 哪些工具用不了、为什么
+ */
+problems: Array<string>, };
+export type McpToolLine = { name: string, description: string, };

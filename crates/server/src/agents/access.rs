@@ -7,7 +7,7 @@ use super::AgentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// 用：调用工具，看到并读到记忆和 skill，注入 secret
+    /// 用：调用工具（含 MCP server 的），看到并读到记忆和 skill，注入 secret
     Use,
     Write,
 }
@@ -17,6 +17,7 @@ pub enum Kind {
     Skill,
     Secret,
     Memory,
+    Mcp,
 }
 
 impl Kind {
@@ -25,6 +26,7 @@ impl Kind {
             Self::Skill => "skill",
             Self::Secret => "secret",
             Self::Memory => "memory",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -133,8 +135,9 @@ impl TryFrom<String> for Rule {
             "skill" => Some(Class::Asset(Kind::Skill)),
             "secret" => Some(Class::Asset(Kind::Secret)),
             "memory" => Some(Class::Asset(Kind::Memory)),
+            "mcp" => Some(Class::Asset(Kind::Mcp)),
             "*" => None,
-            _ => return Err(format!("规则 `{text}`：种类只能是 tool、skill、secret、memory 或 *")),
+            _ => return Err(format!("规则 `{text}`：种类只能是 tool、skill、secret、memory、mcp 或 *")),
         };
         if (action, kind) == (Some(Action::Write), Some(Class::Tool)) {
             return Err(format!("规则 `{text}`：工具只能 use，没有 write"));

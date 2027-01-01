@@ -19,6 +19,10 @@ impl Wire for OpenAi {
         format!("{base}/responses")
     }
 
+    fn models_url(&self, base: &str) -> String {
+        format!("{base}/models")
+    }
+
     fn headers(&self, key: &str) -> Vec<(&'static str, String)> {
         vec![("authorization", format!("Bearer {key}"))]
     }

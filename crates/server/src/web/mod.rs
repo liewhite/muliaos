@@ -5,7 +5,10 @@ mod files;
 mod history;
 mod issues;
 mod login;
+mod mcp;
+mod models;
 mod notices;
+mod transcribe;
 mod triggers;
 mod view;
 
@@ -34,12 +37,16 @@ use crate::Platform;
 use crate::agents::{self, AgentId};
 use crate::board::Board;
 use crate::db::Db;
+use crate::execution::Execution;
 use crate::files::Files;
 use crate::history::History;
+use crate::mcp::Mcp;
+use crate::models::Models;
 use crate::notices::Notices;
 use crate::refused::Refused;
 use crate::sessions::{self, Asked, Mail, SessionError, SessionId, Sessions};
 use crate::text::title;
+use crate::transcribe::{self as speech, Transcriber};
 use crate::triggers::Triggers;
 use view::{Agent, AnswerCard, Created, Line, NewSession, Overview, Say};
 
@@ -75,6 +82,10 @@ struct Inner {
     files: Files,
     notices: Notices,
     history: History,
+    models: Models,
+    mcp: Mcp,
+    execution: Execution,
+    transcriber: Option<Transcriber>,
     logins: login::Logins,
     dir: Option<PathBuf>,
 }
@@ -89,16 +100,34 @@ const POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'
                       object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 impl Web {
-    pub fn new(db: Db, platform: &Platform, Settings { password, dir, proxies }: Settings) -> Result<Self> {
+    pub fn new(
+        db: Db,
+        platform: &Platform,
+        execution: &Execution,
+        Settings { password, dir, proxies }: Settings,
+        transcription: Option<speech::Settings>,
+    ) -> Result<Self> {
         ensure!(!password.is_empty(), "web.password must not be empty");
         if let Some(dir) = &dir {
             ensure!(dir.join("index.html").is_file(), "web.dir has no index.html: {}", dir.display());
         }
-        let Platform { sessions, board, triggers, notices, history, files, .. } = platform;
-        let (sessions, board, triggers) = (sessions.clone(), board.clone(), triggers.clone());
-        let (notices, history, files) = (notices.clone(), history.clone(), files.clone());
-        let logins = login::Logins::new(password, proxies);
-        Ok(Self(Arc::new(Inner { db, sessions, board, triggers, notices, history, files, logins, dir })))
+        let Platform { sessions, board, triggers, notices, history, files, models, mcp, .. } = platform;
+        let inner = Inner {
+            db,
+            sessions: sessions.clone(),
+            board: board.clone(),
+            triggers: triggers.clone(),
+            files: files.clone(),
+            notices: notices.clone(),
+            history: history.clone(),
+            models: models.clone(),
+            mcp: mcp.clone(),
+            execution: execution.clone(),
+            transcriber: transcription.map(Transcriber::new).transpose()?,
+            logins: login::Logins::new(password, proxies),
+            dir,
+        };
+        Ok(Self(Arc::new(inner)))
     }
 
     pub fn router(self) -> Router {
@@ -116,6 +145,9 @@ impl Web {
             .merge(triggers::routes())
             .merge(notices::routes())
             .merge(history::routes())
+            .merge(models::routes())
+            .merge(mcp::routes())
+            .merge(transcribe::routes(self.0.transcriber.as_ref().map_or(0, Transcriber::max_bytes)))
             .route("/events", get(events))
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .route("/login", post(login::login))
@@ -257,9 +289,14 @@ async fn mail(web: &Web, text: String, sent: Vec<view::Attached>) -> Result<Mail
 
 async fn create(
     State(web): State<Web>,
-    Body(NewSession { agent, text, files }): Body<NewSession>,
+    Body(NewSession { agent, text, files, model }): Body<NewSession>,
 ) -> Result<Json<Created>, ApiError> {
-    let id = web.0.sessions.create(agent_id(&agent)?, None, mail(&web, text, files).await?).await?;
+    let (agent, mail) = (agent_id(&agent)?, mail(&web, text, files).await?);
+    let model = match model {
+        Some(model) => Some(web.0.models.check(&model).await.map_err(anyhow::Error::new)?),
+        None => None,
+    };
+    let id = web.0.sessions.create(agent, model, mail).await?;
     Ok(Json(Created { id: id.to_string() }))
 }
 

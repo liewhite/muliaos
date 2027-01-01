@@ -113,6 +113,9 @@ fn nothing_is_given_away_without_a_login() {
         "history",
         "usage?days=1",
         "sessions?q=x",
+        "models",
+        "transcribe",
+        "mcp",
         &format!("events?session={id}"),
     ];
     for path in paths {
@@ -354,4 +357,92 @@ fn files_and_cards_go_through_the_page() {
     assert_eq!(page.see(id)["items"][1]["body"]["files"][0]["name"], *name);
     assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 204);
     assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 404);
+}
+
+#[test]
+fn a_session_can_use_another_model_that_exists() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let models = json!({
+        "default": "fake:model",
+        "providers": [{ "name": "fake", "models": ["fake:model", "fake:model-2"], "error": null }],
+    });
+    assert_eq!(page.get("models"), models);
+
+    let create = |model: &str| {
+        page.ask(
+            Method::POST,
+            "sessions",
+            Some(json!({ "agent": w.agent.to_string(), "text": "干活", "model": model })),
+        )
+    };
+    let refused = create("fake:modle-2");
+    assert_eq!(refused.status(), 400);
+    let refused: Value = w.server.block(refused.json()).unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("没有模型 modle-2"), "{refused}");
+
+    let created: Value = w.server.block(create("fake:model-2").json()).unwrap();
+    w.rest(created["id"].as_str().unwrap().parse().unwrap());
+    let asked = w.model.requests();
+    assert_eq!(asked.len(), 1, "the refused one never started");
+    assert_eq!(asked[0]["model"], "model-2");
+}
+
+#[test]
+fn speech_becomes_text() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    assert_eq!(page.get("transcribe"), json!({ "available": true }));
+    let say = |audio: Vec<u8>, kind: &str| {
+        let url = format!("http://{}/api/transcribe", w.server.address);
+        let request = page.http.post(url).header(COOKIE, &page.cookie).header("content-type", kind).body(audio);
+        let response = w.server.block(request.send()).unwrap();
+        (response.status().as_u16(), w.server.block(response.json::<Value>()).unwrap())
+    };
+    // 比普通消息的上限大
+    let (status, said) = say(vec![1; 1_500_000], "audio/webm;codecs=opus");
+    assert_eq!((status, said["text"].as_str().unwrap()), (200, heard(1_500_000).as_str()));
+    for (audio, kind, why) in [
+        (b"x".to_vec(), "text/plain", "不认识"),
+        (vec![], "audio/mp4", "空的"),
+        (b"BAD".to_vec(), "audio/mp4", "bad audio"),
+    ] {
+        let (status, refused) = say(audio, kind);
+        assert!(status == 400 && refused["error"].as_str().unwrap().contains(why), "{refused}");
+    }
+    assert_eq!(say(vec![1; 2_000_001], "audio/webm").0, 413);
+}
+
+fn heard(bytes: usize) -> String {
+    let data = "data:audio/webm;base64,".len() + bytes.div_ceil(3) * 4;
+    format!(r#""listens" {{"format":"webm","language_hints":["zh"]}} {data}字节"#)
+}
+
+#[test]
+fn mcp_servers_are_managed_and_tried() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let page = Page::login(&w);
+    let agent = w.agent.to_string();
+    let transport = |script: &str| json!({ "kind": "stdio", "command": "bash", "args": ["-c", script], "env": {} });
+    let new = |name: &str, transport: Value| json!({ "name": name, "owner": agent, "enabled": false, "transport": transport });
+    let create = |new: Value| page.status(Method::POST, "mcp", Some(new));
+    assert_eq!(create(new("demo", transport("echo 起不来 >&2; exit 1"))), 204);
+    assert_eq!(create(new("demo", transport("x"))), 400, "the name is taken");
+    assert_eq!(create(new("Bad_Name", transport("x"))), 400);
+    assert_eq!(create(new("other", transport("${vault:X"))), 400);
+
+    let try_out = page.ask(Method::POST, "mcp/demo/try", Some(json!({ "agent": agent })));
+    assert_eq!(try_out.status(), 400);
+    let why = w.server.block(try_out.text()).unwrap();
+    assert!(why.contains("起不来"), "{why}");
+
+    let edit = json!({ "kind": "edit", "enabled": true, "owner": "" });
+    assert_eq!(page.status(Method::POST, "mcp/demo", Some(edit)), 204);
+    let all = page.get("mcp");
+    assert!(
+        all[0]["enabled"] == true && all[0]["owner"].is_null() && all[0]["transport"]["command"] == "bash",
+        "{all}"
+    );
+    assert_eq!(page.status(Method::POST, "mcp/demo", Some(json!({ "kind": "delete" }))), 204);
+    assert_eq!(page.get("mcp"), json!([]));
 }

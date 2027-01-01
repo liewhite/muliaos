@@ -22,6 +22,7 @@ use super::{
 use crate::agents::access::{Action, Permissions};
 use crate::agents::{self, Agent};
 use crate::db::After;
+use crate::mcp::Offers;
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
 use crate::refused::{self, Refused};
 use crate::tools::{Ask, Background, Context, Order, Output, Plan, Problem, Submitted, Tool};
@@ -63,6 +64,8 @@ struct Ready {
     permissions: Permissions,
     model: ModelRef,
     system: String,
+    /// 固定的那些之外，这次运行开始时定下的
+    mcp_tools: Vec<Tool>,
     visible: Vec<Entry>,
     compact: bool,
 }
@@ -177,23 +180,27 @@ impl Sessions {
     }
 
     async fn begin(&self, id: SessionId) -> Result<()> {
-        let context = prompt::context(&jiff::ZonedDateTime::now().with_time_zone(self.0.timezone.clone()));
+        let agent = self.0.db.read(move |tx| store::agent(tx, id)).await?;
+        let Offers { tools, problems } = self.engine().mcp.offers(agent, &self.engine().execution).await?;
+        let now = jiff::ZonedDateTime::now().with_time_zone(self.0.timezone.clone());
+        let context = prompt::context(&now, &problems);
         let begin = move |tx: &Transaction| {
             let system = prompt::system(tx, &agents::get(tx, store::agent(tx, id)?)?)?;
             store::append(tx, id, &Body::Context { text: context }, &[])?;
             store::take_mail(tx, id)?;
-            store::begin(tx, id, &system)
+            store::begin(tx, id, &system, &tools)
         };
         self.save(id, begin).await
     }
 
     /// agent 的配置和权限每次都重新看，所以改动马上生效。
     fn ready(&self, tx: &Transaction, id: SessionId) -> Result<Ready> {
-        let store::Work { agent, model, system, visible, compact } = store::work(tx, id)?;
+        let store::Work { agent, model, system, mcp_tools, visible, compact } = store::work(tx, id)?;
         let (agent, permissions) = (agents::get(tx, agent)?, agents::permissions(tx, agent)?);
         let model = model.or_else(|| agent.config.model.clone());
         let model = model.unwrap_or_else(|| self.engine().models.default_model().clone());
-        Ok(Ready { agent, permissions, model, system, visible, compact })
+        let mcp_tools = mcp_tools.into_iter().map(|offer| self.engine().mcp.tool(offer)).collect();
+        Ok(Ready { agent, permissions, model, system, mcp_tools, visible, compact })
     }
 
     // ---- 请求模型 ----
@@ -235,11 +242,16 @@ impl Sessions {
         self.settle(id, save).await
     }
 
+    /// 给模型看的工具。
+    fn offered<'a>(&'a self, Ready { permissions, mcp_tools, .. }: &'a Ready) -> impl Iterator<Item = &'a Tool> {
+        self.engine().tools.iter().chain(mcp_tools).filter(|t| permissions.may(Action::Use, &t.item()))
+    }
+
     /// 照现在的情况写好请求；该不该先压缩。
     async fn prepare(&self, id: SessionId, ready: &Ready) -> Result<(models::Request, bool)> {
-        let Ready { permissions, system, visible, .. } = ready;
+        let Ready { system, visible, .. } = ready;
         let pictures = self.engine().files.pictures(timeline::pictures(visible)).await?;
-        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let tools = self.offered(ready);
         let request = prompt::request(id, system.clone(), tools, visible, &pictures);
         Ok((request, timeline::should_compact(visible, &pictures, self.0.compact_above)))
     }
@@ -262,9 +274,9 @@ impl Sessions {
     }
 
     async fn summarize(&self, id: SessionId, ready: &Ready) -> Result<()> {
-        let Ready { permissions, system, visible, model, .. } = ready;
+        let Ready { system, visible, model, .. } = ready;
         let pictures = self.engine().files.pictures(timeline::pictures(visible)).await?;
-        let tools = self.engine().tools.iter().filter(|t| permissions.may(Action::Use, &t.item()));
+        let tools = self.offered(ready);
         let request = match timeline::affordable(visible, pictures) {
             Some(pictures) => prompt::request(id, system.clone(), tools, visible, &pictures),
             None => {
@@ -339,25 +351,31 @@ impl Sessions {
     /// 做接下来能一起做的几个调用。
     async fn call_tools(&self, id: SessionId) -> Result<Did> {
         let me = self.clone();
-        let Ready { agent, permissions, visible, .. } = self.0.db.read(move |tx| me.ready(tx, id)).await?;
+        let Ready { agent, permissions, mcp_tools, visible, .. } = self.0.db.read(move |tx| me.ready(tx, id)).await?;
         let workspace = agent.config.workspace;
         let (execution, files) = (self.engine().execution.clone(), self.engine().files.clone());
         let context = Context { session: id, agent: agent.id, workspace, execution, files, answer: None };
-        let batch = timeline::next_calls(&visible, |name| self.tool(name).map_or(Order::InTurn, |t| t.order));
+        let batch =
+            timeline::next_calls(&visible, |name| self.tool(&mcp_tools, name).map_or(Order::InTurn, |t| t.order));
         if batch.is_empty() {
             return Ok(Did::Nothing);
         }
-        let batch = batch.into_iter().map(|open| self.call_tool(id, open, context.clone(), &permissions));
+        let call = |open: Open| {
+            let tool = self.tool(&mcp_tools, &open.call.name).filter(|t| permissions.may(Action::Use, &t.item()));
+            self.call_tool(id, open, context.clone(), tool)
+        };
+        let batch = batch.into_iter().map(call);
         // 一个出错，也等其余的做完
         join_all(batch).await.into_iter().collect::<Result<()>>()?;
         Ok(Did::Something)
     }
 
-    fn tool(&self, name: &str) -> Option<&Tool> {
-        self.engine().tools.iter().find(|t| t.name == name)
+    fn tool<'a>(&'a self, mcp_tools: &'a [Tool], name: &str) -> Option<&'a Tool> {
+        self.engine().tools.iter().chain(mcp_tools).find(|t| t.name == name)
     }
 
-    async fn call_tool(&self, id: SessionId, open: Open, context: Context, permissions: &Permissions) -> Result<()> {
+    /// `tool`：没有，或者不能用，就是 None。
+    async fn call_tool(&self, id: SessionId, open: Open, context: Context, tool: Option<&Tool>) -> Result<()> {
         let Open { entry, position, call: ToolCall { name, args, .. }, progress } = open;
         let finish = move |tx: &Transaction, output| store::advance(tx, entry, position, &Progress::Done { output });
         let running = match (progress, context) {
@@ -371,8 +389,7 @@ impl Sessions {
                     }
                 };
                 let context = Context { answer, ..context };
-                let usable = |tool: &&Tool| permissions.may(Action::Use, &tool.item());
-                let Some(tool) = self.tool(&name).filter(usable) else {
+                let Some(tool) = tool else {
                     let output = Output::error(format!("没有叫 {name} 的工具，或者你不能用它"));
                     return self.save(id, move |tx| finish(tx, output)).await;
                 };
@@ -434,7 +451,7 @@ impl Sessions {
                 }
             }
         };
-        let output = running.wait(&self.engine().execution).await?;
+        let output = running.wait(&self.engine().execution, &self.engine().files).await?;
         let save = move |tx: &Transaction| {
             running.release(tx)?;
             finish(tx, output)

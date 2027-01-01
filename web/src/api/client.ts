@@ -9,7 +9,13 @@ import type {
   IssueCreated,
   IssueDetail,
   Issues,
+  McpAction,
+  McpFound,
+  McpServer,
+  McpTry,
+  Models,
   NewIssue,
+  NewMcpServer,
   NewSession,
   NewTrigger,
   Notice,
@@ -17,10 +23,12 @@ import type {
   PushKey,
   ReadNotices,
   Say,
+  Speech,
   Trigger,
   TriggerAction,
   TriggerDone,
   UsageReport,
+  Voice,
 } from './types'
 
 export class ApiError extends Error {
@@ -38,15 +46,11 @@ export class Unable extends Error {}
 /** 给人看的原因。 */
 export const reason = (e: unknown) => (e instanceof ApiError || e instanceof Unable ? e.message : '连不上服务端')
 
-async function ask(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<Response> {
-  return checked(
-    await fetch(`/api/${path}`, {
-      method,
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
-      body: body === undefined ? null : JSON.stringify(body),
-    }),
-  )
+function ask(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<Response> {
+  return body === undefined ? request(path, { method }) : request(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 }
+
+const request = async (path: string, init: RequestInit) => checked(await fetch(`/api/${path}`, init))
 
 async function checked(response: Response): Promise<Response> {
   if (response.ok) return response
@@ -99,5 +103,13 @@ export type HistoryFilter = { q?: string; agent?: string; importance?: string; l
 export const history = (filter: HistoryFilter) => json<Histories>(ask('GET', `history?${query(filter)}`))
 export const usage = (days: number) => json<UsageReport>(ask('GET', `usage?${query({ days })}`))
 export const findSessions = (q: string) => json<FoundSessions>(ask('GET', `sessions?${query({ q })}`))
+export const models = () => json<Models>(ask('GET', 'models'))
+export const mcpServers = () => json<McpServer[]>(ask('GET', 'mcp'))
+export const createMcp = (body: NewMcpServer) => ask('POST', 'mcp', body)
+export const actOnMcp = (name: string, action: McpAction) => ask('POST', `mcp/${name}`, action)
+export const tryMcp = (name: string, body: McpTry) => json<McpFound>(ask('POST', `mcp/${name}/try`, body))
+export const voice = () => json<Voice>(ask('GET', 'transcribe'))
+/** 录音自己带着 content-type。 */
+export const transcribe = (audio: Blob) => json<Speech>(request('transcribe', { method: 'POST', body: audio }))
 export const events = (session: string | null) =>
   new EventSource(session === null ? '/api/events' : `/api/events?session=${session}`)

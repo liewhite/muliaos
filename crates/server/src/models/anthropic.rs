@@ -23,6 +23,10 @@ impl Wire for Anthropic {
         format!("{base}/v1/messages")
     }
 
+    fn models_url(&self, base: &str) -> String {
+        format!("{base}/v1/models?limit=1000")
+    }
+
     fn headers(&self, key: &str) -> Vec<(&'static str, String)> {
         // 2026-10-21 只去掉了我们不用的字段；这个版本中转站都认
         vec![("x-api-key", key.into()), ("anthropic-version", "2023-06-01".into())]

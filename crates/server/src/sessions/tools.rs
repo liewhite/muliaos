@@ -10,15 +10,16 @@ use super::waits::{Beat, Errand, Thread, Wait, What};
 use super::{Mail, SessionId, Sessions, State, store, waits};
 use crate::agents;
 use crate::db::{After, now};
-use crate::models::ModelRef;
+use crate::models::{ModelRef, Models};
 use crate::refuse;
+use crate::refused::Refused;
 use crate::tools::{Answer, Ask, Card, CardReply, Context, Order, Output, Plan, Problem, Question, Tool, rejected};
 
-pub fn all(sessions: &Sessions, timezone: TimeZone) -> Vec<Tool> {
+pub fn all(sessions: &Sessions, models: &Models, timezone: TimeZone) -> Vec<Tool> {
     vec![
         ask_user(),
-        delegate_task(sessions.clone()),
-        ask_agent(sessions.clone()),
+        delegate_task(sessions.clone(), models.clone()),
+        ask_agent(sessions.clone(), models.clone()),
         list_threads(sessions.clone()),
         stop_thread(sessions.clone()),
         wake_me(sessions.clone(), timezone),
@@ -126,12 +127,19 @@ struct Commission {
     text: String,
 }
 
+async fn known(models: &Models, model: Option<String>) -> Result<Option<ModelRef>, Problem> {
+    match model {
+        Some(model) => Ok(Some(models.check(&model).await.map_err(|Refused(why)| rejected(why))?)),
+        None => Ok(None),
+    }
+}
+
 impl Commission {
     fn new(
         context: &Context,
         to: String,
         thread: String,
-        model: Option<String>,
+        model: Option<ModelRef>,
         text: String,
     ) -> Result<Self, Problem> {
         let (thread, text) = (thread.trim().to_string(), text.trim().to_string());
@@ -141,7 +149,6 @@ impl Commission {
         if text.is_empty() {
             return Err(rejected("要写清交给它什么"));
         }
-        let model = model.map(|m| m.parse().map_err(rejected)).transpose()?;
         Ok(Self { from: context.session, by: context.agent, to, thread, model, text })
     }
 
@@ -159,18 +166,19 @@ impl Commission {
     }
 }
 
-fn delegate_task(sessions: Sessions) -> Tool {
+fn delegate_task(sessions: Sessions, models: Models) -> Tool {
     Tool::new(
         "delegate_task",
         "把一件事交给某个 agent 的 thread（以你这个会话为发起方），不等结果，立即返回。默认它的回答不交回给你；\
          report_back=true 时回答作为消息交回这里（期间你处于等待中，可配心跳检查）。同一个 thread 连着交几件，只在都做完后交回最后一个回答。要等它的回答才能继续时用 ask_agent。",
         Order::InTurn,
         move |DelegateArgs { agent, task, thread, report_back, heartbeat_seconds, model }, context| {
-            let sessions = sessions.clone();
+            let (sessions, models) = (sessions.clone(), models.clone());
             async move {
                 if heartbeat_seconds.is_some() && !report_back {
                     return Err(rejected("heartbeat_seconds 只用于 report_back=true"));
                 }
+                let model = known(&models, model).await?;
                 let (session, commission) = (context.session, Commission::new(&context, agent, thread, model, task)?);
                 Ok(Plan::commit_after(move |tx| {
                     let (what, mut after) = commission.hand_over(&sessions, tx, false)?;
@@ -192,18 +200,19 @@ fn delegate_task(sessions: Sessions) -> Tool {
     )
 }
 
-fn ask_agent(sessions: Sessions) -> Tool {
+fn ask_agent(sessions: Sessions, models: Models) -> Tool {
     Tool::new(
         "ask_agent",
         "问某个 agent 并等它回答：交给它的 thread（同名续聊），它的最后一条回答就是这个调用的结果。期间这个会话处于等待中。\
          同一条回复里相邻的几个会同时问。不需要等结果时用 delegate_task。",
         Order::Concurrent,
         move |AskAgentArgs { agent, message, thread, model }, context| {
-            let sessions = sessions.clone();
+            let (sessions, models) = (sessions.clone(), models.clone());
             async move {
                 if let Some(Answer::Thread { output }) = &context.answer {
                     return Ok(Plan::Done(output.clone()));
                 }
+                let model = known(&models, model).await?;
                 let commission = Commission::new(&context, agent, thread, model, message)?;
                 Ok(Plan::Ask(Box::new(move |tx| {
                     let (what, after) = commission.hand_over(&sessions, tx, true)?;

@@ -2,6 +2,7 @@ import { type FormEvent, type KeyboardEvent, type ReactNode, useEffect, useLayou
 import { reason, upload } from './api/client'
 import type { File as Stored, Say } from './api/types'
 import { go, type Route, url } from './route'
+import { Voice } from './voice'
 
 /** 一次只做一件；失败了留下原因，直到下一次。 */
 export function useAction() {
@@ -211,6 +212,7 @@ export function Composer({ submit, attach = true, hint = '发消息…', childre
             {busy ? <Spinner /> : '附件'}
           </button>
         )}
+        <Voice onText={(said) => setText((was) => (was === '' ? said : `${was} ${said}`))} />
         {children}
         <button type="submit" disabled={busy || empty} className="button button--primary button--sm">
           发送

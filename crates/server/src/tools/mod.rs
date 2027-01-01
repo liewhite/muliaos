@@ -6,23 +6,26 @@
 
 mod ask;
 
+use std::borrow::Cow;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use muliao_protocol::{
-    CallId, Effect, Failure, Output as Collected, Primitive, Shell, ShellDone, ShellEnd, WriteFiles,
+    CallId, Effect, Failure, McpCall, McpPart, McpSaid, Output as Collected, Primitive, Shell, ShellDone, ShellEnd,
+    WriteFiles,
 };
 use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::agents::access::Item;
 use crate::agents::{AgentId, Workspace};
 use crate::db::After;
 use crate::execution::{self, Call, Execution, Notice, Request, Settled, SubmitError, WhyNot, WhyUnknown};
-use crate::files::{File, Files};
+use crate::files::{self, File, Files};
 use crate::refused::Refused;
 use crate::sessions::SessionId;
 use crate::text::expected;
@@ -157,8 +160,8 @@ type Prepared = Pin<Box<dyn Future<Output = Result<Plan, Problem>> + Send>>;
 type Prepare = Box<dyn Fn(&str, Context) -> Prepared + Send + Sync>;
 
 pub struct Tool {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     /// 参数的 JSON Schema，由参数类型生成
     pub parameters: Value,
     pub order: Order,
@@ -184,7 +187,29 @@ impl Tool {
                 Err(why) => Box::pin(async { Err(Problem::Rejected(why)) }),
             }
         };
+        let (name, description) = (name.into(), description.into());
         Self { name, description, parameters: schema::<A>(), order, admin: false, prepare: Box::new(prepare) }
+    }
+
+    /// 别人定义的工具，参数照它的说明原样转交。
+    pub fn foreign<F>(
+        name: String,
+        description: String,
+        parameters: Value,
+        order: Order,
+        prepare: impl Fn(Map<String, Value>, Context) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<Plan, Problem>> + Send + 'static,
+    {
+        let prepare = move |args: &str, context| -> Prepared {
+            match serde_json::from_str(args) {
+                Ok(args) => Box::pin(prepare(args, context)),
+                Err(_) => Box::pin(async { Err(rejected(NOT_JSON)) }),
+            }
+        };
+        let (name, description) = (name.into(), description.into());
+        Self { name, description, parameters, order, admin: false, prepare: Box::new(prepare) }
     }
 
     pub fn admin(self) -> Self {
@@ -192,7 +217,7 @@ impl Tool {
     }
 
     pub fn item(&self) -> Item<'_> {
-        Item::Tool { name: self.name, admin: self.admin }
+        Item::Tool { name: &self.name, admin: self.admin }
     }
 
     /// 准备一次调用。没有副作用，可以重来。
@@ -239,15 +264,66 @@ pub enum Action {
         /// 写成之后告诉模型什么
         done: String,
     },
+    /// 调用客户端那边的 MCP server
+    Mcp(Box<Request<McpCall>>),
+    /// 由服务端自己做
+    Once(Once),
 }
 
 /// 已经交给执行领域的那一步。要存库，改写法时要加一步迁移。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Running {
-    Shell { call: CallId },
-    Write { call: CallId, done: String },
+    Shell {
+        call: CallId,
+    },
+    Write {
+        call: CallId,
+        done: String,
+    },
+    Mcp {
+        call: CallId,
+    },
+    /// 服务端自己在做的。库里只记得动过手：读回来的没有 `work`，服务端重启过，做成没有不知道
+    Once {
+        #[serde(skip)]
+        work: Once,
+    },
 }
+
+type Work = Pin<Box<dyn Future<Output = Settled<McpSaid>> + Send>>;
+
+/// 服务端自己做的一步，只做一次，存下「已经动手」之后才开始。丢掉就不做了。
+#[derive(Clone, Default)]
+pub struct Once(Arc<Mutex<Option<Work>>>);
+
+impl Once {
+    pub fn new(work: impl Future<Output = Settled<McpSaid>> + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::pin(work)))))
+    }
+
+    async fn run(&self) -> Settled<McpSaid> {
+        let work = self.0.lock().expect("no code panics while holding the work").take();
+        match work {
+            Some(work) => work.await,
+            None => Settled::Unknown(WhyUnknown::ServerRestarted),
+        }
+    }
+}
+
+impl std::fmt::Debug for Once {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Once")
+    }
+}
+
+impl PartialEq for Once {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Once {}
 
 pub enum Submitted {
     /// 存下 [`Running`]；提交事务之后送出通知
@@ -303,37 +379,50 @@ impl Action {
         match self {
             Self::Shell(request) => submit(execution, tx, request, |call| Running::Shell { call }),
             Self::Write { request, done } => submit(execution, tx, request, |call| Running::Write { call, done }),
+            Self::Mcp(request) => submit(execution, tx, *request, |call| Running::Mcp { call }),
+            Self::Once(work) => Ok(Submitted::Running(Running::Once { work }, execution.nothing_to_tell())),
         }
     }
 }
 
 impl Running {
     /// 等它的结果。存好之后 [`Self::release`]。
-    pub async fn wait(&self, execution: &Execution) -> Result<Output> {
+    pub async fn wait(&self, execution: &Execution, files: &Files) -> Result<Output> {
         Ok(match self {
             Self::Shell { call } => shell_output(execution.wait(Call::<Shell>::restore(*call)).await?),
             Self::Write { call, done } => write_output(execution.wait(Call::<WriteFiles>::restore(*call)).await?, done),
+            Self::Mcp { call } => {
+                mcp_output(execution.wait(Call::<McpCall>::restore(*call)).await?).keep(files).await?
+            }
+            Self::Once { work } => mcp_output(work.run().await).keep(files).await?,
         })
     }
 
     /// 到现在为止的输出，只用于展示。
     pub fn recent_output(&self, execution: &Execution) -> Option<String> {
-        execution.recent_output(self.call()).filter(|text| !text.is_empty())
+        execution.recent_output(self.call()?).filter(|text| !text.is_empty())
     }
 
     /// 在存下结果的那个事务里：执行领域可以忘掉它了。
     pub fn release(&self, tx: &Transaction) -> Result<()> {
-        execution::release(tx, self.call())
+        self.call().map_or(Ok(()), |call| execution::release(tx, call))
     }
 
     /// 不等了，结束它，就拿现在知道的当结果。提交事务之后送出通知。
     pub fn abandon(&self, execution: &Execution, tx: &Transaction) -> Result<(Output, Notice)> {
+        let Some(call) = self.call() else {
+            return Ok((
+                mcp_output(Settled::Unknown(WhyUnknown::Abandoned)).drop_pictures(),
+                execution.nothing_to_tell(),
+            ));
+        };
         let so_far = self.recent_output(execution);
-        let (settled, notice) = execution.abandon(tx, self.call())?;
+        let (settled, notice) = execution.abandon(tx, call)?;
         let unsettled = matches!(settled, Settled::Unknown(WhyUnknown::Abandoned));
         let mut output = match self {
             Self::Shell { .. } => shell_output(settled.of::<Shell>()?),
             Self::Write { done, .. } => write_output(settled.of::<WriteFiles>()?, done),
+            Self::Mcp { .. } | Self::Once { .. } => mcp_output(settled.of::<McpCall>()?).drop_pictures(),
         };
         if let Some(text) = so_far.filter(|_| unsettled) {
             output.text += &format!("\n最近的输出：\n{text}");
@@ -341,9 +430,11 @@ impl Running {
         Ok((output, notice))
     }
 
-    fn call(&self) -> CallId {
+    /// 在执行领域的编号；服务端自己做的没有。
+    fn call(&self) -> Option<CallId> {
         match self {
-            Self::Shell { call } | Self::Write { call, .. } => *call,
+            Self::Shell { call } | Self::Write { call, .. } | Self::Mcp { call } => Some(*call),
+            Self::Once { .. } => None,
         }
     }
 }
@@ -380,8 +471,51 @@ fn write_output(settled: Settled<<WriteFiles as Primitive>::Done>, text: &str) -
     done(settled).map_or_else(|not| not, |()| Output::ok(text))
 }
 
+/// MCP 工具的答复：话已经写好，图片还没存。
+struct McpOutput {
+    output: Output,
+    pictures: Vec<Vec<u8>>,
+}
+
+impl McpOutput {
+    async fn keep(self, files: &Files) -> Result<Output> {
+        let Self { mut output, pictures } = self;
+        for (i, picture) in pictures.into_iter().enumerate() {
+            output.pictures.push(files.put_bytes(&format!("图片 {}", i + 1), picture).await?);
+        }
+        Ok(output)
+    }
+
+    fn drop_pictures(self) -> Output {
+        let Self { mut output, pictures } = self;
+        if !pictures.is_empty() {
+            output.text += "\n（停止时没有留下图片。）";
+        }
+        output
+    }
+}
+
+fn mcp_output(settled: Settled<McpSaid>) -> McpOutput {
+    let McpSaid { parts, is_error } = match done(settled) {
+        Ok(said) => said,
+        Err(output) => return McpOutput { output, pictures: vec![] },
+    };
+    let (mut lines, mut pictures) = (Vec::new(), Vec::new());
+    for part in parts {
+        lines.push(match part {
+            McpPart::Text { text } => text,
+            McpPart::Image { data, .. } if files::is_picture(&data.0) => {
+                pictures.push(data.0);
+                format!("[图片 {}，附在后面]", pictures.len())
+            }
+            McpPart::Image { media, data } => format!("[图片（{media}，{} 字节），这种格式看不了]", data.0.len()),
+        });
+    }
+    McpOutput { output: Output { is_error, ..Output::ok(lines.join("\n")) }, pictures }
+}
+
 /// 做成了的结果；没做成的给出说法。
-fn done<T>(settled: Settled<T>) -> Result<T, Output> {
+pub fn done<T>(settled: Settled<T>) -> Result<T, Output> {
     let why = match settled {
         Settled::Done(value) => return Ok(value),
         Settled::Failed(Failure { effect, message }) => match effect {
@@ -399,6 +533,7 @@ fn done<T>(settled: Settled<T>) -> Result<T, Output> {
                 WhyUnknown::Interrupted => "执行它的客户端中途退出过",
                 WhyUnknown::Lost => "执行它的客户端被重装或移除，或者平台的数据恢复过",
                 WhyUnknown::Mismatched => "客户端报回来的不是它的结果",
+                WhyUnknown::ServerRestarted => "平台中途重启过",
                 WhyUnknown::Abandoned => "已经要求结束，没有等它的结果",
             };
             format!("不知道做成了没有：{why}。没有重新执行；它可能已经生效，甚至还在跑，先核实再决定要不要重做。")

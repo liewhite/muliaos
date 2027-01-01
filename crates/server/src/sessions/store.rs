@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, Transaction};
 use super::{Asked, Body, End, Entry, Line, Mail, Progress, Reply, SessionId, Snapshot, Source, State, search, waits};
 use crate::agents::AgentId;
 use crate::db::{json, now};
+use crate::mcp::Offer;
 use crate::models::{ModelRef, Usage};
 use crate::usage;
 
@@ -16,6 +17,7 @@ pub const SCHEMA: crate::db::Schema = crate::db::Schema {
         include_str!("2-waits.sql"),
         include_str!("search.sql"),
         include_str!("past_usage.sql"),
+        include_str!("mcp.sql"),
     ],
 };
 
@@ -83,6 +85,13 @@ pub fn agent(tx: &Transaction, id: SessionId) -> Result<AgentId> {
 
 pub fn model(tx: &Transaction, id: SessionId) -> Result<Option<ModelRef>> {
     Ok(head(tx, id)?.1)
+}
+
+/// 开始一次运行。
+pub fn begin(tx: &Transaction, id: SessionId, system: &str, mcp_tools: &[Offer]) -> Result<()> {
+    let offers = serde_json::to_string(mcp_tools)?;
+    tx.execute("UPDATE session SET system = ?2, mcp_tools = ?3 WHERE id = ?1", (id.to_string(), system, offers))?;
+    set_state(tx, id, &Stored::Running)
 }
 
 /// 它现在怎么样。
@@ -184,12 +193,6 @@ pub fn asks(tx: &Transaction, id: Option<SessionId>) -> Result<Vec<Asked>> {
         }
     })
     .collect()
-}
-
-/// 开始一次运行。
-pub fn begin(tx: &Transaction, id: SessionId, system: &str) -> Result<()> {
-    tx.execute("UPDATE session SET system = ?2 WHERE id = ?1", (id.to_string(), system))?;
-    set_state(tx, id, &Stored::Running)
 }
 
 const LINES: &str = "SELECT id, coalesce(
@@ -440,6 +443,8 @@ pub struct Work {
     pub model: Option<ModelRef>,
     /// 这次运行的固定说明
     pub system: String,
+    /// 这次运行的 MCP 工具
+    pub mcp_tools: Vec<Offer>,
     /// 模型看得到的时间线
     pub visible: Vec<Entry>,
     /// 用户要求压缩
@@ -448,10 +453,12 @@ pub struct Work {
 
 pub fn work(tx: &Transaction, id: SessionId) -> Result<Work> {
     let (agent, model, _) = head(tx, id)?;
-    let system: Option<String> =
-        tx.query_row("SELECT system FROM session WHERE id = ?1", [id.to_string()], |r| r.get(0))?;
+    let query = "SELECT system, mcp_tools FROM session WHERE id = ?1";
+    let (system, offers): (Option<String>, String) =
+        tx.query_row(query, [id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let system = system.with_context(|| format!("session {id} has never run"))?;
-    Ok(Work { agent, model, system, visible: visible(tx, id)?, compact: situation(tx, id)?.compact })
+    let (visible, compact) = (visible(tx, id)?, situation(tx, id)?.compact);
+    Ok(Work { agent, model, system, mcp_tools: json(&offers)?, visible, compact })
 }
 
 /// 用户亲手发的全部消息，从新到旧。

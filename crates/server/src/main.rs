@@ -23,7 +23,8 @@ const BACKUPS: usize = 5;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        // rmcp 的日志会带上地址和对方说的话，里面可能有密钥；出了什么错我们自己会说
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info,rmcp=off"))
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,9 +52,9 @@ async fn main() -> Result<()> {
             let new: NewAgent = toml::from_str(&text).with_context(|| format!("parse {agent}"))?;
             let (db, _lock) = open(&config)?;
             let files = config.open_files()?;
-            let vault = Vault::open(db.clone(), config.vault).await?;
-            let Platform { roster, .. } =
-                Platform::new(&db, &vault, files, config.models, config.sessions, config.push, config.timezone)?;
+            let vault = Vault::open(db.clone(), config.vault.clone()).await?;
+            let Platform { roster, .. } = Platform::new(&db, &vault, files, &config)?;
+            let new = roster.vet(new).await?;
             let agents::Agent { id, config, .. } = db.write(move |tx| roster.create(tx, new, None)).await?;
             println!("agent {id} ({}), working in {}", config.name, config.workspace.path);
             Ok(())
@@ -92,11 +93,11 @@ async fn serve(config: Config) -> Result<()> {
     let Some(lock) = config.lock()? else { bail!("another muliao-server is using {}", config.data_dir.display()) };
     let db = config.migrate_db(&lock)?;
     let files = config.open_files()?;
-    let vault = Vault::open(db.clone(), config.vault).await?;
-    let mut platform = Platform::new(&db, &vault, files, config.models, config.sessions, config.push, config.timezone)?;
+    let vault = Vault::open(db.clone(), config.vault.clone()).await?;
+    let mut platform = Platform::new(&db, &vault, files, &config)?;
     let execution = Execution::start(db.clone(), Arc::new(vault)).await?;
     platform.start(&execution).await?;
-    let web = Web::new(db, &platform, config.web)?;
+    let web = Web::new(db, &platform, &execution, config.web, config.transcription)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     // 直接退出就行：每一步都已落盘，在跑的命令归客户端。作为容器里的 1 号进程，不自己接信号就收不到

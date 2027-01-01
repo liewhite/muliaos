@@ -17,7 +17,9 @@ pub struct World {
     pub server: Server,
     pub client: ClientId,
     pub agent: AgentId,
-    _client: Client,
+    /// 客户端的凭据，和它的进程
+    token: String,
+    process: Client,
 }
 
 impl World {
@@ -26,13 +28,13 @@ impl World {
         let data = dir.path().join("data");
         let server = Server::with_models(&data, None, model.address);
         let (id, token) = server.add_client(&data);
-        let client = Client::start(&dir.path().join("state"), server.address, &token);
+        let process = Client::start(&dir.path().join("state"), server.address, &token);
         fs::create_dir(dir.path().join("work")).unwrap();
         // 固定说明里写着是什么机器
         until("the client connects", || server.knows(id));
         let work = dir.path().join("work");
         let agent = server.add_agent(id, json!({ "name": "工人", "description": "测试", "workspace": work }));
-        Self { dir, model, server, client: id, agent, _client: client }
+        Self { dir, model, server, client: id, agent, token, process }
     }
 
     pub fn restart_server(self) -> Self {
@@ -45,6 +47,13 @@ impl World {
         work();
         let server = Server::with_models(&self.dir.path().join("data"), Some(address), self.model.address);
         Self { server, ..self }
+    }
+
+    /// 正常退出，再起来。
+    pub fn restart_client(self) -> Self {
+        self.process.quit();
+        let process = Client::start(&self.dir.path().join("state"), self.server.address, &self.token);
+        Self { process, ..self }
     }
 
     pub fn file(&self, name: &str) -> PathBuf {

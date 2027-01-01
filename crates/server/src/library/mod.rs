@@ -64,7 +64,8 @@ impl std::str::FromStr for Place {
     }
 }
 
-fn is_slug(name: &str) -> bool {
+/// 资源的名字都这样写。
+pub fn is_slug(name: &str) -> bool {
     let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
     !name.starts_with('-') && (1..=64).contains(&name.len()) && name.chars().all(valid)
 }

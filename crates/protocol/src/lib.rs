@@ -1,6 +1,6 @@
 //! 服务端与客户端之间的执行协议。设计与不变量见 docs/rewrite.md「执行协议」。
 //!
-//! 客户端只提供几个原语（跑命令、读一段文件、按前提写一批文件）；行号、唯一匹配、给模型看的格式都在服务端算，
+//! 客户端只提供几个原语（跑命令、读一段文件、按前提写一批文件、问一个 MCP 进程）；行号、唯一匹配、给模型看的格式都在服务端算，
 //! 所以工具怎么变，客户端一般不用升级。
 
 use std::collections::BTreeMap;
@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// 协议版本：两边不同就拒绝连接。
@@ -178,6 +179,8 @@ pub enum Operation {
     Shell(Shell),
     ReadFile(ReadFile),
     WriteFiles(WriteFiles),
+    McpList(McpList),
+    McpCall(McpCall),
 }
 
 /// 做成了的结果，与 [`Operation`] 一一对应。
@@ -187,6 +190,8 @@ pub enum Done {
     Shell(ShellDone),
     ReadFile(FileChunk),
     WriteFiles,
+    McpList(Vec<McpTool>),
+    McpCall(McpSaid),
 }
 
 /// 哪一种操作。
@@ -196,6 +201,8 @@ pub enum Kind {
     Shell,
     ReadFile,
     WriteFiles,
+    McpList,
+    McpCall,
 }
 
 impl Operation {
@@ -204,6 +211,8 @@ impl Operation {
             Self::Shell(_) => Kind::Shell,
             Self::ReadFile(_) => Kind::ReadFile,
             Self::WriteFiles(_) => Kind::WriteFiles,
+            Self::McpList(_) => Kind::McpList,
+            Self::McpCall(_) => Kind::McpCall,
         }
     }
 }
@@ -214,6 +223,8 @@ impl Done {
             Self::Shell(_) => Kind::Shell,
             Self::ReadFile(_) => Kind::ReadFile,
             Self::WriteFiles => Kind::WriteFiles,
+            Self::McpList(_) => Kind::McpList,
+            Self::McpCall(_) => Kind::McpCall,
         }
     }
 }
@@ -246,6 +257,20 @@ impl Primitive for WriteFiles {
     }
 }
 
+impl Primitive for McpList {
+    type Done = Vec<McpTool>;
+    fn done(done: Done) -> Option<Vec<McpTool>> {
+        if let Done::McpList(tools) = done { Some(tools) } else { None }
+    }
+}
+
+impl Primitive for McpCall {
+    type Done = McpSaid;
+    fn done(done: Done) -> Option<McpSaid> {
+        if let Done::McpCall(said) = done { Some(said) } else { None }
+    }
+}
+
 impl From<Shell> for Operation {
     fn from(op: Shell) -> Self {
         Self::Shell(op)
@@ -261,6 +286,18 @@ impl From<ReadFile> for Operation {
 impl From<WriteFiles> for Operation {
     fn from(op: WriteFiles) -> Self {
         Self::WriteFiles(op)
+    }
+}
+
+impl From<McpList> for Operation {
+    fn from(op: McpList) -> Self {
+        Self::McpList(op)
+    }
+}
+
+impl From<McpCall> for Operation {
+    fn from(op: McpCall) -> Self {
+        Self::McpCall(op)
     }
 }
 
@@ -306,6 +343,55 @@ pub struct WriteFile {
     pub path: String,
     pub content: Bytes,
     pub expect: Expect,
+}
+
+/// 一个 MCP 进程：经标准输入输出说话，用到时才起，之后留着接着用，很久没人用或客户端退出就结束。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpProcess {
+    /// 谁在用：各用各的进程
+    pub user: String,
+    pub command: String,
+    /// 参数和环境变量的值里可以写 `${vault:名字}`，换成 `secrets` 里的那个
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// 它有哪些工具。没有副作用，可以重来。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpList {
+    pub process: McpProcess,
+}
+
+/// 调用它的一个工具。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCall {
+    pub process: McpProcess,
+    pub tool: String,
+    pub arguments: serde_json::Map<String, Value>,
+    /// 到时就不等了，并结束那个进程
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTool {
+    pub name: String,
+    pub description: String,
+    /// 参数的 JSON Schema
+    pub parameters: Value,
+}
+
+/// MCP 工具的答复。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSaid {
+    pub parts: Vec<McpPart>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpPart {
+    Text { text: String },
+    Image { media: String, data: Bytes },
 }
 
 /// 写之前文件应是什么样。
@@ -391,6 +477,27 @@ pub struct Output {
 #[serde(transparent)]
 pub struct Secrets(pub BTreeMap<String, String>);
 
+impl Secrets {
+    /// 把各个值换成 `[secret:名字]`。值互为前缀、首尾重叠时也不漏。分段来的用客户端的 `Masker`。
+    pub fn mask(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut covered = 0;
+        for (at, c) in text.char_indices() {
+            let here = self.0.iter().filter(|(_, v)| !v.is_empty() && text[at..].starts_with(v.as_str()));
+            if let Some((name, value)) = here.max_by_key(|(_, v)| v.len())
+                && at + value.len() > covered
+            {
+                out += &format!("[secret:{name}]");
+                covered = at + value.len();
+            }
+            if at >= covered {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
 impl fmt::Debug for Secrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.0.keys()).finish()
@@ -466,6 +573,7 @@ impl fmt::Display for Refusal {
 
 /// 服务端 → 客户端，握手之后。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // 收到就拆开，不成批留着
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToClient {
     /// 执行。`secrets` 作为环境变量注入并在输出里打码，不落盘。
@@ -544,6 +652,13 @@ mod tests {
             let json = serde_json::to_string(&done).unwrap();
             assert_eq!(serde_json::from_str::<ToServer>(&json).unwrap(), done);
         }
+    }
+
+    #[test]
+    fn masks_secrets_even_when_they_overlap() {
+        let secrets = [("A", "abc"), ("B", "abcd"), ("C", "cde"), ("EMPTY", "")];
+        let secrets = Secrets(secrets.map(|(k, v)| (k.to_string(), v.to_string())).into());
+        assert_eq!(secrets.mask("x abc 是 abcde y"), "x [secret:A] 是 [secret:B][secret:C] y");
     }
 
     #[test]

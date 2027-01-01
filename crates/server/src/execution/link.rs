@@ -74,7 +74,7 @@ async fn serve(execution: &Execution, client: ClientId, socket: WebSocket) -> Re
             let _turn = turn.lock().await;
             execution.0.db.write(move |tx| store::connected(tx, client, &machine)).await?;
             let (ack, acks) = mpsc::unbounded_channel();
-            let sender = Sender { execution, client, journal, tx, canceled: HashSet::new(), retry_at: None, vault_is_stuck: false };
+            let sender = Sender { execution, client, journal, tx, canceled: HashSet::new(), retry_at: None, vault_rests_until: None };
             let report = store::Report { journal, held: held.into_iter().collect(), last };
             // 收和发各走各的，收永远不等发：两边都在发大消息、又都不收，就会互相卡死
             tokio::select! {
@@ -135,8 +135,8 @@ struct Sender<'a> {
     canceled: HashSet<CallId>,
     /// 有的 secret 一时取不到，什么时候再试
     retry_at: Option<Instant>,
-    /// 这一轮派发里取 secret 超时过
-    vault_is_stuck: bool,
+    /// 取 secret 超时过：到这时之前不再问，免得每来一个调用都等一遍
+    vault_rests_until: Option<Instant>,
 }
 
 impl Sender<'_> {
@@ -177,7 +177,6 @@ impl Sender<'_> {
     /// 把库里该告诉客户端的都告诉它。对过账之后，库里派发过的就是客户端接到了的。
     async fn dispatch(&mut self) -> Result<()> {
         self.retry_at = None;
-        self.vault_is_stuck = false;
         let client = self.client;
         let open = self.execution.0.db.read(move |tx| store::open(tx, client)).await?;
         self.canceled.retain(|id| open.iter().any(|call| call.id == *id));
@@ -210,7 +209,7 @@ impl Sender<'_> {
             Err(RevealError::Denied(why)) => return give_up(WhyNot::SecretDenied(why)).await,
             Err(RevealError::Unavailable(why)) => {
                 tracing::warn!(%id, "secrets are unavailable, trying again in {RETRY:?}: {why}");
-                self.retry_at = Some(Instant::now() + RETRY);
+                self.retry_at = Some(self.vault_rests_until.unwrap_or_else(|| Instant::now() + RETRY));
                 return Ok(());
             }
         };
@@ -225,12 +224,12 @@ impl Sender<'_> {
         if refs.is_empty() {
             return Ok(Ok(Secrets::default()));
         }
-        // 这一轮已经等到超时过：其余的也留到下一轮，免得一个个等下去
-        if self.vault_is_stuck {
+        if self.vault_rests_until.is_some_and(|until| Instant::now() < until) {
             return Ok(Err(RevealError::Unavailable("the vault is not answering".into())));
         }
+        self.vault_rests_until = None;
         let Ok(secrets) = timeout(PATIENCE, self.execution.0.secrets.reveal(refs)).await else {
-            self.vault_is_stuck = true;
+            self.vault_rests_until = Some(Instant::now() + RETRY);
             return Ok(Err(RevealError::Unavailable("the vault did not answer in time".into())));
         };
         Ok(match secrets {

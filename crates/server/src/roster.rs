@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::agents::access::{Action, Asset, Item, Rule, Rules};
 use crate::agents::{self, Agent, AgentId, Config, Role, Workspace};
@@ -16,7 +17,7 @@ use crate::notices::{self, Target};
 use crate::refuse;
 use crate::tools::{Order, Output, Plan, Tool};
 use crate::triggers::Triggers;
-use crate::{board, library, sessions, vault};
+use crate::{board, library, mcp, sessions, vault};
 
 /// 建和改 agent 时要对照的：有哪些工具、哪些模型能用。
 #[derive(Clone)]
@@ -24,7 +25,7 @@ pub struct Roster {
     models: Models,
     triggers: Triggers,
     /// 名字，是不是管理类的
-    tools: Vec<(&'static str, bool)>,
+    tools: Vec<(Cow<'static, str>, bool)>,
 }
 
 /// 新 agent 的资料。
@@ -109,6 +110,29 @@ struct RoleName {
 #[serde(deny_unknown_fields)]
 struct Nothing {}
 
+/// 里面可能写了模型。空的表示用默认模型。
+pub trait NamesModel {
+    fn model(&self) -> Option<&str>;
+}
+
+impl NamesModel for NewAgent {
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
+impl NamesModel for AgentPatch {
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
+/// 写下的模型核对过了，只有 [`Roster::vet`] 给得出。
+pub struct Vetted<T> {
+    asked: T,
+    model: Option<ModelRef>,
+}
+
 /// 在 `others` 之外加上管理 agent 的工具。
 pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Roster, Vec<Tool>) {
     let build = |roster: &Roster| {
@@ -122,7 +146,7 @@ pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Ros
             delete_role(),
         ]
     };
-    let names = |tools: &[Tool]| tools.iter().map(|t| (t.name, t.admin)).collect::<Vec<_>>();
+    let names = |tools: &[Tool]| tools.iter().map(|t| (t.name.clone(), t.admin)).collect::<Vec<_>>();
     // 规则也能指着这几个工具自己，所以先建一遍取名字
     let mut roster = Roster { models, triggers, tools: Vec::new() };
     roster.tools = [names(&others), names(&build(&roster))].concat();
@@ -131,9 +155,19 @@ pub fn with_tools(others: Vec<Tool>, models: Models, triggers: Triggers) -> (Ros
 }
 
 impl Roster {
+    /// 核对写下的模型。会等网络，所以在写库之前。
+    pub async fn vet<T: NamesModel>(&self, asked: T) -> Result<Vetted<T>> {
+        let model = match asked.model().filter(|m| !m.is_empty()) {
+            Some(text) => Some(self.models.check(text).await?),
+            None => None,
+        };
+        Ok(Vetted { asked, model })
+    }
+
     /// `near`：没写客户端时用哪个。
-    pub fn create(&self, tx: &Transaction, new: NewAgent, near: Option<ClientId>) -> Result<Agent> {
-        let NewAgent { name, description, model, team, client, workspace, roles, allow, deny } = new;
+    pub fn create(&self, tx: &Transaction, new: Vetted<NewAgent>, near: Option<ClientId>) -> Result<Agent> {
+        let Vetted { asked, model } = new;
+        let NewAgent { name, description, model: _, team, client, workspace, roles, allow, deny } = asked;
         let id = AgentId::new();
         let client = match (client, near) {
             (Some(name), _) => {
@@ -151,7 +185,7 @@ impl Roster {
         let config = Config {
             name,
             description,
-            model: model.map(|m| self.model(&m)).transpose()?,
+            model,
             team,
             workspace: Workspace { client, path },
             roles,
@@ -160,8 +194,9 @@ impl Roster {
         agents::create(tx, id, config)
     }
 
-    fn update(&self, tx: &Transaction, patch: AgentPatch) -> Result<Agent> {
-        let AgentPatch { agent, name, description, model, team, roles, allow, deny, archived } = patch;
+    fn update(&self, tx: &Transaction, patch: Vetted<AgentPatch>) -> Result<Agent> {
+        let Vetted { asked, model } = patch;
+        let AgentPatch { agent, name, description, model: changed, team, roles, allow, deny, archived } = asked;
         let Agent { id, config: before, .. } = agents::named(tx, &agent)?;
         let texts = |rules: &[Rule]| rules.iter().map(|r| r.text().to_string()).collect();
         let (allow, deny) =
@@ -170,11 +205,7 @@ impl Roster {
             rules: self.rules(tx, &allow, &deny, &before.rules)?,
             name: name.unwrap_or(before.name),
             description: description.unwrap_or(before.description),
-            model: match model.as_deref() {
-                None => before.model,
-                Some("") => None,
-                Some(model) => Some(self.model(model)?),
-            },
+            model: if changed.is_some() { model } else { before.model },
             team: team.or(before.team).filter(|t| !t.is_empty()),
             workspace: before.workspace,
             roles: roles.unwrap_or(before.roles),
@@ -189,17 +220,6 @@ impl Roster {
         agents::get(tx, id)
     }
 
-    fn model(&self, text: &str) -> Result<ModelRef> {
-        let model: ModelRef = match text.parse() {
-            Ok(model) => model,
-            Err(why) => refuse!("model 写得不对：{why}"),
-        };
-        if !self.models.has_provider(&model) {
-            refuse!("没有配置 {text} 的服务商。现有：{}", self.models.providers().collect::<Vec<_>>().join("、"));
-        }
-        Ok(model)
-    }
-
     /// 新加的规则要指得到已有的工具或资源，免得写错了名字却以为生效；原来就有的不再查。
     fn rules(&self, tx: &Transaction, allow: &[String], deny: &[String], before: &Rules) -> Result<Rules> {
         let assets = assets(tx)?;
@@ -210,7 +230,10 @@ impl Roster {
                     Ok(rule) => rule,
                     Err(why) => refuse!("{why}"),
                 };
-                let found = || tools().chain(assets.iter().map(Asset::item)).any(|item| rule.names(&item));
+                let found = || {
+                    tools().chain(assets.iter().map(Asset::item)).any(|item| rule.names(&item))
+                        || assets.iter().any(|asset| mcp::is_tool_rule(&rule, asset))
+                };
                 if !before.contains(&rule) && !found() {
                     refuse!("规则 `{text}` 现在指不到任何东西：名字写错就改正，还没建的先建好再加规则");
                 }
@@ -233,6 +256,7 @@ impl Roster {
         let others = agents::permissions_of_others(tx, id)?;
         library::release_agent(tx, id, &others)?;
         vault::release_agent(tx, id, &others)?;
+        mcp::release_agent(tx, id, &others)?;
         agents::remove(tx, id)?;
         Ok(after)
     }
@@ -266,7 +290,7 @@ impl Roster {
 
 /// 权限管的全部资源。
 fn assets(tx: &Transaction) -> Result<Vec<Asset>> {
-    Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?].concat())
+    Ok([library::memories(tx)?, library::skills(tx)?, vault::all(tx)?, mcp::assets(tx)?].concat())
 }
 
 fn pretty(value: &Value) -> Result<String> {
@@ -315,6 +339,7 @@ fn create_agent(roster: Roster) -> Tool {
         move |new: NewAgent, context| {
             let roster = roster.clone();
             async move {
+                let new = roster.vet(new).await?;
                 Ok(Plan::commit(move |tx| {
                     let agent = roster.create(tx, new, Some(context.workspace.client))?;
                     Ok(Output::ok(pretty(&roster.view(tx, agent)?)?))
@@ -333,6 +358,7 @@ fn update_agent(roster: Roster) -> Tool {
         move |patch: AgentPatch, _| {
             let roster = roster.clone();
             async move {
+                let patch = roster.vet(patch).await?;
                 Ok(Plan::commit(move |tx| {
                     let agent = roster.update(tx, patch)?;
                     Ok(Output::ok(pretty(&roster.view(tx, agent)?)?))
@@ -346,7 +372,7 @@ fn update_agent(roster: Roster) -> Tool {
 fn delete_agent(roster: Roster) -> Tool {
     Tool::new(
         "delete_agent",
-        "删除另一个 agent，连同它的会话、触发器、记忆、别人没在用的 skill 和 secret（有规则让别人用的转给平台），不可撤销。\
+        "删除另一个 agent，连同它的会话、触发器、记忆、别人没在用的 skill、secret 和 MCP server（有规则让别人用的转给平台），不可撤销。\
          它忙时拒绝。工作目录里的文件不动。",
         Order::InTurn,
         move |AgentName { agent }, context| {
