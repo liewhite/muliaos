@@ -1,5 +1,4 @@
 import type { Overview } from '../api/types'
-import { McpServers } from '../mcp'
 import { Agents } from './agents'
 import { Clients } from './clients'
 import { Files } from './files'
@@ -30,12 +29,11 @@ export function Manage({ at, overview, changes }: { at: Place; overview: Overvie
     case 'secrets':
     case 'newSecret':
     case 'secret':
+    case 'mcp':
       return <Library at={at} agents={overview.agents} changes={changes} />
     case 'sites':
     case 'site':
       return <Sites at={at} />
-    case 'mcp':
-      return <McpServers agents={overview.agents} changes={changes} />
     case 'clients':
       return <Clients changes={changes} />
   }

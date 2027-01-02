@@ -1,9 +1,10 @@
 import { type FormEvent, useRef, useState } from 'react'
 import * as api from '../api/client'
+import { Page } from '../shell'
 import type { Agent, ResourceText, SkillFile } from '../api/types'
 import { useFetched } from '../feed'
 import { go } from '../route'
-import { Alert, Field, Missing, useAction } from '../ui'
+import { Alert, Card, Field, Missing, useAction } from '../ui'
 import { Editor } from './memory'
 import { Button, Give, Owner, Section, Sheet, size, Submit, Text, To, Users } from './parts'
 import { MAIN, type Place } from './place'
@@ -191,9 +192,9 @@ export function NewSkill({ agents }: { agents: Agent[] }) {
     })
   }
   return (
-    <div className="h-full overflow-y-auto">
-      <form onSubmit={create} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
-        <h1 className="text-lg font-medium">新建 skill</h1>
+    <Page title="新建 skill" back={{ page: 'manage', at: ALL }}>
+      <Card>
+      <form onSubmit={create} className="card__content flex flex-col gap-4">
         <Field label="名字" hint="小写字母、数字和 -">
           <input value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width" />
         </Field>
@@ -203,6 +204,7 @@ export function NewSkill({ agents }: { agents: Agent[] }) {
         </Field>
         <Submit label="新建" ready={!busy && name.trim() !== ''} error={error} cancel={() => go({ page: 'manage', at: ALL })} />
       </form>
-    </div>
+      </Card>
+    </Page>
   )
 }

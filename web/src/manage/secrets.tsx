@@ -1,12 +1,13 @@
 import { type FormEvent, useEffect, useState } from 'react'
 import * as api from '../api/client'
+import { Page } from '../shell'
 import type { Agent, Algorithm, Passkey, PasskeyBox, SecretAbout, SecretAction, SecretLock, SecretUsage, SecretValue } from '../api/types'
 import { identify } from '../keypair'
 import * as passkey from '../passkey'
 import { go } from '../route'
 import { Secretly } from '../secret-value'
 import { Unable } from '../api/client'
-import { Field, Select, time, useAction } from '../ui'
+import { Card, Field, Select, time, useAction } from '../ui'
 import { Button, Give, Owner, Section, Sheet, Submit, Users } from './parts'
 
 const USAGE: [SecretUsage, string][] = [
@@ -260,9 +261,9 @@ export function NewSecret({ agents }: { agents: Agent[] }) {
     })
   }
   return (
-    <div className="h-full overflow-y-auto">
-      <form onSubmit={submit} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
-        <h1 className="text-lg font-medium">新建 secret</h1>
+    <Page title="新建 secret" back={{ page: 'manage', at: { kind: 'secrets' } }}>
+      <Card>
+      <form onSubmit={submit} className="card__content flex flex-col gap-4">
         <Field label="名字" hint="也是环境变量名：大写字母、数字和下划线">
           <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="characters" autoComplete="off" spellCheck={false} className="input input--secondary input--full-width font-mono" />
         </Field>
@@ -271,6 +272,7 @@ export function NewSecret({ agents }: { agents: Agent[] }) {
         <Owner agents={agents} value={now.owner} onChange={(owner) => set({ owner })} />
         <Submit label="新建" ready={!busy && now.name !== '' && now.text !== ''} error={error} cancel={() => go(ALL)} />
       </form>
-    </div>
+      </Card>
+    </Page>
   )
 }

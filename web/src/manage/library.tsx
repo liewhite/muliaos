@@ -1,105 +1,41 @@
-import { type ReactNode, useState } from 'react'
+import { ChevronRight, Plus, Trash2 } from 'lucide-react'
+import { useState } from 'react'
 import * as api from '../api/client'
-import type { Agent, Resources } from '../api/types'
-import { type Fetched, useFetched } from '../feed'
-import { Alert, Missing, Nothing, Panes, useAction } from '../ui'
+import type { AccessUser, Agent, Resources, Who } from '../api/types'
+import { useFetched } from '../feed'
+import { McpServers } from '../mcp'
+import { AgentPicker } from '../picker'
 import { go } from '../route'
+import { Page } from '../shell'
+import { Alert, buttonCls, Card, CenteredSpinner, Chip, CollapsibleCard, EmptyHint, Field, IconBtn, INPUT, Missing, Tabs, useAction } from '../ui'
 import { MemoryBox } from './memory'
-import { Button, Row, Section, Sheet, Submit, To, Users } from './parts'
+import { Button, Section, Sheet, To, Users } from './parts'
 import type { Place } from './place'
 import { NewSecret, Secret } from './secrets'
 import { NewSkill, Skill } from './skills'
 
-/** 各类资源。加一类：这里加一行，列表和右边的内容在 `Library` 里各加一段。 */
-const KINDS = [
-  { kind: 'memories', create: 'newMemory', name: '记忆' },
-  { kind: 'skills', create: 'newSkill', name: 'skill' },
-  { kind: 'secrets', create: 'newSecret', name: 'secret' },
-] as const
+type At = Extract<Place, { kind: 'memories' | 'newMemory' | 'memory' | 'skills' | 'newSkill' | 'skill' | 'secrets' | 'newSecret' | 'secret' | 'mcp' }>
 
-type At = Extract<Place, { kind: 'memories' | 'newMemory' | 'memory' | 'skills' | 'newSkill' | 'skill' | 'secrets' | 'newSecret' | 'secret' }>
+type Tab = 'skills' | 'mcp' | 'secrets' | 'memories'
+const TABS: [Tab, string][] = [
+  ['skills', 'Skill'],
+  ['mcp', 'MCP'],
+  ['secrets', 'Secret'],
+  ['memories', '记忆'],
+]
 
-const LIST = {
-  memories: 'memories',
-  newMemory: 'memories',
-  memory: 'memories',
-  skills: 'skills',
-  newSkill: 'skills',
-  skill: 'skills',
-  secrets: 'secrets',
-  newSecret: 'secrets',
-  secret: 'secrets',
-} as const
+const ALL = ''
+const PLATFORM = 'platform'
 
+/** 全部 AI 资源，按种类与归属筛选；一项的详情、新建各是一页。 */
 export function Library({ at, agents, changes }: { at: At; agents: Agent[]; changes: number }) {
-  const all = useFetched('resources', changes, api.resources)
-  const now = LIST[at.kind]
-  const create = KINDS.find((k) => k.kind === now)?.create ?? 'newMemory'
-  const list = (
-    <>
-      <div className="flex items-center gap-1 px-4 py-3">
-        {KINDS.map(({ kind, name }) => (
-          <To key={kind} at={{ kind }} current={kind === now} className={`button button--sm ${kind === now ? 'button--secondary' : 'button--ghost'}`}>
-            {name}
-          </To>
-        ))}
-        <To at={{ kind: create }} className="button button--primary button--sm ml-auto">
-          新建
-        </To>
-      </div>
-      {all.error !== null && <Alert>资源没有更新：{all.error}</Alert>}
-      <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">{all.value === null ? all.error === null && <Missing error={null} /> : <Rows at={at} all={all.value} />}</ul>
-    </>
-  )
-  return (
-    <Panes label="AI 资源" list={list} open={at.kind !== now}>
-      <Shown at={at} all={all} agents={agents} changes={changes} />
-    </Panes>
-  )
-}
-
-function Rows({ at, all }: { at: At; all: Resources }): ReactNode {
-  const empty = (text: string) => <li className="p-4 text-center text-sm text-muted">{text}</li>
-  switch (LIST[at.kind]) {
-    case 'memories':
-      return all.memories.map((m) => (
-        <li key={m.at}>
-          <Row
-            at={{ kind: 'memory', at: m.at.slice('memory/'.length) }}
-            active={at.kind === 'memory' && m.at === `memory/${at.at}`}
-            title={m.name ?? m.owner?.name ?? ''}
-            tag={m.name === null ? '私有' : '共享'}
-            about={`${m.length} / ${all.max_memory} 字`}
-          />
-        </li>
-      ))
-    case 'skills':
-      if (all.skills.length === 0) return empty('还没有 skill。可以在这里建，也可以让 agent 建')
-      return all.skills.map((s) => (
-        <li key={s.name}>
-          <Row at={{ kind: 'skill', name: s.name, file: 'SKILL.md' }} active={at.kind === 'skill' && at.name === s.name} title={s.name} tag={s.owner?.name ?? '平台'} about={s.description} />
-        </li>
-      ))
-    case 'secrets':
-      if (all.secrets.length === 0) return empty('还没有 secret')
-      return all.secrets.map((s) => (
-        <li key={s.name}>
-          <Row at={{ kind: 'secret', name: s.name }} active={at.kind === 'secret' && at.name === s.name} title={s.name} tag={s.owner?.name ?? '平台'} about={s.description} />
-        </li>
-      ))
-  }
-}
-
-function Shown({ at, all: { value, error }, agents, changes }: { at: At; all: Fetched<Resources>; agents: Agent[]; changes: number }) {
   switch (at.kind) {
-    case 'memories':
-      return <Nothing>记忆每次运行都整块给 agent 看：全局的人人可读，私有的只有它自己</Nothing>
-    case 'skills':
-      return <Nothing>skill 是可复用的做法和脚本，agent 用到时才读</Nothing>
-    case 'secrets':
-      return <Nothing>secret 注入命令的环境变量，agent 看不到值</Nothing>
     case 'newMemory':
-      return <NewMemory />
+    case 'memories':
+    case 'skills':
+    case 'secrets':
+    case 'mcp':
+      return <Assets tab={at.kind === 'newMemory' ? 'memories' : at.kind} agents={agents} changes={changes} />
     case 'newSkill':
       return <NewSkill agents={agents} />
     case 'newSecret':
@@ -107,15 +43,186 @@ function Shown({ at, all: { value, error }, agents, changes }: { at: At; all: Fe
     case 'skill':
       return <Skill key={at.name} name={at.name} file={at.file} agents={agents} changes={changes} />
     case 'memory':
-    case 'secret': {
-      if (value === null) return <Missing error={error} />
-      const secret = at.kind === 'secret' ? value.secrets.find((s) => s.name === at.name) : undefined
-      const memory = at.kind === 'memory' ? value.memories.find((m) => m.at === `memory/${at.at}`) : undefined
-      if (secret !== undefined) return <Secret key={secret.name} secret={secret} agents={agents} />
-      if (memory !== undefined) return <Memory key={memory.at} memory={memory} changes={changes} />
-      return <Nothing>没有这一份，可能已经删除了</Nothing>
-    }
+    case 'secret':
+      return <One at={at} agents={agents} changes={changes} />
   }
+}
+
+function One({ at, agents, changes }: { at: Extract<At, { kind: 'memory' | 'secret' }>; agents: Agent[]; changes: number }) {
+  const { value, error } = useFetched('resources', changes, api.resources)
+  const back = { page: 'manage' as const, at: { kind: at.kind === 'memory' ? ('memories' as const) : ('secrets' as const) } }
+  if (value === null)
+    return (
+      <Page title="AI 资产" back={back}>
+        <Missing error={error} />
+      </Page>
+    )
+  const secret = at.kind === 'secret' ? value.secrets.find((s) => s.name === at.name) : undefined
+  const memory = at.kind === 'memory' ? value.memories.find((m) => m.at === `memory/${at.at}`) : undefined
+  if (secret !== undefined) return <Secret key={secret.name} secret={secret} agents={agents} />
+  if (memory !== undefined) return <Memory key={memory.at} memory={memory} changes={changes} />
+  return (
+    <Page title="AI 资产" back={back}>
+      <EmptyHint>没有这一份，可能已经删除了</EmptyHint>
+    </Page>
+  )
+}
+
+function Assets({ tab, agents, changes }: { tab: Tab; agents: Agent[]; changes: number }) {
+  const { value, error } = useFetched('resources', changes, api.resources)
+  const mcp = useFetched('mcp', changes, api.mcpServers)
+  const [owner, setOwner] = useState(ALL)
+  const mine = (who: Who | null) => owner === ALL || (owner === PLATFORM ? who === null : who?.agent === owner)
+  const lists = {
+    skills: value?.skills.filter((s) => mine(s.owner)) ?? [],
+    secrets: value?.secrets.filter((s) => mine(s.owner)) ?? [],
+    memories: value?.memories.filter((m) => mine(m.owner)) ?? [],
+    mcp: mcp.value?.filter((m) => mine(m.owner)) ?? [],
+  }
+  return (
+    <Page title="AI 资产">
+      <p className="text-sm text-muted">
+        每项 AI 资产都归平台或某个 agent。agent 对它能做什么按权限 <code className="font-mono">动作:种类:名字</code> 算：动作是 use（用）与 write（改），主人两者都有，其余来自它的角色（每个 agent 都有 base）与自己的规则；admin 能改全部。
+      </p>
+      {error !== null && <Alert title={value === null ? '加载失败' : '重新加载失败，显示的是之前的内容'}>{error}</Alert>}
+      <div className="max-w-xs">
+        <AgentPicker
+          label="归属"
+          value={owner}
+          onChange={setOwner}
+          agents={agents}
+          keyOf={(a) => a.id}
+          fixed={[
+            { id: ALL, label: '全部' },
+            { id: PLATFORM, label: '平台' },
+          ]}
+        />
+      </div>
+      <Tabs<Tab> label="资产种类" value={tab} tabs={TABS.map(([t, name]) => [t, `${name}（${lists[t].length}）`])} onChange={(t) => go({ page: 'manage', at: { kind: t } })} />
+      {value === null ? (
+        error === null && <CenteredSpinner />
+      ) : tab === 'skills' ? (
+        <div className="flex flex-col gap-3">
+          <div>
+            <To at={{ kind: 'newSkill' }} className={buttonCls('secondary', 'sm')}>
+              <Plus className="size-4" aria-hidden />
+              新建 skill
+            </To>
+          </div>
+          <div className="flex flex-col gap-2">
+            {lists.skills.length === 0 && <EmptyHint>没有 skill</EmptyHint>}
+            {lists.skills.map((s) => (
+              <Card key={s.name}>
+                <div className="card__header">
+                  <To at={{ kind: 'skill', name: s.name, file: 'SKILL.md' }} className="hover:underline">
+                    <h3 className="card__title font-mono text-base">{s.name}</h3>
+                  </To>
+                  <p className="card__description">{s.description}</p>
+                </div>
+                <div className="card__content">
+                  <Access owner={s.owner} users={s.users} />
+                </div>
+              </Card>
+            ))}
+          </div>
+        </div>
+      ) : tab === 'secrets' ? (
+        <div className="flex flex-col gap-3">
+          <div>
+            <To at={{ kind: 'newSecret' }} className={buttonCls('secondary', 'sm')}>
+              <Plus className="size-4" aria-hidden />
+              新建 secret
+            </To>
+          </div>
+          <div className="flex flex-col gap-2">
+            {lists.secrets.length === 0 && <EmptyHint>没有 secret</EmptyHint>}
+            {lists.secrets.map((s) => (
+              <Card key={s.name}>
+                <div className="card__header">
+                  <To at={{ kind: 'secret', name: s.name }} className="hover:underline">
+                    <h3 className="card__title font-mono text-base">{s.name}</h3>
+                  </To>
+                  <p className="card__description">{s.description}</p>
+                </div>
+                <div className="card__content">
+                  <Access owner={s.owner} users={s.users} />
+                </div>
+              </Card>
+            ))}
+          </div>
+        </div>
+      ) : tab === 'memories' ? (
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-muted">
+            agent 能用（use）的每一块记忆每次运行都全文放进指令，能改（write）的直接改它。私有记忆只属于它的 agent；共享记忆在角色里写 <code className="font-mono">*:memory:名字</code>{' '}
+            分给一组 agent（成员能用也能改），只读写 <code className="font-mono">use:memory:名字</code>。全局记忆总是存在、人人可读。
+          </p>
+          <CollapsibleCard title="新建共享记忆">
+            <NewMemory />
+          </CollapsibleCard>
+          <div className="flex flex-col gap-2">
+            {lists.memories.length === 0 && <EmptyHint>没有记忆</EmptyHint>}
+            {lists.memories.map((m) => (
+              <MemoryRow key={m.at} memory={m} max={value.max_memory} changes={changes} />
+            ))}
+          </div>
+        </div>
+      ) : (
+        <McpServers agents={agents} changes={changes} />
+      )}
+    </Page>
+  )
+}
+
+/** 资源归谁、被谁用。 */
+function Access({ owner, users }: { owner: Who | null; users: AccessUser[] }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      {owner === null ? <Chip look="secondary">平台</Chip> : <Chip tone="accent">{owner.name}</Chip>}
+      {users.length === 0 ? (
+        <Chip tone="warning">没有 agent 在用</Chip>
+      ) : users.every((u) => u.via.kind === 'everyone') ? (
+        <span className="text-muted">全部 agent 都能用</span>
+      ) : (
+        <>
+          <span className="text-muted">被这些 agent 使用</span>
+          {users.map((u) => (
+            <Chip key={u.agent.agent}>{u.agent.name}</Chip>
+          ))}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** 一块记忆：左边展开箭头，中间名字，展开了就地改。 */
+function MemoryRow({ memory, max, changes }: { memory: Resources['memories'][number]; max: number; changes: number }) {
+  const [open, setOpen] = useState(false)
+  const { busy, error, run } = useAction()
+  const title = memory.name ?? `${memory.owner?.name ?? ''}（私有）`
+  const remove = () => {
+    if (!confirm(`删除「${memory.name}」？\n用它的 agent 从下一次运行起就看不到这些内容了。`)) return
+    void run(() => api.actOnResource({ kind: 'delete', at: memory.at }))
+  }
+  return (
+    <Card>
+      <div className="card__content flex flex-col gap-2">
+        <div className="flex flex-row items-center gap-3">
+          <IconBtn Icon={ChevronRight} label="编辑" className={open ? '[&_svg]:rotate-90' : ''} onClick={() => setOpen(!open)} />
+          <div className="min-w-0 flex-1">
+            <div className="font-mono font-medium">{title}</div>
+            <div className={`truncate font-mono text-xs ${memory.length > max ? 'text-danger' : 'text-muted'}`}>
+              {memory.at} · {memory.length} / {max} 字
+            </div>
+          </div>
+          {!memory.permanent && memory.name !== null && <IconBtn Icon={Trash2} label={`删除 ${memory.name}`} disabled={busy} onClick={remove} />}
+        </div>
+        <Access owner={memory.owner} users={memory.users} />
+        {error !== null && <Alert>{error}</Alert>}
+        {open && <MemoryBox at={memory.at} changes={changes} />}
+      </div>
+    </Card>
+  )
 }
 
 function Memory({ memory, changes }: { memory: Resources['memories'][number]; changes: number }) {
@@ -153,26 +260,23 @@ function Memory({ memory, changes }: { memory: Resources['memories'][number]; ch
 
 function NewMemory() {
   const [name, setName] = useState('')
-  const [text, setText] = useState('')
   const { busy, error, run } = useAction()
   const create = () =>
     void run(async () => {
-      await api.actOnResource({ kind: 'write', at: `memory/${name}`, text, version: null, owner: null })
-      go({ page: 'manage', at: { kind: 'memory', at: name } }, 'replace')
+      await api.actOnResource({ kind: 'write', at: `memory/${name.trim()}`, text: '', version: null, owner: null })
+      setName('')
     })
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault()
-        create()
-      }}
-      className="mx-auto flex h-full max-w-2xl flex-col gap-4 overflow-y-auto px-4 py-6"
-    >
-      <h1 className="text-lg font-medium">新建共享记忆</h1>
-      <p className="text-sm text-muted">给几个 agent 一起看。建好后用规则 use:memory:名字 给谁能看，通常加在一个角色上。</p>
-      <input aria-label="名字" placeholder="名字：小写字母、数字和 -" value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width" />
-      <textarea aria-label="内容" placeholder="内容" rows={12} value={text} onChange={(e) => setText(e.target.value)} className="textarea textarea--secondary textarea--full-width" />
-      <Submit label="新建" ready={!busy && name.trim() !== ''} error={error} cancel={() => go({ page: 'manage', at: { kind: 'memories' } })} />
-    </form>
+    <>
+      <Field label="名字" hint="小写字母、数字、- 和 _">
+        <input placeholder="trading" value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className={`${INPUT} font-mono`} />
+      </Field>
+      {error !== null && <Alert>{error}</Alert>}
+      <div>
+        <button type="button" disabled={busy || name.trim() === ''} onClick={create} className={buttonCls()}>
+          新建
+        </button>
+      </div>
+    </>
   )
 }
