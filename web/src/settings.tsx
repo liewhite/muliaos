@@ -1,11 +1,14 @@
+import { BellRing, LogOut, SunMoon } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import * as api from './api/client'
 import { setBadge, type Standing, standing, subscribe, unsubscribe } from './device'
-import { Alert, Spinner, useAction } from './ui'
+import { Page } from './shell'
+import { Alert, buttonCls, Card, Segmented, Spinner, useAction } from './ui'
 
 export function Settings({ signedOut }: { signedOut: () => void }) {
   const { busy, error, run } = useAction()
-  const leave = () =>
+  const leave = () => {
+    if (!confirm('退出登录？\n这台设备的推送也一起取消。')) return
     void run(async () => {
       // 服务端随登录一起忘掉这台设备；先取消，登录失效后页面就走了
       await unsubscribe()
@@ -13,40 +16,82 @@ export function Settings({ signedOut }: { signedOut: () => void }) {
       setBadge(0)
       signedOut()
     })
+  }
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
-        <h1 className="text-lg font-medium">设置</h1>
-        <Push />
-        {/* 脚本「始终允许」的列表放在这里 */}
-        <Section title="登录">
-          {error !== null && <Alert>{error}</Alert>}
-          <button type="button" disabled={busy} onClick={leave} className="button button--danger-soft button--sm self-start">
-            退出登录
-          </button>
-          <p className="text-xs text-muted">这台设备的推送也一起取消。</p>
-        </Section>
+    <Page title="设置">
+      <Theme />
+      <Push />
+      {error !== null && <Alert>{error}</Alert>}
+      <div>
+        <button type="button" disabled={busy} onClick={leave} className={buttonCls('danger-soft')}>
+          <LogOut className="size-4" aria-hidden />
+          退出登录
+        </button>
       </div>
-    </main>
+    </Page>
   )
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ Icon, title, description, footer }: { Icon: typeof SunMoon; title: string; description: ReactNode; footer?: ReactNode }) {
   return (
-    <section className="flex flex-col gap-3 rounded-2xl bg-surface px-4 py-3 shadow-sm">
-      <h2 className="text-sm font-medium">{title}</h2>
-      {children}
-    </section>
+    <Card>
+      <div className="card__header">
+        <div className="card__title flex items-center gap-2">
+          <Icon className="size-4" aria-hidden />
+          {title}
+        </div>
+        <div className="card__description">{description}</div>
+      </div>
+      {footer}
+    </Card>
+  )
+}
+
+type Choice = 'system' | 'light' | 'dark'
+const THEME = 'muliao.theme'
+
+/** 深浅色：存在本设备，各设备各设各的。首屏前由 public/theme.js 按它定下。 */
+function Theme() {
+  const [choice, setChoice] = useState<Choice>(() => {
+    const had = localStorage.getItem(THEME)?.toLowerCase()
+    return had === 'light' || had === 'dark' ? had : 'system'
+  })
+  const pick = (c: Choice) => {
+    if (c === 'system') localStorage.removeItem(THEME)
+    else localStorage.setItem(THEME, c)
+    setChoice(c)
+    ;(window as unknown as { muliaoTheme?: () => void }).muliaoTheme?.()
+  }
+  return (
+    <Section
+      Icon={SunMoon}
+      title="主题"
+      description="只对本设备生效。"
+      footer={
+        <div className="card__content">
+          <Segmented<Choice>
+            label="主题"
+            value={choice}
+            onChange={pick}
+            options={[
+              ['system', '跟随系统'],
+              ['light', '浅色'],
+              ['dark', '深色'],
+            ]}
+          />
+        </div>
+      }
+    />
   )
 }
 
 const SAYS: Record<Standing, string> = {
   insecure: '经 HTTPS 打开才能收推送。',
-  unsupported: '这个浏览器收不了推送。',
-  install: '先点「分享」里的「添加到主屏幕」，再从主屏幕打开，才能收推送。',
-  denied: '通知被禁止了，到系统或浏览器的设置里允许。',
-  off: '这台设备还没开推送。',
-  on: '这台设备在收推送。',
+  unsupported: '此浏览器不支持推送通知。',
+  install: 'iOS 需要先用 Safari「分享 → 添加到主屏幕」，再从主屏幕图标打开本应用，才能开启推送。',
+  denied: '通知权限已被拒绝，请在系统设置中为本应用开启通知。',
+  off: '尚未开启推送。',
+  on: '推送已开启。',
 }
 
 function Push() {
@@ -70,20 +115,33 @@ function Push() {
       setSent(true)
     })
   return (
-    <Section title="推送">
-      <p className="text-sm text-muted">{now === null ? <Spinner /> : SAYS[now]}</p>
-      {error !== null && <Alert>{error}</Alert>}
-      <div className="flex flex-wrap gap-2">
-        {(now === 'off' || now === 'on') && (
-          <button type="button" disabled={busy} onClick={turnOn} className={`button button--sm ${now === 'off' ? 'button--primary' : 'button--secondary'}`}>
-            {now === 'off' ? '开启推送' : '重新订阅'}
-          </button>
-        )}
-        <button type="button" disabled={busy} onClick={test} className="button button--secondary button--sm">
-          发测试通知
-        </button>
-      </div>
-      {sent && <p className="text-xs text-muted">发出了：开了推送的设备都会收到，通知页里也有一条。</p>}
-    </Section>
+    <Section
+      Icon={BellRing}
+      title="推送通知"
+      description={now === null ? '正在读取推送状态…' : SAYS[now]}
+      footer={
+        <>
+          {(error !== null || sent) && (
+            <div className="card__content">
+              {error !== null && <Alert>{error}</Alert>}
+              {sent && <p className="text-xs text-muted">测试通知已发出：开了推送的设备都会收到，通知页里也有一条。</p>}
+            </div>
+          )}
+          {(now === 'off' || now === 'on') && (
+            <div className="card__footer flex gap-2">
+              <button type="button" disabled={busy} onClick={turnOn} className={buttonCls('primary', 'sm')}>
+                {busy && <Spinner />}
+                {now === 'off' ? '开启推送' : '重新订阅本设备'}
+              </button>
+              {now === 'on' && (
+                <button type="button" disabled={busy} onClick={test} className={buttonCls('secondary', 'sm')}>
+                  发送测试通知
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      }
+    />
   )
 }

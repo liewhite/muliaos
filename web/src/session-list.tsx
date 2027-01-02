@@ -2,7 +2,6 @@ import { Hourglass, Inbox, MessageSquarePlus } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import * as api from './api/client'
 import type { Agent, Line, Overview, State } from './api/types'
-import { Todos } from './card'
 import { useFetched } from './feed'
 import { isUnread } from './notices'
 import { useSettled } from './search'
@@ -138,7 +137,6 @@ function SessionsOf({ agent, overview, changes, shown }: { agent: Agent | null; 
       actions={agent !== null && <IconBtn Icon={MessageSquarePlus} label="和它开新会话" to={{ page: 'new', agent: agent.id }} />}
     >
       <SearchBox label="搜索会话" value={text} placeholder="搜索标题或消息内容" onChange={setText} />
-      {agent === null && <Todos todos={overview.todos} />}
       {q === '' ? (
         <div className="flex flex-col gap-2">
           {lines.length === 0 && <EmptyHint>没有会话</EmptyHint>}

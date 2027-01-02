@@ -4,7 +4,8 @@ import type { HistoryEntry, Importance, Who } from './api/types'
 import { useFetched } from './feed'
 import { Markdown } from './markdown'
 import { useSettled } from './search'
-import { Alert, Missing, Select } from './ui'
+import { Page } from './shell'
+import { Alert, Chip, EmptyHint, Missing, SearchBox, Select } from './ui'
 
 const MORE = 50
 const IMPORTANCE: [Importance, string][] = [
@@ -35,14 +36,9 @@ export function History({ agent = null, changes }: { agent?: string | null; chan
   return (
     <div className="flex flex-col gap-4">
       <div className={`grid gap-2 ${agent === null ? 'grid-cols-2 sm:grid-cols-[2fr_1fr_1fr]' : 'sm:grid-cols-[2fr_1fr]'}`}>
-        <input
-          type="search"
-          aria-label="搜索历史"
-          placeholder="搜标题、摘要、引用"
-          value={text}
-          onChange={(e) => reset(setText)(e.target.value)}
-          className={`input input--secondary input--full-width ${agent === null ? 'col-span-2 sm:col-span-1' : ''}`}
-        />
+        <div className={agent === null ? 'col-span-2 sm:col-span-1' : ''}>
+          <SearchBox label="搜索历史" placeholder="搜标题、摘要、引用" value={text} onChange={(v) => reset(setText)(v)} />
+        </div>
         {agent === null && <Select value={chosen} options={agents} onChange={reset(choose)} />}
         <Select value={importance} options={IMPORTANCE} onChange={reset(setImportance)} />
       </div>
@@ -55,10 +51,10 @@ export function History({ agent = null, changes }: { agent?: string | null; chan
         ))}
       </ul>
       {shown.entries.length === 0 && (
-        <p className="p-4 text-center text-sm text-muted">{q === '' && importance === 'routine' ? '还没有记过。agent 做完事会自己记在这里' : '没有找到'}</p>
+        <EmptyHint>{q === '' && importance === 'routine' ? '还没有记过。agent 做完事会自己记在这里' : '没有找到'}</EmptyHint>
       )}
       {shown.more && (
-        <button type="button" onClick={() => setLimit(limit + MORE)} className="button button--secondary button--sm self-center">
+        <button type="button" onClick={() => setLimit(limit + MORE)} className="button button--secondary button--md self-center">
           再多看一些
         </button>
       )}
@@ -69,12 +65,12 @@ export function History({ agent = null, changes }: { agent?: string | null; chan
 function Entry({ entry, named }: { entry: HistoryEntry; named: boolean }) {
   const { agent, day, title, summary, refs, importance } = entry
   return (
-    <article className="rounded-2xl bg-surface px-4 py-3 shadow-sm">
-      <div className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted">
+    <article className="card card--default gap-1">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
         <span className="tabular-nums">{day}</span>
-        {named && <span className="break-words">{agent.name}</span>}
-        {importance === 'notable' && <span className="text-warning">值得注意</span>}
-        {importance === 'major' && <span className="text-danger">重大</span>}
+        {named && <Chip tone="accent">{agent.name}</Chip>}
+        {importance === 'notable' && <Chip tone="warning">值得注意</Chip>}
+        {importance === 'major' && <Chip tone="danger">重大</Chip>}
       </div>
       <h2 className="font-medium break-words">{title}</h2>
       <Markdown text={summary} />
@@ -85,11 +81,9 @@ function Entry({ entry, named }: { entry: HistoryEntry; named: boolean }) {
 
 export function HistoryPage({ changes }: { changes: number }) {
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
-        <h1 className="text-lg font-medium">工作历史</h1>
-        <History changes={changes} />
-      </div>
-    </main>
+    <Page title="工作历史">
+      <p className="text-sm text-muted">agent 做完事自己记的，一件一条，记下后不能改。</p>
+      <History changes={changes} />
+    </Page>
   )
 }

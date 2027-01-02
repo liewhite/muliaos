@@ -2,8 +2,10 @@ import { useState } from 'react'
 import * as api from '../api/client'
 import type { FolderEntry, Overview } from '../api/types'
 import { useFetched } from '../feed'
-import { Alert, Missing, time } from '../ui'
-import { Button, size, Text, To } from './parts'
+import { RefreshCw } from 'lucide-react'
+import { Page } from '../shell'
+import { Alert, Card, IconBtn, Missing, time } from '../ui'
+import { size, Text, To } from './parts'
 import type { Place } from './place'
 
 type At = Extract<Place, { kind: 'folder' | 'file' }>
@@ -14,15 +16,10 @@ export function Files({ at, overview }: { at: At; overview: Overview }) {
   const agent = overview.agents.find((a) => a.id === at.agent)?.name ?? 'agent'
   const parts = at.path.split('/').filter((part) => part !== '')
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-4xl flex-col gap-4 px-4 py-5">
-        <div className="flex items-center gap-2">
-          <nav aria-label="路径" className="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-sm break-all">
-            <To at={{ kind: 'agent', id: at.agent }} className="underline">
-              {agent}
-            </To>
-            <span aria-hidden>/</span>
-            <To at={{ kind: 'folder', agent: at.agent, path: '' }} className="underline">
+    <Page title={`${agent} 的工作目录`} back={{ page: 'manage', at: { kind: 'agent', id: at.agent } }} actions={<IconBtn Icon={RefreshCw} label="刷新" iconCls="size-4" onClick={() => setTurn(turn + 1)} />}>
+        <Card>
+          <nav aria-label="路径" className="flex min-w-0 flex-1 flex-wrap items-center gap-1 font-mono text-sm break-all">
+            <To at={{ kind: 'folder', agent: at.agent, path: '' }} className="text-accent hover:underline">
               工作目录
             </To>
             {parts.map((part, i) => (
@@ -31,18 +28,16 @@ export function Files({ at, overview }: { at: At; overview: Overview }) {
                 {i === parts.length - 1 ? (
                   part
                 ) : (
-                  <To at={{ kind: 'folder', agent: at.agent, path: parts.slice(0, i + 1).join('/') }} className="underline">
+                  <To at={{ kind: 'folder', agent: at.agent, path: parts.slice(0, i + 1).join('/') }} className="text-accent hover:underline">
                     {part}
                   </To>
                 )}
               </span>
             ))}
           </nav>
-          <Button onClick={() => setTurn(turn + 1)}>刷新</Button>
-        </div>
-        {at.kind === 'folder' ? <Folder agent={at.agent} path={at.path} turn={turn} /> : <File key={`${at.path}:${turn}`} agent={at.agent} path={at.path} />}
-      </div>
-    </div>
+          {at.kind === 'folder' ? <Folder agent={at.agent} path={at.path} turn={turn} /> : <File key={`${at.path}:${turn}`} agent={at.agent} path={at.path} />}
+        </Card>
+    </Page>
   )
 }
 

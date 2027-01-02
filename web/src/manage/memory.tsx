@@ -35,11 +35,11 @@ export function Editor({ at, before, done }: { at: string; before: ResourceText;
     <div className="flex flex-col gap-2">
       <textarea aria-label={at} rows={16} spellCheck={false} value={text} readOnly={busy} onChange={(e) => setText(e.target.value)} className="textarea textarea--secondary textarea--full-width font-mono" />
       {error !== null && <Alert>{error}</Alert>}
-      <div className="flex justify-end gap-2">
-        <Button onClick={done}>取消</Button>
+      <div className="flex gap-2">
         <Button look="primary" disabled={busy} onClick={save}>
           保存
         </Button>
+        <Button onClick={done}>取消</Button>
       </div>
     </div>
   )

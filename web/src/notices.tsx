@@ -5,7 +5,9 @@ import { Todos } from './card'
 import { setBadge } from './device'
 import { useFetched } from './feed'
 import { type Route, routeOf, targetOf, url } from './route'
-import { Alert, Link, Missing, Nothing, time, useAction } from './ui'
+import { CheckCheck, ChevronRight } from 'lucide-react'
+import { Page } from './shell'
+import { Alert, buttonCls, Card, CenteredSpinner, EmptyHint, Link, time, useAction } from './ui'
 
 /** 有没有指向它的未读通知。 */
 export const isUnread = ({ unread }: Overview, target: Target) => unread.some((t) => same(t, target))
@@ -43,50 +45,63 @@ export function Notices({ overview, changes }: { overview: Overview; changes: nu
   const { value, error } = useFetched('notices', changes, api.notices)
   const { busy, error: trouble, run } = useAction()
   const newest = value?.[0]
-  if (value === null) return <Missing error={error} />
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
-        <Todos todos={overview.todos} />
-        <div className="flex min-h-8 items-center justify-between gap-2">
-          <h1 className="text-lg font-medium">通知</h1>
-          {newest !== undefined && value.some((n) => n.unread) && (
-            <button type="button" disabled={busy} onClick={() => void run(() => api.readNotices({ kind: 'through', id: newest.id }))} className="button button--ghost button--sm">
-              全部已读
-            </button>
-          )}
-        </div>
-        {(trouble ?? error) !== null && <Alert>{trouble ?? error}</Alert>}
-        {value.length === 0 && <Nothing>还没有通知</Nothing>}
-        <ul className="flex flex-col gap-2">
+    <Page
+      title="通知"
+      actions={
+        newest !== undefined &&
+        value?.some((n) => n.unread) === true && (
+          <button type="button" disabled={busy} onClick={() => void run(() => api.readNotices({ kind: 'through', id: newest.id }))} className={buttonCls('ghost', 'sm')}>
+            <CheckCheck className="size-4" aria-hidden />
+            全部已读
+          </button>
+        )
+      }
+    >
+      <Todos todos={overview.todos} />
+      {overview.todos.length > 0 && <div className="pt-2 text-sm font-medium text-muted">通知</div>}
+      {(trouble ?? error) !== null && <Alert>{trouble ?? error}</Alert>}
+      {value === null ? (
+        error === null && <CenteredSpinner />
+      ) : (
+        <div className="flex flex-col gap-2">
+          {value.length === 0 && <EmptyHint>没有通知</EmptyHint>}
           {value.map((notice) => (
-            <li key={notice.id}>
-              <Item notice={notice} />
-            </li>
+            <Item key={notice.id} notice={notice} />
           ))}
-        </ul>
-      </div>
-    </main>
+        </div>
+      )}
+    </Page>
   )
 }
 
-const CARD = 'block rounded-2xl bg-surface px-4 py-3 shadow-sm'
-
+/** 一条通知：指向别处的点开去那里；系统通知留在本页。 */
 function Item({ notice: { title, body, at, target, unread } }: { notice: Notice }) {
-  const content = (
-    <>
-      <span className="flex items-baseline gap-2">
-        {unread && <Dot />}
-        <span className={`min-w-0 break-words text-sm ${unread ? 'font-medium' : ''}`}>{title}</span>
-        <span className="ml-auto shrink-0 text-xs text-muted">{time(at)}</span>
-      </span>
-      <span className="mt-1 line-clamp-6 text-sm break-words whitespace-pre-wrap text-muted">{body}</span>
-    </>
+  const linked = target.kind !== 'inbox'
+  const card = (
+    <Card className={linked ? 'transition-colors hover:bg-surface-hover' : ''}>
+      <div className="card__content flex flex-row items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 font-medium">
+            {unread && (
+              <span className="contents">
+                <span aria-hidden className="size-2 shrink-0 rounded-full bg-accent" />
+                <span className="sr-only">未读</span>
+              </span>
+            )}
+            <span className="truncate">{title}</span>
+          </div>
+          <div className="mt-1 line-clamp-6 text-sm break-words whitespace-pre-wrap text-muted">{body}</div>
+          <div className="mt-1 text-xs text-muted">{time(at)}</div>
+        </div>
+        {linked && <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted" aria-hidden />}
+      </div>
+    </Card>
   )
-  if (target.kind === 'inbox') return <div className={CARD}>{content}</div>
+  if (!linked) return card
   return (
-    <Link to={routeOf(target, false)} className={`${CARD} hover:bg-surface-hover`}>
-      {content}
+    <Link to={routeOf(target, false)} className="block">
+      {card}
     </Link>
   )
 }
