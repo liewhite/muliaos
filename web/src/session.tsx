@@ -1,13 +1,14 @@
-import { AlarmClock, Archive, ArrowDown, CornerLeftUp, GitBranch, Hourglass, RotateCcw, Trash2 } from 'lucide-react'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { AlarmClock, Archive, ArrowDown, CornerLeftUp, GitBranch, Hourglass, Quote, RotateCcw, Trash2 } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import * as api from './api/client'
 import type { Overview, Size, State } from './api/types'
+import { quotable } from './quote'
 import { percent, tokens } from './report'
 import type { Conversation } from './conversation'
 import { go } from './route'
 import { Page } from './shell'
 import { Current, Queued, ThreadLink, Transcript } from './transcript'
-import { Alert, buttonCls, CenteredSpinner, Chip, CODE_BLOCK, Composer, EmptyHint, IconBtn, Link, Spinner, time, useAction } from './ui'
+import { Alert, buttonCls, CenteredSpinner, Chip, CODE_BLOCK, Composer, EmptyHint, IconBtn, Link, Spinner, time, useAction, useDraft } from './ui'
 
 export function Session({ id, conversation: c, overview }: { id: string; conversation: Conversation; overview: Overview }) {
   const line = overview.sessions.find((s) => s.id === id)
@@ -16,6 +17,7 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
   const action = useAction()
   // 压缩单独一个：它要做完才返回，期间停止等操作照常可用
   const compaction = useAction()
+  const draft = useDraft()
   const scroller = useRef<HTMLElement>(null)
   const pinned = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
@@ -66,6 +68,7 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
         {open !== null && <SizeLine size={open.size} />}
         {open !== null && (
           <Composer
+            draft={draft}
             submit={async (say) => {
               await api.send(id, say)
               pin()
@@ -132,6 +135,7 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
           </>
         )}
       </ScrollArea>
+      {open !== null && <QuoteButton within={scroller} quote={draft.quote} />}
     </Page>
   )
 }
@@ -156,6 +160,52 @@ function ScrollArea({ scroller, onScroll, children }: { scroller: React.RefObjec
     <section ref={scroller} onScroll={(e) => onScroll(e.currentTarget)} className="h-full overflow-y-auto">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-3">{children}</div>
     </section>
+  )
+}
+
+/** 在会话消息里选中文字时，选区下方浮出「引用」：点了把选中的文字放进输入框上方的引用里。
+ * 放在选区下方：手机系统自己的拷贝菜单出在选区上方。 */
+function QuoteButton({ within, quote }: { within: React.RefObject<HTMLElement | null>; quote: (text: string) => void }) {
+  const [picked, setPicked] = useState<{ text: string; left: number; top: number } | null>(null)
+  useEffect(() => {
+    const update = () => {
+      const sel = document.getSelection()
+      const box = within.current
+      if (sel === null || sel.rangeCount === 0 || sel.isCollapsed || box === null) return setPicked(null)
+      const range = sel.getRangeAt(0)
+      const text = quotable(sel.toString())
+      if (text === null || !box.contains(range.commonAncestorContainer)) return setPicked(null)
+      const rect = range.getBoundingClientRect()
+      const area = box.getBoundingClientRect()
+      // 选区下沿滚出了消息区就贴着消息区底边
+      setPicked({ text, left: Math.min(Math.max(rect.left + rect.width / 2, area.left + 40), area.right - 40), top: Math.min(rect.bottom + 8, area.bottom - 40) })
+    }
+    document.addEventListener('selectionchange', update)
+    // 滚动时跟着选区走
+    const box = within.current
+    box?.addEventListener('scroll', update)
+    return () => {
+      document.removeEventListener('selectionchange', update)
+      box?.removeEventListener('scroll', update)
+    }
+  }, [within])
+  if (picked === null) return null
+  return (
+    <button
+      type="button"
+      style={{ left: picked.left, top: picked.top }}
+      // 按下时不让选区消失
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => {
+        quote(picked.text)
+        document.getSelection()?.removeAllRanges()
+        setPicked(null)
+      }}
+      className={`${buttonCls('secondary', 'sm')} fixed z-50 -translate-x-1/2 shadow`}
+    >
+      <Quote className="size-4" aria-hidden />
+      引用
+    </button>
   )
 }
 

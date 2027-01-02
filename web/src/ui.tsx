@@ -1,7 +1,8 @@
-import { ChevronDown, CircleAlert, type LucideIcon, Paperclip, Plus, Search, SendHorizontal, Square, X } from 'lucide-react'
+import { ChevronDown, CircleAlert, type LucideIcon, Paperclip, Plus, Quote, Search, SendHorizontal, Square, X } from 'lucide-react'
 import { type ClipboardEvent, createContext, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { reason, upload } from './api/client'
 import type { Agent, File as Stored, Say } from './api/types'
+import { withQuotes } from './quote'
 import { go, type Route, url } from './route'
 import { Voice } from './voice'
 
@@ -527,10 +528,12 @@ export function relative(at: number): string {
   return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-/** 正文加附件的草稿。附件选好、粘贴或拖进来就传，传好的留着等发出；`send` 成功了才清空。 */
+/** 正文加附件的草稿。附件选好、粘贴或拖进来就传，传好的留着等发出；`send` 成功了才清空。
+ * 引用（会话里选中的文字）发出时以 `> …` 接在正文前面。 */
 export function useDraft() {
   const [text, setText] = useState('')
   const [files, setFiles] = useState<Stored[]>([])
+  const [quotes, setQuotes] = useState<string[]>([])
   const { busy, error, run } = useAction()
   const add = (all: FileList | null) => {
     const picked = [...(all ?? [])]
@@ -545,20 +548,24 @@ export function useDraft() {
   const clear = () => {
     setText('')
     setFiles([])
+    setQuotes([])
   }
-  const say = (): Say => ({ text, files: files.map(({ hash, name }) => ({ hash, name })) })
+  const say = (): Say => ({ text: withQuotes(quotes, text), files: files.map(({ hash, name }) => ({ hash, name })) })
   return {
     text,
     setText,
     files,
     add,
     remove: (i: number) => setFiles(files.filter((_, j) => j !== i)),
+    quotes,
+    quote: (q: string) => setQuotes((had) => [...had, q]),
+    unquote: (i: number) => setQuotes(quotes.filter((_, j) => j !== i)),
     busy,
     error,
     run,
     clear,
     say,
-    empty: text.trim() === '' && files.length === 0,
+    empty: text.trim() === '' && files.length === 0 && quotes.length === 0,
     /** 交出去，成功了清空 */
     send: (submit: (say: Say) => Promise<unknown>) =>
       void run(async () => {
@@ -658,10 +665,27 @@ export function Pending({ files, busy, remove }: { files: Stored[]; busy: boolea
   )
 }
 
-/** 写消息：附件按钮、按住说话、输入框、停止、发送排成一行。可以粘贴、拖入或选附件。发成功了才清空。
- * `stop`：给了就显示停止按钮（会话在忙时）。 */
-export function Composer({ submit, hint = '回复…', stop, stopping = false }: { submit: (say: Say) => Promise<unknown>; hint?: string; stop?: (() => void) | undefined; stopping?: boolean }) {
-  const draft = useDraft()
+/** 引用了、还没发出的文字，可以去掉。 */
+function Quotes({ quotes, busy, remove }: { quotes: string[]; busy: boolean; remove: (i: number) => void }) {
+  if (quotes.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1.5">
+      {quotes.map((quote, i) => (
+        <div key={i} className="flex items-start gap-2 rounded-lg border-l-2 border-accent bg-default px-2 py-1 text-xs">
+          <Quote className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden />
+          <span className="line-clamp-3 min-w-0 flex-1 whitespace-pre-wrap text-muted">{quote}</span>
+          <button type="button" aria-label="去掉这段引用" disabled={busy} onClick={() => remove(i)} className="text-muted hover:text-foreground">
+            <X className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** 写消息：附件按钮、按住说话、输入框、停止、发送排成一行。可以粘贴、拖入或选附件，上方是引用的文字。发成功了才清空。
+ * 草稿由调用方持有（会话页要往里放引用）。`stop`：给了就显示停止按钮（会话在忙时）。 */
+export function Composer({ draft, submit, hint = '回复…', stop, stopping = false }: { draft: Draft; submit: (say: Say) => Promise<unknown>; hint?: string; stop?: (() => void) | undefined; stopping?: boolean }) {
   const { text, setText, files, busy, error } = draft
   const area = useRef<HTMLTextAreaElement>(null)
 
@@ -693,6 +717,7 @@ export function Composer({ submit, hint = '回复…', stop, stopping = false }:
   return (
     <form onSubmit={send} {...draft.dropZone} className="flex flex-col gap-2">
       {error !== null && <Alert>{error}</Alert>}
+      <Quotes quotes={draft.quotes} busy={busy} remove={draft.unquote} />
       <Pending files={files} busy={busy} remove={draft.remove} />
       <div className="flex items-end gap-2">
         <AttachButton add={draft.add} busy={busy} />
