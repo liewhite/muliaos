@@ -17,36 +17,46 @@ k="kubectl -n $NAMESPACE"
 mount=/var/lib/muliao
 
 # 换回旧镜像。$1 旧镜像，$2 换之前的备份（容器里的路径）。
+# 停下服务之后哪一步不成，都换回回滚前的镜像再启动，不让服务停在那里。
 # 会在 `||` 后面调，那里 set -e 不起作用，所以每步自己判断。
 back() {
-  local old=$1 copy=$2 dir now was
+  local old=$1 copy=$2 cur dir now was
   local q="SELECT domain, version FROM schema_version ORDER BY domain"
-  echo "rolling back to $old" >&2
-  # 先等新的那个进程完全停下：它可能正在升级表结构，停下之前看到的不算数
-  $SSH "$k scale deploy/muliao --replicas=0" || return 1
-  $SSH "for i in \$(seq 100); do [ -z \"\$($k get pod -l app=muliao -o name)\" ] && exit 0; sleep 3; done; exit 1" || {
-    echo "the new pod did not stop" >&2
+  $SSH "sudo k3s ctr -n k8s.io images ls -q name==$old | grep -q ." || {
+    echo "$old is not on the server any more, not rolling back" >&2
     return 1
   }
+  cur=$($SSH "$k get deploy muliao -o jsonpath='{.spec.template.spec.containers[0].image}'") || return 1
+  restart() {
+    echo "$1; starting $cur again" >&2
+    $SSH "$k set image deploy/muliao muliao=$cur && $k scale deploy/muliao --replicas=1"
+    return 1
+  }
+  echo "rolling back to $old" >&2
+  # 先等正在跑的进程完全停下：它可能正在升级表结构，停下之前看到的不算数
+  $SSH "$k scale deploy/muliao --replicas=0" || return 1
+  $SSH "for i in \$(seq 100); do [ -z \"\$($k get pod -l app=muliao -o name)\" ] && exit 0; sleep 3; done; exit 1" ||
+    { restart "the pod did not stop"; return 1; }
   dir=$($SSH "kubectl get pv \$($k get pvc data -o jsonpath='{.spec.volumeName}') -o jsonpath='{.spec.hostPath.path}{.spec.local.path}'") &&
     now=$($SSH "sudo sqlite3 -readonly $dir/muliao.db '$q'") &&
-    was=$($SSH "sudo sqlite3 -readonly $dir/${copy#"$mount"/} '$q'") || {
-    echo "could not compare the schema with the copy; the server is stopped" >&2
-    return 1
-  }
+    was=$($SSH "sudo sqlite3 -readonly $dir/${copy#"$mount"/} '$q'") ||
+    { restart "could not compare the schema with the copy"; return 1; }
   if [ -z "$was" ] || [ "$now" != "$was" ]; then
     cat >&2 <<EOF
-the schema was upgraded, so $old cannot open the database; the server is stopped.
+the schema was upgraded, so $old cannot open the database.
 To go back, restore the copy made before the upgrade (what was written since then is lost):
+  $k scale deploy/muliao --replicas=0
   on the server, in $dir: move muliao.db, muliao.db-wal, muliao.db-shm aside,
   copy ${copy#"$mount"/} to muliao.db, chown 65532:65532 muliao.db, then
   $k set image deploy/muliao muliao=$old && $k scale deploy/muliao --replicas=1
 With off-site backups on, first: $k scale deploy/litestream --replicas=0, and afterwards see docs/rewrite.md「备份」.
 EOF
+    restart "not rolled back"
     return 1
   fi
   $SSH "$k set image deploy/muliao muliao=$old && $k scale deploy/muliao --replicas=1" &&
-    $SSH "$k rollout status deploy/muliao --timeout=900s" || return 1
+    $SSH "$k rollout status deploy/muliao --timeout=300s" ||
+    { restart "$old did not come up"; return 1; }
   echo "rolled back to $old; the data was not touched" >&2
 }
 
@@ -114,6 +124,6 @@ if [ -n "${BACKUP_BUCKET:-}" ]; then
   # 从这时起，很久没有验证成功就会通知用户
   $SSH "$k exec deploy/muliao -- muliao-server backup mark /etc/muliao/config.toml"
 fi
-# 旧镜像留两个，好退回去
-$SSH "sudo k3s ctr -n k8s.io images ls -q name~=library/muliao-server | grep -v ':$tag\$' | head -n -2 | xargs -r sudo k3s ctr -n k8s.io images rm" >/dev/null || true
+# 只留现在的和换下来的那个，好退回去（ctr 按名字排，不按时间，所以点名留）
+$SSH "sudo k3s ctr -n k8s.io images ls -q name~=library/muliao-server | grep -vxF -e docker.io/library/$image -e '${old:-none}' | xargs -r sudo k3s ctr -n k8s.io images rm" >/dev/null || true
 echo "deployed $image to https://$HOST"
