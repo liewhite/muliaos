@@ -494,13 +494,7 @@ impl Saved {
             waits: waits.into_iter().map(Waiting::from).collect(),
             threads: threads.into_iter().map(Thread::from).collect(),
             parent: parent.map(|id| id.to_string()),
-            size: Size {
-                context,
-                compact_above,
-                input: used.input,
-                output: used.output,
-                cache_read: used.cache_read,
-            },
+            size: Size { context, compact_above, input: used.input, output: used.output, cache_read: used.cache_read },
         }
     }
 }

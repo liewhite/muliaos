@@ -22,3 +22,10 @@ UPDATE mail SET mail = json_set(mail, '$.source.origin', CASE
     WHEN mail ->> '$.source.label' = '命令行' THEN 'cli'
   END)
 WHERE mail ->> '$.source.kind' = 'other';
+
+-- 有没认出的就让迁移失败（整体退回），不留下读不出来的行。
+CREATE TEMP TABLE origin_check (origin TEXT NOT NULL);
+INSERT INTO origin_check SELECT body ->> '$.source.origin' FROM entry
+  WHERE body ->> '$.kind' = 'mail' AND body ->> '$.source.kind' = 'other';
+INSERT INTO origin_check SELECT mail ->> '$.source.origin' FROM mail WHERE mail ->> '$.source.kind' = 'other';
+DROP TABLE origin_check;

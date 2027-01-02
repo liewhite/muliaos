@@ -313,7 +313,12 @@ impl Sessions {
         let mut after = After::default();
         for wait in select(tx, "WHERE due <= ?1 ORDER BY due", [now()])? {
             if let What::Wake { note } = &wait.what {
-                after = after.and(self.fulfil(tx, wait.id, wait.session, Mail::other(Origin::Wake, "你约的唤醒", note.clone()))?);
+                after = after.and(self.fulfil(
+                    tx,
+                    wait.id,
+                    wait.session,
+                    Mail::other(Origin::Wake, "你约的唤醒", note.clone()),
+                )?);
                 continue;
             }
             tx.execute("UPDATE wait SET due = ?2 WHERE id = ?1", (wait.id, wait.every.map(|every| now() + every)))?;

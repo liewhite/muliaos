@@ -308,21 +308,20 @@ fn about(tx: &Transaction, users: &Users, asset: Asset) -> anyhow::Result<Skill>
 }
 
 async fn detail(State(web): State<Web>, Path(name): Path<String>) -> Result<Json<SkillDetail>, ApiError> {
-    let detail =
-        move |tx: &Transaction| {
-            let Some(asset) = library::skill(tx, &name)? else { return Ok(None) };
-            let file = |(path, content): (String, Vec<u8>)| SkillFile {
-                path,
-                size: content.len(),
-                version: library::version(&content),
-                text: text(content).is_some(),
-            };
-            let (files, users) = (library::skill_files(tx, &name)?, Users::load(tx)?);
-            let now = grants::fingerprint(&files);
-            let grants = grants::of_skill(tx, &name)?.into_iter().map(|g| shown(&users, g, &now)).collect();
-            let files = files.into_iter().map(file).collect();
-            Ok(Some(SkillDetail { skill: about(tx, &users, asset)?, files, grants }))
+    let detail = move |tx: &Transaction| {
+        let Some(asset) = library::skill(tx, &name)? else { return Ok(None) };
+        let file = |(path, content): (String, Vec<u8>)| SkillFile {
+            path,
+            size: content.len(),
+            version: library::version(&content),
+            text: text(content).is_some(),
         };
+        let (files, users) = (library::skill_files(tx, &name)?, Users::load(tx)?);
+        let now = grants::fingerprint(&files);
+        let grants = grants::of_skill(tx, &name)?.into_iter().map(|g| shown(&users, g, &now)).collect();
+        let files = files.into_iter().map(file).collect();
+        Ok(Some(SkillDetail { skill: about(tx, &users, asset)?, files, grants }))
+    };
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "没有这个 skill，可能已经删除了");
     web.0.db.read(detail).await?.map(Json).ok_or_else(gone)
 }

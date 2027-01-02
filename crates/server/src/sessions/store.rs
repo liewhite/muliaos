@@ -2,8 +2,11 @@
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction};
+use serde::Deserialize;
 
-use super::{Asked, Body, End, Entry, Line, Mail, Progress, Reply, SessionId, Snapshot, Source, State, search, waits};
+use super::{
+    Asked, Body, End, Entry, Line, Mail, Origin, Progress, Reply, SessionId, Snapshot, Source, State, search, waits,
+};
 use crate::agents::AgentId;
 use crate::db::{json, now};
 use crate::mcp::Offer;
@@ -222,11 +225,7 @@ fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result
         let (id, first, at, model) = row?;
         let id = id.parse()?;
         let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
-        let (first, from) = match first.as_deref().map(json::<Mail>).transpose()? {
-            None => (String::new(), None),
-            Some(Mail { source: Source::User, text, .. }) => (text, None),
-            Some(Mail { source: Source::Other { origin, .. }, text, .. }) => (text, Some(origin)),
-        };
+        let (first, from) = first_of(first.as_deref());
         Ok(Line { id, agent: agent(tx, id)?, state: state(tx, id)?, first, from, model, at })
     })
     .collect()
@@ -236,7 +235,28 @@ fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result
 pub fn first_mail(tx: &Transaction, id: SessionId) -> Result<String> {
     let first = format!("SELECT {FIRST_MAIL} FROM session WHERE id = ?1");
     let first: Option<String> = tx.query_row(&first, [id.to_string()], |r| r.get(0))?;
-    Ok(first.as_deref().map(json::<Mail>).transpose()?.map(|m| m.text).unwrap_or_default())
+    Ok(first_of(first.as_deref()).0)
+}
+
+/// 第一条消息的文字和来源。读不懂的消息（坏了的行）也要能列出、能记下失败，所以各自读不出就空着。
+fn first_of(mail: Option<&str>) -> (String, Option<Origin>) {
+    #[derive(Default, Deserialize)]
+    struct Head {
+        #[serde(default, deserialize_with = "lenient")]
+        source: Option<Source>,
+        #[serde(default, deserialize_with = "lenient")]
+        text: String,
+    }
+    let Head { source, text } = mail.and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+    let from = match source {
+        Some(Source::Other { origin, .. }) => Some(origin),
+        Some(Source::User) | None => None,
+    };
+    (text, from)
+}
+
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::Value::deserialize(d).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
 }
 
 /// 还有事要做、在等什么，或者有命令没收尾。失败了的也可能有。
@@ -520,7 +540,6 @@ mod tests {
     use super::*;
     use crate::db::{Db, Schema};
     use crate::models::{Stop, Turn};
-    use crate::sessions::Origin;
 
     #[tokio::test]
     async fn the_size_counts_the_context_since_the_last_summary_and_all_usage() {
@@ -551,7 +570,10 @@ mod tests {
                         }
                         let summary = matches!(body, Body::Summary { .. });
                         let row = (id.to_string(), serde_json::to_string(&body)?, summary);
-                        tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, ?3, 7)", row)?;
+                        tx.execute(
+                            "INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, ?3, 7)",
+                            row,
+                        )?;
                     }
                     sizes.push((context(tx, id)?, usage::of_session(tx, id)?.input));
                 }
@@ -560,6 +582,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sizes, [(None, 0), (Some(105), 100), (None, 330), (Some(45), 370)]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_source_stops_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let steps = SCHEMA.steps.len() - 1;
+        let old =
+            Db::migrate(&path, &[usage::SCHEMA, Schema { domain: "sessions", steps: &SCHEMA.steps[..steps] }]).unwrap();
+        let (agent, id) = (AgentId::new(), SessionId(uuid::Uuid::new_v4()));
+        old.write(move |tx| {
+            create(tx, id, agent, None)?;
+            let mail = serde_json::json!({ "source": { "kind": "other", "label": "不认识" }, "text": "q" });
+            tx.execute(
+                "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)",
+                (id.to_string(), mail.to_string()),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(old);
+        assert!(Db::migrate(&path, &[usage::SCHEMA, SCHEMA]).is_err());
     }
 
     #[tokio::test]
@@ -587,14 +632,21 @@ mod tests {
         old.write(move |tx| {
             create(tx, id, agent, None)?;
             for (label, _) in labels {
-                let body = serde_json::json!({ "kind": "mail", "source": { "kind": "other", "label": label }, "text": "t" });
+                let body =
+                    serde_json::json!({ "kind": "mail", "source": { "kind": "other", "label": label }, "text": "t" });
                 let row = (id.to_string(), body.to_string());
                 tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
             }
             let mail = serde_json::json!({ "source": { "kind": "other", "label": "issue 3" }, "text": "q" });
-            tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (id.to_string(), mail.to_string()))?;
+            tx.execute(
+                "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)",
+                (id.to_string(), mail.to_string()),
+            )?;
             let user = serde_json::json!({ "source": { "kind": "user" }, "text": "u" });
-            tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (id.to_string(), user.to_string()))?;
+            tx.execute(
+                "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)",
+                (id.to_string(), user.to_string()),
+            )?;
             Ok(())
         })
         .await

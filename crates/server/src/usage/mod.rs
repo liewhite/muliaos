@@ -10,7 +10,8 @@ use crate::db::now;
 use crate::models::{ModelRef, Usage};
 use crate::sessions::SessionId;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql"), include_str!("by_session.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql"), include_str!("by_session.sql")] };
 
 pub fn record(tx: &Transaction, agent: AgentId, session: SessionId, model: &ModelRef, used: &Usage) -> Result<()> {
     record_at(tx, agent, session, model, used, now())

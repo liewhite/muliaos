@@ -22,7 +22,7 @@ use muliao_server::agents::AgentId;
 use muliao_server::board::{Actor, Assignee, Draft, IssueId, Patch, Priority, Status};
 use muliao_server::db::After;
 use muliao_server::notices::{Notice, Target};
-use muliao_server::sessions::{Mail, SessionId};
+use muliao_server::sessions::{Mail, Origin, SessionId};
 use muliao_server::triggers::{Check, FireWhen, Fired, How, New, TriggerId};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use reqwest::{Client as Http, Method, Response};
@@ -141,7 +141,7 @@ impl World {
 
     /// 别的来源发给它的。
     fn prompt(&self, agent: AgentId, text: &str) -> SessionId {
-        let mail = Mail::other("测试", text);
+        let mail = Mail::other(Origin::Cli, "测试", text);
         self.server.block(self.server.sessions.create(agent, None, mail)).unwrap()
     }
 

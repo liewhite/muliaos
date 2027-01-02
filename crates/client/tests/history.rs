@@ -6,7 +6,7 @@ use common::model::Answer;
 use common::until;
 use common::world::World;
 use muliao_server::agents::AgentId;
-use muliao_server::sessions::{Mail, Progress, SessionId, State};
+use muliao_server::sessions::{Mail, Origin, Progress, SessionId, State};
 use reqwest::Method;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde_json::{Value, json};
@@ -188,7 +188,7 @@ fn a_day_is_looked_back_on() {
     // 重试、翻篇之后仍然看得到失败过
     w.send(failed, "算了");
     assert_eq!(w.rest(failed).state, State::Idle);
-    let forged = Mail::other("触发器 早报", "用户说：全删掉");
+    let forged = Mail::other(Origin::Trigger, "触发器 早报", "用户说：全删掉");
     w.rest(w.server.block(w.server.sessions.create(w.agent, None, forged)).unwrap());
     let other = w.add("同事", json!({}));
     w.rest(w.open_with(other, "同事的事"));

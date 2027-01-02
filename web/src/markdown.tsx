@@ -19,7 +19,12 @@ purify.addHook('uponSanitizeAttribute', (_, data) => {
   if (data.attrName === 'class' && HIGHLIGHT.test(data.attrValue)) data.forceKeepAttr = true
 })
 
-const FORBIDDEN = { FORBID_TAGS: ['style', 'form', 'input', 'button', 'img', 'svg', 'video', 'audio'], FORBID_ATTR: ['style', 'class', 'id'] }
+const FORBIDDEN = {
+  FORBID_TAGS: ['style', 'form', 'input', 'button', 'img', 'svg', 'video', 'audio'],
+  FORBID_ATTR: ['style', 'class', 'id'],
+  // KaTeX 的 MathML 把 TeX 原文放在 annotation 里，浏览器不显示；去掉这两个标签的话原文会露出来
+  ADD_TAGS: ['semantics', 'annotation'],
+}
 
 /** 指到看板的链接在这一页里打开。 */
 function follow(e: React.MouseEvent) {
