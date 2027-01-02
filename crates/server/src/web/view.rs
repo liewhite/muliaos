@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agents::AgentId;
+use crate::board::IssueId;
 use crate::files;
 use crate::models::{Part, Stop};
 use crate::notices::Target;
@@ -276,6 +277,9 @@ pub struct Saved {
     pub threads: Vec<Thread>,
     /// 它自己是哪个会话委派开出的
     pub parent: Option<String>,
+    /// 它是为哪个 issue 开的
+    #[ts(type = "number | null")]
+    pub issue: Option<i64>,
     pub size: Size,
 }
 
@@ -518,7 +522,7 @@ impl From<Entry> for Item {
 /// `from`：取快照时从哪条起，一条都没有时下次还从它起。
 impl Saved {
     /// `compact_above`：上下文超过多少 token 就压缩。
-    pub fn new(snapshot: Snapshot, from: i64, compact_above: u64) -> Self {
+    pub fn new(snapshot: Snapshot, issue: Option<IssueId>, from: i64, compact_above: u64) -> Self {
         let Snapshot { agent, state, entries, queued, waits, threads, parent, context, used, .. } = snapshot;
         let open = entries.iter().find(|e| e.calls.iter().any(|c| !matches!(c, Progress::Done { .. })));
         let next = open.map(|e| e.id).or_else(|| entries.last().map(|e| e.id + 1)).unwrap_or(from);
@@ -531,6 +535,7 @@ impl Saved {
             waits: waits.into_iter().map(Waiting::from).collect(),
             threads: threads.into_iter().map(Thread::from).collect(),
             parent: parent.map(|id| id.to_string()),
+            issue: issue.map(i64::from),
             size: Size { context, compact_above, input: used.input, output: used.output, cache_read: used.cache_read },
         }
     }

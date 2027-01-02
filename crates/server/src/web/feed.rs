@@ -9,6 +9,8 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 
 use super::ApiError;
 use super::view::{self, Event, Grown, Running, Saved};
+use crate::board::Board;
+use crate::db::Db;
 use crate::models::{Part, ToolCall};
 use crate::sessions::{self, Changed, News, Progress, SessionError, SessionId, Sessions};
 use crate::tools::shown_args;
@@ -39,10 +41,17 @@ struct Watched {
 struct Left;
 
 /// 一直推到页面走了。`watch`：在看哪个会话，编号从几起的还没有。
-pub async fn run(sessions: Sessions, mut commits: watch::Receiver<u64>, watch: Option<(SessionId, i64)>, page: Sent) {
+pub async fn run(
+    sessions: Sessions,
+    board: Board,
+    db: Db,
+    mut commits: watch::Receiver<u64>,
+    watch: Option<(SessionId, i64)>,
+    page: Sent,
+) {
     let mut news = sessions.news();
     let new = |(id, from)| Watched { id, from, last: 0, parts: Vec::new(), acting: Vec::new(), outputs: Vec::new() };
-    let mut feed = Feed { sessions, page, watched: watch.map(new) };
+    let mut feed = Feed { sessions, board, db, page, watched: watch.map(new) };
     // 订阅之后先整个推一次，取快照到订阅之间的变化才不会漏
     let mut pending = Pending::all();
     let mut told = None::<Instant>;
@@ -118,6 +127,8 @@ impl Pending {
 
 struct Feed {
     sessions: Sessions,
+    board: Board,
+    db: Db,
     page: Sent,
     watched: Option<Watched>,
 }
@@ -131,10 +142,15 @@ impl Feed {
         let event = if saved {
             match self.sessions.watch(watched.id, watched.from).await {
                 Ok((snapshot, live)) => {
+                    let (board, id) = (self.board.clone(), watched.id);
+                    let issue = match self.db.read(move |tx| board.issue_of(tx, id)).await {
+                        Ok(issue) => issue,
+                        Err(e) => return self.broken(e).await,
+                    };
                     watched.acting = acting(&snapshot);
                     watched.outputs.clear();
                     watched.last = snapshot.last;
-                    let saved = Saved::new(snapshot, watched.from, self.sessions.compact_above());
+                    let saved = Saved::new(snapshot, issue, watched.from, self.sessions.compact_above());
                     watched.from = saved.next;
                     if live.is_none() {
                         watched.parts.clear();

@@ -243,6 +243,12 @@ pub fn work_of(tx: &Transaction, session: SessionId) -> Result<Option<Worker>> {
     tx.query_row(query, [session.to_string()], worker).optional()?.transpose()
 }
 
+/// 这个会话是为哪个开的，换下来的也算。
+pub fn issue_of(tx: &Transaction, session: SessionId) -> Result<Option<IssueId>> {
+    let query = "SELECT issue FROM worker WHERE session = ?1";
+    Ok(tx.query_row(query, [session.to_string()], |r| r.get(0)).optional()?.map(IssueId))
+}
+
 pub fn add_worker(tx: &Transaction, id: IssueId, agent: AgentId, session: SessionId) -> Result<()> {
     tx.execute(
         "INSERT INTO worker (session, issue, agent, current, nudged) VALUES (?1, ?2, ?3, TRUE, FALSE)",

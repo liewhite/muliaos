@@ -233,7 +233,11 @@ threads: Array<Thread>,
 /**
  * 它自己是哪个会话委派开出的
  */
-parent: string | null, size: Size, };
+parent: string | null, 
+/**
+ * 它是为哪个 issue 开的
+ */
+issue: number | null, size: Size, };
 export type Size = { 
 /**
  * 压缩后还没回复过是 null

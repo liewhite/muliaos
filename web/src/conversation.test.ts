@@ -5,7 +5,7 @@ import { apply, type Conversation } from './conversation'
 const notice = (id: number, text: string): Item => ({ id, at: 0, body: { kind: 'notice', text } })
 const saved = (items: Item[], live: Live | null = null): Event & { kind: 'saved' } => ({
   kind: 'saved',
-  saved: { agent: 'a', state: { kind: 'running' }, queued: [], items, next: 0, waits: [], threads: [], parent: null, size: { context: null, compact_above: 1000, input: 0, output: 0, cache_read: 0 } },
+  saved: { agent: 'a', state: { kind: 'running' }, queued: [], items, next: 0, waits: [], threads: [], parent: null, issue: null, size: { context: null, compact_above: 1000, input: 0, output: 0, cache_read: 0 } },
   live,
 })
 const reply = (restarted: boolean, ...grown: Grown[]): Live => ({ doing: { kind: 'replying', restarted, grown }, retrying: null })

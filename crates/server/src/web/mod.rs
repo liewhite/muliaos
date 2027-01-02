@@ -456,7 +456,7 @@ async fn events(
     let (page, events) = mpsc::channel(8);
     tokio::spawn(async move {
         tokio::select! {
-            () = feed::run(web.0.sessions.clone(), web.0.db.commits(), watch, page) => {}
+            () = feed::run(web.0.sessions.clone(), web.0.board.clone(), web.0.db.clone(), web.0.db.commits(), watch, page) => {}
             () = login::ended(&web, &headers) => {}
         }
     });

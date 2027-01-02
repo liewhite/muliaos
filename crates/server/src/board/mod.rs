@@ -453,6 +453,11 @@ impl Board {
         Ok(all)
     }
 
+    /// 这个会话是为哪个 issue 开的；不是 issue 的会话是 None。
+    pub fn issue_of(&self, tx: &Transaction, session: SessionId) -> Result<Option<IssueId>> {
+        store::issue_of(tx, session)
+    }
+
     pub fn exists(&self, tx: &Transaction, id: IssueId) -> Result<bool> {
         Ok(store::find(tx, id)?.is_some())
     }
