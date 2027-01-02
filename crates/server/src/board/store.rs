@@ -62,6 +62,12 @@ pub fn all(tx: &Transaction) -> Result<BTreeMap<IssueId, Issue>> {
     issues.collect()
 }
 
+/// 指派给用户的。
+pub fn with_user(tx: &Transaction) -> Result<Vec<Issue>> {
+    let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM issue WHERE assignee = ?1"))?;
+    stmt.query_map([USER], issue)?.map(|i| i?).collect()
+}
+
 pub fn find(tx: &Transaction, id: IssueId) -> Result<Option<Issue>> {
     tx.query_row(&format!("SELECT {COLUMNS} FROM issue WHERE id = ?1"), [id.0], issue).optional()?.transpose()
 }

@@ -168,7 +168,7 @@ impl Platform {
         let models = models::Models::new(config.models.clone())?;
         let sessions = sessions::Sessions::new(db.clone(), config.sessions.clone(), timezone.clone());
         let notices = notices::Notices::new(db.clone(), config.push.clone(), models.http().clone(), |tx| {
-            Ok(sessions::cards(tx)?.into_iter().map(|(asked, _)| notices::Target::Session(asked.session)).collect())
+            Ok(sessions::cards(tx)?.len() + board::count_pending(tx)?)
         });
         let board = board::Board::new(db.clone(), sessions.clone(), notices.clone(), timezone.clone());
         let triggers =

@@ -55,8 +55,8 @@ export function Notices({ overview, changes }: { overview: Overview; changes: nu
         )
       }
     >
-      <Todos todos={overview.todos} />
-      {overview.todos.length > 0 && <div className="pt-2 text-sm font-medium text-muted">通知</div>}
+      <Todos todos={overview.todos} handed={overview.handed} />
+      {overview.todos.length + overview.handed.length > 0 && <div className="pt-2 text-sm font-medium text-muted">通知</div>}
       {(trouble ?? error) !== null && <Alert>{trouble ?? error}</Alert>}
       {value === null ? (
         error === null && <CenteredSpinner />

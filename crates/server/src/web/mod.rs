@@ -43,7 +43,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::Platform;
 use crate::agents::{self as crew, AgentId};
-use crate::board::Board;
+use crate::board::{Board, Pending};
 use crate::db::Db;
 use crate::execution::Execution;
 use crate::files::Files;
@@ -278,14 +278,14 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 // ---- 接口 ----
 
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
-    let Inner { db, sessions, notices, models, .. } = &*web.0;
+    let Inner { db, sessions, notices, models, board, .. } = &*web.0;
     let default_model = models.default_model();
-    let notices = notices.clone();
+    let (notices, board) = (notices.clone(), board.clone());
     let look = move |tx: &Transaction| {
         let crew = (crew::all(tx)?, crew::default_agent(tx)?);
-        Ok((crew, sessions::cards(tx)?, notices.badge(tx)?, notices.unread(tx)?))
+        Ok((crew, sessions::cards(tx)?, board.pending(tx)?, notices.badge(tx)?, notices.unread(tx)?))
     };
-    let ((all, default), cards, badge, unread) = db.read(look).await?;
+    let ((all, default), cards, pending, badge, unread) = db.read(look).await?;
     let names: HashMap<_, _> = all.iter().map(|a| (a.id, a.config.name.clone())).collect();
     let sessions = sessions.recent(LISTED).await?.into_iter().map(|l| line(&all, l)).collect();
     let agents = all.into_iter().filter(|a| !a.archived).map(|crew::Agent { id, config, .. }| Agent {
@@ -306,7 +306,15 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         at,
     };
     let todos = cards.into_iter().map(todo).collect();
-    Ok(Json(Overview { agents: agents.collect(), sessions, todos, badge, unread }))
+    let handed = |Pending { issue, wanted, handed }: Pending| {
+        let (by, at, said) = match handed {
+            Some((actor, at, said)) => (actor.agent().and_then(|a| names.get(&a).cloned()), at, Some(said)),
+            None => (None, issue.updated_at, None),
+        };
+        view::Handed { id: issue.id.into(), title: issue.title, wanted: wanted.into(), by, said, at }
+    };
+    let handed = pending.into_iter().map(handed).collect();
+    Ok(Json(Overview { agents: agents.collect(), sessions, todos, handed, badge, unread }))
 }
 
 fn line(agents: &[crew::Agent], line: crate::sessions::Line) -> Line {

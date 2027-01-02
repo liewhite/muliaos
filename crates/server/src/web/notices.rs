@@ -57,7 +57,7 @@ pub fn routes() -> Router<Web> {
 
 async fn list(State(web): State<Web>) -> Result<Json<Vec<Notice>>, ApiError> {
     let notices = web.0.notices.clone();
-    let line = |Received { id, at, unread, notice: notices::Notice { title, body, target, review: _ } }| Notice {
+    let line = |Received { id, at, unread, notice: notices::Notice { title, body, target } }| Notice {
         id,
         at,
         title,
@@ -103,7 +103,6 @@ async fn test(State(web): State<Web>) -> Result<StatusCode, ApiError> {
         title: "测试通知".into(),
         body: "设备上看得到这条，推送就通了。".into(),
         target: Target::Inbox,
-        review: false,
     };
     let send = move |tx: &Transaction| -> anyhow::Result<((), After)> { Ok(((), notices.send(tx, notice)?)) };
     web.0.db.write_after(send).await?;

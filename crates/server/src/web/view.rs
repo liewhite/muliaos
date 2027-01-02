@@ -19,13 +19,50 @@ pub struct Overview {
     pub agents: Vec<Agent>,
     /// 最近有动静的在前
     pub sessions: Vec<Line>,
-    /// 等用户处理的，早的在前
+    /// 等用户处理的卡，早的在前
     pub todos: Vec<Todo>,
-    /// 角标上的数
+    /// 交给用户、在等他处理的 issue，早交的在前
+    pub handed: Vec<Handed>,
+    /// 角标上的数：上面两样的件数加未读通知数
     #[ts(type = "number")]
     pub badge: i64,
     /// 有未读通知指向的：会话、issue 在这里面就是未读
     pub unread: Vec<Target>,
+}
+
+/// 交给用户、在等他处理的一个 issue。
+#[derive(Debug, Serialize, TS)]
+pub struct Handed {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub title: String,
+    pub wanted: Wanted,
+    /// 哪个 agent 交给他的
+    pub by: Option<String>,
+    /// 交接时说要他做什么
+    pub said: Option<String>,
+    /// 什么时候交的，Unix 毫秒
+    #[ts(type = "number")]
+    pub at: i64,
+}
+
+/// 要用户做什么。
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Wanted {
+    /// 审核：通过或打回
+    Review,
+    /// 照交接的话处理
+    Handle,
+}
+
+impl From<crate::board::Wanted> for Wanted {
+    fn from(wanted: crate::board::Wanted) -> Self {
+        match wanted {
+            crate::board::Wanted::Review => Self::Review,
+            crate::board::Wanted::Handle => Self::Handle,
+        }
+    }
 }
 
 /// 等用户处理的一张卡。
@@ -524,6 +561,8 @@ mod tests {
         let types = all![
             Overview,
             Todo,
+            Handed,
+            Wanted,
             AnswerCard,
             Card,
             Question,

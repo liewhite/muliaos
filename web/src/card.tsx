@@ -4,9 +4,10 @@ import { sign } from './keypair'
 import * as passkey from './passkey'
 import { Secretly } from './secret-value'
 import { base64 } from '@scure/base'
-import type { Card, CardReply, Passkey, Question, Todo } from './api/types'
-import { ChevronRight, CircleHelp, Inbox, KeyRound, type LucideIcon, ShieldQuestion } from 'lucide-react'
-import { Alert, CODE_BLOCK, Link, relative, Select, useAction } from './ui'
+import type { Card, CardReply, Handed, Passkey, Question, Todo, Wanted } from './api/types'
+import { ChevronRight, CircleHelp, ClipboardCheck, Inbox, KeyRound, type LucideIcon, ShieldQuestion, SquareKanban } from 'lucide-react'
+import { Markdown } from './markdown'
+import { Alert, buttonCls, CODE_BLOCK, Link, relative, Select, useAction } from './ui'
 
 /** 待办的类别：图标与颜色。 */
 const KINDS: Record<Card['kind'], { Icon: LucideIcon; border: string; tint: string; what: string }> = {
@@ -88,19 +89,67 @@ export function gistOf(card: Card): string {
   }
 }
 
-/** 全部等用户处理的，一件一张卡，就地处理。 */
-export function Todos({ todos }: { todos: Todo[] }) {
-  if (todos.length === 0) return null
+/** 全部等用户处理的：会话里的卡和交给他的 issue，按现状列，处理掉就没了。卡就地处理，审核就地通过。 */
+export function Todos({ todos, handed }: { todos: Todo[]; handed: Handed[] }) {
+  const count = todos.length + handed.length
+  if (count === 0) return null
   return (
     <section aria-label="待你处理" className="flex flex-col gap-2">
       <div className="flex items-center gap-1.5 pt-1 text-sm font-medium">
         <Inbox className="size-4" aria-hidden />
-        待你处理（{todos.length}）
+        待你处理（{count}）
       </div>
       {todos.map((todo) => (
         <AskCard key={todo.mark} session={todo.session} item={todo.item} position={todo.position} mark={todo.mark} card={todo.card} away={{ agent: todo.agent_name, at: todo.at }} />
       ))}
+      {handed.map((issue) => (
+        <HandedCard key={issue.id} issue={issue} />
+      ))}
     </section>
+  )
+}
+
+const WANTED: Record<Wanted, { Icon: LucideIcon; border: string; tint: string; what: string }> = {
+  review: { Icon: ClipboardCheck, border: 'border-accent', tint: 'text-accent', what: '请你审核' },
+  handle: { Icon: SquareKanban, border: 'border-warning/40', tint: 'text-warning', what: '等你处理' },
+}
+
+/** 交给用户的一个 issue：交接的话、去 issue 的链接；审核的就地通过，打回去 issue 页写理由。 */
+function HandedCard({ issue: { id, title, wanted, by, said, at } }: { issue: Handed }) {
+  const { busy, error, run } = useAction()
+  const kind = WANTED[wanted]
+  return (
+    <div className={`flex flex-col gap-2 rounded-xl border ${kind.border} bg-surface p-3 shadow-sm`}>
+      <div className="flex flex-wrap items-center gap-1.5 text-sm">
+        <kind.Icon className={`size-4 shrink-0 ${kind.tint}`} aria-hidden />
+        {by !== null && <span className="font-medium">{by}</span>}
+        <span>{kind.what}</span>
+        <span className="text-muted">{relative(at)}</span>
+        <Link to={{ page: 'issue', id }} className="ml-auto flex items-center gap-0.5 text-xs text-accent hover:underline">
+          去 issue
+          <ChevronRight className="size-3.5" aria-hidden />
+        </Link>
+      </div>
+      <div className="text-sm font-medium">
+        #{id} {title}
+      </div>
+      {said !== null && (
+        <div className="max-h-40 overflow-hidden text-sm text-muted">
+          <Markdown text={said} />
+        </div>
+      )}
+      {error !== null && <Alert>{error}</Alert>}
+      {wanted === 'review' && (
+        <div className="flex gap-2">
+          <button type="button" disabled={busy} onClick={() => void run(() => api.actOnIssue(id, { kind: 'approve' }))} className={buttonCls('primary', 'sm')}>
+            通过
+          </button>
+          <Link to={{ page: 'issue', id, sendBack: true }} className={buttonCls('danger-soft', 'sm')}>
+            打回
+          </Link>
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -10,11 +10,15 @@ agents: Array<Agent>,
  */
 sessions: Array<Line>, 
 /**
- * 等用户处理的，早的在前
+ * 等用户处理的卡，早的在前
  */
 todos: Array<Todo>, 
 /**
- * 角标上的数
+ * 交给用户、在等他处理的 issue，早交的在前
+ */
+handed: Array<Handed>, 
+/**
+ * 角标上的数：上面两样的件数加未读通知数
  */
 badge: number, 
 /**
@@ -34,6 +38,20 @@ mark: string,
  * 什么时候问的，Unix 毫秒
  */
 at: number, };
+export type Handed = { id: number, title: string, wanted: Wanted, 
+/**
+ * 哪个 agent 交给他的
+ */
+by: string | null, 
+/**
+ * 交接时说要他做什么
+ */
+said: string | null, 
+/**
+ * 什么时候交的，Unix 毫秒
+ */
+at: number, };
+export type Wanted = "review" | "handle";
 export type AnswerCard = { item: number, position: number, 
 /**
  * 看到的是哪张卡：它的 `mark`

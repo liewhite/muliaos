@@ -134,7 +134,7 @@ impl World {
 
     fn notify(&self, body: &str) {
         let (notices, body) = (self.server.platform.notices.clone(), body.to_string());
-        let notice = Notice { title: "说一声".into(), body, target: Target::Inbox, review: false };
+        let notice = Notice { title: "说一声".into(), body, target: Target::Inbox };
         let send = move |tx: &Transaction| Ok(((), notices.send(tx, notice)?));
         self.server.block(self.server.db.write_after(send)).unwrap();
     }
@@ -263,8 +263,10 @@ fn a_notice_already_seen_is_not_pushed_later() {
 }
 
 #[test]
-fn an_issue_handed_to_the_user_says_what_to_do() {
+fn an_issue_handed_to_the_user_is_pushed_not_noted() {
+    let service = PushService::start(|_, _| 201);
     let w = World::new(|_, _| Answer::Say("好"));
+    let phone = Phone::with_push(&w, "one", &service);
     let (agent, session) = (w.agent, w.prompt(w.agent, "闲着"));
     w.rest(session);
     let board = w.server.platform.board.clone();
@@ -285,14 +287,26 @@ fn an_issue_handed_to_the_user_says_what_to_do() {
     };
     let id = w.server.block(w.server.db.write_after(file)).unwrap();
     let by = Actor::Agent { agent, session: Some(session) };
+    let target = json!({ "kind": "issue", "id": 1 });
+    let pushed = |title: &str, review: bool, badge: i64| json!({ "title": title, "body": "看看结果", "target": target, "review": review, "badge": badge });
+
+    // 要他现在做的：进待处理，推一条，不记成通知
     w.hand_over(id, Status::InReview, by.clone(), Some("看看结果"));
-    w.hand_over(id, Status::Blocked, by, Some("看看结果"));
+    until("it is pushed", || service.count("one") == 1);
+    w.hand_over(id, Status::Blocked, by.clone(), Some("看看结果"));
+    until("it is pushed", || service.count("one") == 2);
     w.hand_over(id, Status::InReview, Actor::User, None);
-    let told: Vec<_> = w.notices().into_iter().map(|n| (n.title, n.body, n.target, n.review)).collect();
-    let target = || Target::Issue(id.into());
-    let expected = [("待你审核 · #1 修水管", true), ("等你处理 · #1 修水管", false)];
-    let expected = expected.map(|(title, review)| (title.to_string(), "看看结果".to_string(), target(), review));
-    assert_eq!(told, expected, "what the user does himself is no news");
+    let expected = [pushed("待你审核 · #1 修水管", true, 1), pushed("等你处理 · #1 修水管", false, 1)];
+    assert_eq!(phone.shown(&service), expected, "what the user does himself is no news");
+    assert!(w.notices().is_empty());
+    assert_eq!(phone.get(&w, "overview")["badge"], 1);
+
+    // 留给他以后定的：只是告诉他一声
+    w.hand_over(id, Status::Backlog, by, Some("看看结果"));
+    until("it is pushed", || service.count("one") == 3);
+    let told: Vec<_> = w.notices().into_iter().map(|n| (n.title, n.body, n.target)).collect();
+    assert_eq!(told, [("留给你以后定 · #1 修水管".into(), "看看结果".into(), Target::Issue(id.into()))]);
+    assert_eq!(phone.get(&w, "overview")["badge"], 1, "the notice, nothing to do now");
 
     let board = w.server.platform.board.clone();
     w.server.block(w.server.db.write_after(move |tx| Ok(((), board.remove(tx, id)?)))).unwrap();
@@ -311,8 +325,7 @@ fn an_agent_can_notify_the_user() {
     let id = w.prompt(w.agent, "盯着快递");
     let said = format!("{:?}", w.rest(id).entries);
     assert!(said.contains("已通知用户") && said.contains("标题要有"), "{said}");
-    let notice =
-        Notice { title: "到货了".into(), body: "在楼下".into(), target: Target::Session(id), review: false };
+    let notice = Notice { title: "到货了".into(), body: "在楼下".into(), target: Target::Session(id) };
     assert_eq!(w.notices(), [notice]);
 }
 

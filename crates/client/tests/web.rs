@@ -285,8 +285,16 @@ fn the_board_is_run_from_the_page() {
     let handed = detail["events"].as_array().unwrap().iter().find(|e| e["said"] == true).unwrap();
     assert_eq!((&handed["body"], &handed["who"]), (&json!("请审"), &json!("工人")));
     assert_eq!(handed["session"], detail["workers"][0]["session"]);
+    // 在待处理里，不是通知
+    let overview = page.get("overview");
+    let pending = &overview["handed"][0];
+    let said = (&pending["id"], &pending["wanted"], &pending["by"], &pending["said"]);
+    assert_eq!(said, (&json!(1), &json!("review"), &json!("工人"), &json!("请审")));
+    assert_eq!((&overview["badge"], page.get("notices")), (&json!(1), json!([])));
     assert_eq!(act(1, json!({ "kind": "send_back", "reason": " " })), 400);
     assert_eq!(act(1, json!({ "kind": "edit", "title": "改了", "assignee": { "kind": "nobody" } })), 204);
+    let overview = page.get("overview");
+    assert_eq!((&overview["handed"], &overview["badge"]), (&json!([]), &json!(0)), "handled, it is gone");
     assert_eq!(page.get("issues/1")["issue"]["assignee"], Value::Null);
     assert_eq!(act(1, json!({ "kind": "approve" })), 400, "it is not with the user any more");
     assert_eq!(act(1, json!({ "kind": "comment", "text": "算了" })), 204);
@@ -349,6 +357,7 @@ fn files_and_cards_go_through_the_page() {
     until("the card shows up", || page.get("overview")["todos"].as_array().unwrap().len() == 1);
     let overview = page.get("overview");
     assert_eq!(overview["sessions"][0]["state"]["kind"], "waiting");
+    assert_eq!((&overview["badge"], page.get("notices")), (&json!(1), json!([])), "a card is not a notice");
     let todo = &overview["todos"][0];
     assert_eq!((todo["session"].as_str().unwrap(), &todo["card"]["kind"]), (id, &json!("questions")));
     assert_eq!(page.status(Method::DELETE, &format!("sessions/{id}"), None), 409, "it is still busy");

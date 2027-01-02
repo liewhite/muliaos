@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::agents::{self, AgentId};
 use crate::db::{After, Db};
 use crate::files::File;
-use crate::notices::{self, Notice, Notices, Target};
+use crate::notices::{self, Actions, Notice, Notices, Target};
 use crate::refuse;
 use crate::sessions::{self, Ended, Mail, Origin, SessionError, SessionId, Sessions, State, Watcher};
 use render::Reader;
@@ -101,6 +101,48 @@ impl Status {
             Self::Backlog | Self::InProgress | Self::InReview | Self::Blocked => false,
         }
     }
+
+    /// 在用户手上时要他做什么。
+    fn for_user(self) -> ForUser {
+        match self {
+            Self::InReview => ForUser::Now(Wanted::Review),
+            Self::Blocked | Self::InProgress => ForUser::Now(Wanted::Handle),
+            Self::Backlog => ForUser::Later,
+            Self::Done | Self::Cancelled => ForUser::Nothing,
+        }
+    }
+}
+
+/// 在用户手上的 issue 要他做什么。
+enum ForUser {
+    /// 在等他：列在待处理里
+    Now(Wanted),
+    /// 留给他以后定：只告诉他一声
+    Later,
+    Nothing,
+}
+
+/// 等用户现在做的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// 审核，通过或打回
+    Review,
+    /// 照交接的话去处理
+    Handle,
+}
+
+/// 交给用户、在等他处理的一个 issue。
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub issue: Issue,
+    pub wanted: Wanted,
+    /// 最近一次交给他的：谁、什么时候、要他做什么；用户自己指派给自己的没有
+    pub handed: Option<(Actor, i64, String)>,
+}
+
+/// 交给用户、在等他处理的有几个。
+pub fn count_pending(tx: &Transaction) -> Result<usize> {
+    Ok(store::with_user(tx)?.iter().filter(|i| matches!(i.status.for_user(), ForUser::Now(_))).count())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +193,7 @@ pub enum Actor {
 }
 
 impl Actor {
-    fn agent(&self) -> Option<AgentId> {
+    pub fn agent(&self) -> Option<AgentId> {
         match self {
             Self::User | Self::Platform => None,
             Self::Agent { agent, .. } => Some(*agent),
@@ -394,6 +436,21 @@ impl Board {
         let mut rows = all.values().map(|issue| row(tx, issue.clone(), upstream(issue))).collect::<Result<Vec<_>>>()?;
         rows.sort_by_key(|r| std::cmp::Reverse((r.issue.updated_at, r.issue.id)));
         Ok(rows)
+    }
+
+    /// 交给用户、在等他处理的，早交的在前。
+    pub fn pending(&self, tx: &Transaction) -> Result<Vec<Pending>> {
+        let mut all = Vec::new();
+        for issue in store::with_user(tx)? {
+            let ForUser::Now(wanted) = issue.status.for_user() else { continue };
+            let handed = history(tx, issue.id)?.into_iter().rev().find_map(|Event { at, actor, what, .. }| {
+                let Activity::HandedOver { text } = what else { return None };
+                Some((actor, at, text))
+            });
+            all.push(Pending { issue, wanted, handed });
+        }
+        all.sort_by_key(|p| p.handed.as_ref().map_or(p.issue.updated_at, |(_, at, _)| *at));
+        Ok(all)
     }
 
     pub fn exists(&self, tx: &Transaction, id: IssueId) -> Result<bool> {
@@ -690,7 +747,7 @@ impl Board {
         Ok((Reach { issue: issue.id, handling, sent: Some(sent) }, after))
     }
 
-    /// 刚交给用户的，通知他。
+    /// 刚交给用户的：要他现在做的进了待处理，推一条提醒；留给他以后定的记成通知。
     fn tell_user(&self, tx: &Transaction, issue: &Issue, new: &[Activity]) -> Result<After> {
         let handed = new.iter().find_map(|what| match what {
             Activity::HandedOver { text } => Some(text.clone()),
@@ -711,10 +768,18 @@ impl Board {
             | Activity::DeliveryFailed { .. } => None,
         });
         let Some(body) = handed else { return Ok(After::default()) };
-        let review = issue.status == Status::InReview;
-        let what = if review { "待你审核" } else { "等你处理" };
-        let title = format!("{what} · {} {}", issue.id, issue.title);
-        self.notices.send(tx, Notice { title, body, target: Target::Issue(issue.id.0), review })
+        let notice = |what| Notice {
+            title: format!("{what} · {} {}", issue.id, issue.title),
+            body,
+            target: Target::Issue(issue.id.0),
+        };
+        match issue.status.for_user() {
+            ForUser::Now(Wanted::Review) => self.notices.remind(tx, notice("待你审核"), Actions::Review),
+            ForUser::Now(Wanted::Handle) => self.notices.remind(tx, notice("等你处理"), Actions::Open),
+            ForUser::Later => self.notices.send(tx, notice("留给你以后定")),
+            // 交接只发生在没结束的上
+            ForUser::Nothing => Ok(After::default()),
+        }
     }
 
     /// 投进这个 agent 处理这个 issue 的会话，没有就开一个。

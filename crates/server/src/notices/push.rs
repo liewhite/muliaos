@@ -1,6 +1,6 @@
 //! Web Push：把通知加密后交给各台设备的推送服务（RFC 8030、8291、8292）。
 //!
-//! 每条通知、每台设备各送各的，要送的排在库里，所以服务端重启、某台设备的服务不通都不耽误别的。
+//! 每次推送、每台设备各送各的，要送的排在库里，所以服务端重启、某台设备的服务不通都不耽误别的。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use web_push_native::p256::elliptic_curve::Generate;
 use web_push_native::p256::{PublicKey, SecretKey};
 
 use super::store::{self, Delivery, Parcel};
-use super::{Notice, Notices, Received, Target};
+use super::{Notice, Notices, Target};
 use crate::db::{After, now};
 use crate::refuse;
 
@@ -55,7 +55,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// 第一次失败后等多久再试，以后翻倍。
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
-/// 通知发出这么久还送不到就算了。
+/// 要推的过了这么久还送不到就算了。
 const GIVE_UP: Duration = Duration::from_secs(30 * 60);
 /// 平台自己出了错，过多久再来。
 const AGAIN: Duration = Duration::from_secs(10);
@@ -250,11 +250,11 @@ impl Notices {
                     nap = nap.min(Duration::from_millis((at - now) as u64));
                     continue;
                 }
-                flying.insert(delivery.clone());
+                flying.insert(delivery);
                 let me = self.clone();
                 tasks.spawn(async move {
                     if let Err(e) = me.deliver_one(&delivery).await {
-                        tracing::error!(notice = delivery.notice, "push a notice: {e:#}");
+                        tracing::error!(delivery, "push a notice: {e:#}");
                         sleep(AGAIN).await;
                     }
                     delivery
@@ -274,32 +274,34 @@ impl Notices {
 
     async fn deliver_one(&self, delivery: &Delivery) -> Result<()> {
         let push = self.0.push.as_ref().context("push is not configured")?;
-        let (me, which) = (self.clone(), delivery.clone());
-        let look = move |tx: &Transaction| Ok((store::parcel(tx, &which)?, me.badge(tx)?));
-        let (Some(Parcel { notice, device, failures }), badge) = self.0.db.read(look).await? else { return Ok(()) };
-        let Received { id, at, notice: Notice { title, body, target, review }, .. } = notice;
-        let payload = Payload { title: &title, body: &body, target: &target, review, badge };
+        let (me, id) = (self.clone(), *delivery);
+        let look = move |tx: &Transaction| Ok((store::parcel(tx, id)?, me.badge(tx)?));
+        let (Some(Parcel { notice, actions, at, device, failures }), badge) = self.0.db.read(look).await? else {
+            return Ok(());
+        };
+        let Notice { title, body, target } = notice;
+        let payload = Payload { title: &title, body: &body, target: &target, review: actions.review(), badge };
         let sent = push.send(self.key(push).await?, &device, serde_json::to_vec(&payload)?).await?;
 
-        let (which, service) = (delivery.clone(), device.service());
+        let (service, endpoint) = (device.service(), device.endpoint);
         let record = move |tx: &Transaction| match sent {
-            Sent::Delivered => store::finish(tx, &which),
+            Sent::Delivered => store::finish(tx, id),
             Sent::Gone => {
                 tracing::info!("a subscription at {service} has ended");
-                store::unregister(tx, &which.device)
+                store::unregister(tx, &endpoint)
             }
             Sent::Rejected(why) => {
-                tracing::error!(notice = id, "{service} refused a push: {why}");
-                store::finish(tx, &which)
+                tracing::error!(delivery = id, "{service} refused a push: {why}");
+                store::finish(tx, id)
             }
             Sent::Later { why, wait } => {
                 let next = now() + pause(failures, wait).as_millis() as i64;
                 if next > at + GIVE_UP.as_millis() as i64 {
-                    tracing::warn!(notice = id, "{service} is still failing, giving up: {why}");
-                    return store::finish(tx, &which);
+                    tracing::warn!(delivery = id, "{service} is still failing, giving up: {why}");
+                    return store::finish(tx, id);
                 }
-                tracing::info!(notice = id, "{service} failed, trying again later: {why}");
-                store::postpone(tx, &which, next)
+                tracing::info!(delivery = id, "{service} failed, trying again later: {why}");
+                store::postpone(tx, id, next)
             }
         };
         self.0.db.write(record).await

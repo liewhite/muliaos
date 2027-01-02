@@ -31,7 +31,7 @@ pub fn notify_user(notices: &Notices) -> Tool {
                     if !fits(&title, TITLE) || !fits(&body, BODY) {
                         refuse!("标题要有 1 到 {TITLE} 个字，正文要有 1 到 {BODY} 个字");
                     }
-                    let notice = Notice { title, body, target: Target::Session(context.session), review: false };
+                    let notice = Notice { title, body, target: Target::Session(context.session) };
                     Ok((Output::ok("已通知用户"), notices.send(tx, notice)?))
                 }))
             }

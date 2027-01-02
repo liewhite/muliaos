@@ -1,4 +1,7 @@
-//! 通知：告诉用户一件事，点开去哪，看过没有；并推到他的各台设备（[`push`]）。设计见 docs/rewrite.md「通知」。
+//! 通知：告诉用户发生过的一件事，点开去哪，看过没有；并推到他的各台设备（[`push`]）。设计见 docs/rewrite.md「通知」。
+//!
+//! 等用户处理的事（卡、交给他的 issue）不是通知：它们按现状列在待处理里，处理掉就没了；这里只在它出现时推一条（[`Notices::remind`]），
+//! 再把件数算进角标。
 //!
 //! 在会话之上、看板和触发器之下：会话歇下时来告诉它（[`Watcher`]），别的领域在自己的事务里 [`Notices::send`]。
 
@@ -41,8 +44,25 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub target: Target,
+}
+
+/// 推到设备上的横幅带什么按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actions {
+    /// 只能点开
+    Open,
     /// 请他审核 `target` 这个 issue：横幅上就能通过或打回
-    pub review: bool,
+    Review,
+}
+
+impl Actions {
+    /// 横幅上带不带「通过」「打回」，也是存下的写法。
+    fn review(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::Review => true,
+        }
+    }
 }
 
 /// 收件箱里的一条。
@@ -59,23 +79,23 @@ pub struct Received {
 const TITLE: usize = 120;
 const BODY: usize = 600;
 
-/// 在等用户处理的事，各在哪一页：也算进角标。
-pub type Todos = fn(&Transaction) -> Result<Vec<Target>>;
+/// 在等用户处理的有几件：算进角标。
+pub type Pending = fn(&Transaction) -> Result<usize>;
 
 #[derive(Clone)]
 pub struct Notices(Arc<Inner>);
 
 struct Inner {
     db: Db,
-    todos: Todos,
+    pending: Pending,
     /// 没有配置推送就没有
     push: Option<push::Push>,
 }
 
 impl Notices {
     /// 推送要等 [`Self::start`]。`http`：经它出去。
-    pub fn new(db: Db, settings: Option<Settings>, http: reqwest::Client, todos: Todos) -> Self {
-        Self(Arc::new(Inner { db, todos, push: settings.map(|settings| push::Push::new(settings, http)) }))
+    pub fn new(db: Db, settings: Option<Settings>, http: reqwest::Client, pending: Pending) -> Self {
+        Self(Arc::new(Inner { db, pending, push: settings.map(|settings| push::Push::new(settings, http)) }))
     }
 
     /// 开始推送，接着送上次没送到的。要在 tokio 里调，只能一次。
@@ -87,14 +107,20 @@ impl Notices {
 
     /// 在调用方的事务里发一条：记下了就一定会推。太长的截断。
     pub fn send(&self, tx: &Transaction, notice: Notice) -> Result<After> {
-        let notice = Notice {
-            title: text::clip(&text::title(&notice.title), TITLE),
-            body: text::clip(notice.body.trim(), BODY),
-            ..notice
-        };
+        let notice = clipped(notice);
         let id = store::insert(tx, &notice)?;
+        self.push(tx, &notice, Actions::Open, Some(id))
+    }
+
+    /// 有一件事开始等用户处理了：只推到设备上，不记成通知。
+    pub fn remind(&self, tx: &Transaction, notice: Notice, actions: Actions) -> Result<After> {
+        self.push(tx, &clipped(notice), actions, None)
+    }
+
+    /// `record`：记下的那条通知，看过了就不用推了。
+    fn push(&self, tx: &Transaction, notice: &Notice, actions: Actions, record: Option<i64>) -> Result<After> {
         let Some(push) = &self.0.push else { return Ok(After::default()) };
-        store::enqueue(tx, id)?;
+        store::enqueue(tx, notice, actions, record)?;
         Ok(push.wake())
     }
 
@@ -108,15 +134,12 @@ impl Notices {
         store::unread(tx)
     }
 
-    /// 角标上的数。
+    /// 角标上的数：待处理的件数加未读通知数。
     pub fn badge(&self, tx: &Transaction) -> Result<i64> {
-        let unread = store::unread(tx)?;
-        // 出卡时已经发过通知，没看过的算在未读里
-        let more = (self.0.todos)(tx)?.into_iter().filter(|target| !unread.contains(target)).count();
-        Ok(store::count_unread(tx)? + more as i64)
+        Ok((self.0.pending)(tx)? as i64 + store::count_unread(tx)?)
     }
 
-    /// 用户打开了这个页面。还没推出去的也不用推了。
+    /// 用户打开了这个页面。指向它、还没推出去的也不用推了。
     pub fn read(&self, tx: &Transaction, target: &Target) -> Result<()> {
         store::read(tx, target)
     }
@@ -125,6 +148,11 @@ impl Notices {
     pub fn read_through(&self, tx: &Transaction, id: i64) -> Result<()> {
         store::read_through(tx, id)
     }
+}
+
+/// 标题、正文太长的截断。
+fn clipped(Notice { title, body, target }: Notice) -> Notice {
+    Notice { title: text::clip(&text::title(&title), TITLE), body: text::clip(body.trim(), BODY), target }
 }
 
 /// 这个页面没有了，指向它的通知一起删掉。
@@ -145,19 +173,14 @@ impl Watcher for Notices {
         };
         let name = agents::get(tx, agent)?.config.name;
         let title = format!("{name} · {}{suffix}", text::title(&first));
-        self.send(tx, Notice { title, body, target: Target::Session(session), review: false })
+        self.send(tx, Notice { title, body, target: Target::Session(session) })
     }
 
-    /// 出了一张卡等他处理。
+    /// 出了一张卡等他处理：卡在待处理里，这里只推一条。
     fn asked(&self, tx: &Transaction, session: SessionId, card: &Card) -> Result<After> {
         let name = agents::get(tx, sessions::last_run(tx, session)?.agent)?.config.name;
-        let notice = Notice {
-            title: format!("{name} 在等你"),
-            body: card.gist(),
-            target: Target::Session(session),
-            review: false,
-        };
-        self.send(tx, notice)
+        let notice = Notice { title: format!("{name} 在等你"), body: card.gist(), target: Target::Session(session) };
+        self.remind(tx, notice, Actions::Open)
     }
 
     fn removed(&self, tx: &Transaction, session: SessionId) -> Result<()> {

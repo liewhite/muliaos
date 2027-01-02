@@ -142,7 +142,7 @@ pub fn notices(old: &Old, tx: &Transaction, report: &mut Report) -> Result<()> {
                 Target::Inbox
             }
         };
-        let notice = Notice { title, body, target, review: false };
+        let notice = Notice { title, body, target };
         notices::restore(tx, &Received { id, at, unread, notice })?;
     }
     for _ in 0..old.count("SELECT count(*) FROM push_subscription")? {

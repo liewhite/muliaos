@@ -99,7 +99,7 @@ impl Backups {
             Some(_) => format!("上一次从异地恢复成功是 {hours} 小时前。这之后的数据可能没有备份，去看看备份任务。"),
             None => format!("开始备份 {hours} 小时了，还没有一次从异地恢复成功。去看看备份任务。"),
         };
-        let notice = Notice { title: "异地备份出问题了".into(), body, target: Target::Inbox, review: false };
+        let notice = Notice { title: "异地备份出问题了".into(), body, target: Target::Inbox };
         self.notices.send(tx, notice)
     }
 }
@@ -152,7 +152,7 @@ mod tests {
 
     /// 过了 `later` 再看一眼，一共告诉过用户几次。
     async fn told(db: &Db, later: i64) -> usize {
-        let notices = Notices::new(db.clone(), None, reqwest::Client::new(), |_| Ok(vec![]));
+        let notices = Notices::new(db.clone(), None, reqwest::Client::new(), |_| Ok(0));
         let backups = Backups::new(db.clone(), notices.clone());
         db.write_after(move |tx| Ok(((), backups.look(tx, now() + later)?))).await.unwrap();
         db.read(move |tx| Ok(notices.recent(tx, 99)?.len())).await.unwrap()

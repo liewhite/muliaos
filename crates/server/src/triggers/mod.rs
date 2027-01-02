@@ -476,7 +476,7 @@ impl Triggers {
     }
 
     fn tell_user(&self, tx: &Transaction, title: String, body: String, target: Target) -> Result<After> {
-        self.0.notices.send(tx, Notice { title, body, target, review: false })
+        self.0.notices.send(tx, Notice { title, body, target })
     }
 
     /// 开一个新会话，记在触发器上（由调用方存）。
