@@ -229,8 +229,8 @@ fn default_ca() -> String {
     "SSH_CA".into()
 }
 
-/// 证书最长多少分钟。旧钥匙也按它清理。
-const LONGEST: u32 = 7 * 24 * 60;
+/// 证书最长多少分钟：33 天，每月续签一次还留几天余量（用户定，#2805）。旧钥匙也按它清理。
+const LONGEST: u32 = 33 * 24 * 60;
 
 fn ssh_certificate(db: &Db, vault: &Vault) -> Tool {
     let (db, vault) = (db.clone(), vault.clone());
