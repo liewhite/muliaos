@@ -198,7 +198,11 @@ pub fn asks(tx: &Transaction, id: Option<SessionId>) -> Result<Vec<Asked>> {
 
 const LINES: &str = "SELECT id, coalesce(
    (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
-   (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at
+   (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at,
+ CASE WHEN EXISTS (SELECT 1 FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail')
+   THEN (SELECT body ->> '$.source.label' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1)
+   ELSE (SELECT mail ->> '$.source.label' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1) END,
+ model
  FROM session";
 
 /// 最近有动静的在前；委派开出的在发起它的会话里看，不在这里。
@@ -214,11 +218,12 @@ pub fn line(tx: &Transaction, id: SessionId) -> Result<Line> {
 
 fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<Line>> {
     let mut stmt = tx.prepare(&format!("{LINES} {which}"))?;
-    let rows = stmt.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))?;
     rows.map(|row| {
-        let (id, first, at) = row?;
+        let (id, first, at, from, model) = row?;
         let id = id.parse()?;
-        Ok(Line { id, agent: agent(tx, id)?, state: state(tx, id)?, first, at })
+        let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
+        Ok(Line { id, agent: agent(tx, id)?, state: state(tx, id)?, first, from, model, at })
     })
     .collect()
 }
@@ -532,5 +537,37 @@ mod tests {
         let totals = new.read(|tx| usage::totals(tx, 7..8)).await.unwrap();
         let used = Usage { input: 30, output: 2, cache_read: 4, cache_write: 6 };
         assert_eq!(totals, [usage::Total { agent, model: "a:b".into(), requests: 2, used }]);
+    }
+
+    #[tokio::test]
+    async fn a_line_says_where_the_first_mail_came_from_and_the_chosen_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::migrate(&dir.path().join("t.db"), &[usage::SCHEMA, SCHEMA]).unwrap();
+        let agent = AgentId::new();
+        let (mine, theirs, empty) = (SessionId(uuid::Uuid::new_v4()), SessionId(uuid::Uuid::new_v4()), SessionId(uuid::Uuid::new_v4()));
+        let model: ModelRef = "a:b".parse().unwrap();
+        let lines = db
+            .write(move |tx| {
+                create(tx, mine, agent, Some(&model))?;
+                create(tx, theirs, agent, None)?;
+                create(tx, empty, agent, None)?;
+                let mails = [(mine, Mail::user("hi")), (theirs, Mail::other("触发器 daily", "go")), (theirs, Mail::user("later"))];
+                for (id, mail) in mails {
+                    let row = (id.to_string(), serde_json::to_string(&Body::Mail(mail))?);
+                    tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
+                }
+                Ok([line(tx, mine)?, line(tx, theirs)?, line(tx, empty)?])
+            })
+            .await
+            .unwrap();
+        let seen = lines.map(|l| (l.first, l.from, l.model.map(|m| m.to_string())));
+        assert_eq!(
+            seen,
+            [
+                ("hi".into(), None, Some("a:b".into())),
+                ("go".into(), Some("触发器 daily".into()), None),
+                (String::new(), None, None)
+            ]
+        );
     }
 }

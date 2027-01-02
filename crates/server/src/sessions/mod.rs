@@ -236,6 +236,10 @@ pub struct Line {
     pub state: State,
     /// 收到的第一条消息；还没有就是空的
     pub first: String,
+    /// 第一条消息从哪来（[`Source::Other`] 的名字）；用户发的、还没有消息的是 None
+    pub from: Option<String>,
+    /// 建会话时指定的模型；None 是跟着 agent
+    pub model: Option<ModelRef>,
     /// 最近一次有动静，Unix 毫秒
     pub at: i64,
 }

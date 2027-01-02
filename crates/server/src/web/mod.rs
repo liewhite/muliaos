@@ -312,6 +312,8 @@ fn line(agents: &[crew::Agent], line: crate::sessions::Line) -> Line {
         agent: line.agent.to_string(),
         agent_name: agents.iter().find(|a| a.id == line.agent).map(|a| a.config.name.clone()).unwrap_or_default(),
         title: title(&line.first),
+        from: line.from,
+        model: line.model.map(|m| m.to_string()),
         state: line.state.into(),
         at: line.at,
     }

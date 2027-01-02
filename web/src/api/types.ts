@@ -147,7 +147,15 @@ export type Line = { id: string, agent: string,
 /**
  * 归档的 agent 也有名字
  */
-agent_name: string, title: string, state: State, 
+agent_name: string, title: string, 
+/**
+ * 第一条消息从哪来，如「触发器 daily」「issue 12」；用户发的是 null
+ */
+from: string | null, 
+/**
+ * 建会话时指定的 `<服务商>:<模型名>`；null 是跟着 agent
+ */
+model: string | null, state: State, 
 /**
  * Unix 毫秒
  */

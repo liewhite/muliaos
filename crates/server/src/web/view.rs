@@ -132,6 +132,10 @@ pub struct Line {
     /// 归档的 agent 也有名字
     pub agent_name: String,
     pub title: String,
+    /// 第一条消息从哪来，如「触发器 daily」「issue 12」；用户发的是 null
+    pub from: Option<String>,
+    /// 建会话时指定的 `<服务商>:<模型名>`；null 是跟着 agent
+    pub model: Option<String>,
     pub state: State,
     /// Unix 毫秒
     #[ts(type = "number")]

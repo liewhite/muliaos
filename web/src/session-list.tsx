@@ -163,6 +163,18 @@ function Found({ q, changes, mine, card }: { q: string; changes: number; mine: (
   )
 }
 
+/** 会话从哪来的小标签：第一条消息的来源（服务端 Mail::other 的名字）。 */
+function originTag(from: string | null): string {
+  if (from === null) return '对话'
+  if (from.startsWith('触发器')) return '触发'
+  if (from.startsWith('issue')) return 'Issue'
+  if (from.startsWith('agent ')) return '委派'
+  return from
+}
+
+/** 模型 `<服务商>:<模型名>` 只显示模型名。 */
+const modelName = (m: string) => m.slice(m.indexOf(':') + 1)
+
 const STATE_CARD: Record<Work, string> = {
   running: 'border-l-4 border-accent bg-accent/5',
   waiting: 'border-l-4 border-accent/40',
@@ -189,6 +201,14 @@ function SessionCard({ line, excerpt, withAgent, active, unread }: { line: Line;
           </div>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {withAgent && <Chip look="secondary">{line.agent_name}</Chip>}
+            <Chip look="secondary">{originTag(line.from)}</Chip>
+            {line.model !== null && (
+              <span title={`建会话时指定的模型：${line.model}`} className="contents">
+                <Chip tone="accent" className="shrink-0">
+                  {modelName(line.model)}
+                </Chip>
+              </span>
+            )}
             {work === 'running' && <Chip tone="accent">运行中</Chip>}
             {work === 'waiting' && <Chip>等待中</Chip>}
             {work === 'failed' && <Chip tone="danger">失败</Chip>}
