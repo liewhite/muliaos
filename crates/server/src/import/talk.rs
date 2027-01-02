@@ -260,7 +260,7 @@ fn mail(Letter { source, text, files, .. }: Letter, uploads: &Uploads, report: &
     (0..lost).for_each(|_| report.note(Section::Skipped, "消息的附件：旧系统里已经没有记录"));
     let mail = match source.label() {
         None => Mail::user(text),
-        Some(label) => Mail::other(label, text),
+        Some((origin, label)) => Mail::other(origin, label, text),
     };
     Mail { attachments: found.into_iter().flatten().collect(), ..mail }
 }

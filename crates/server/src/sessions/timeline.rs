@@ -136,7 +136,7 @@ pub fn messages(visible: &[Entry], ready: &Pictures) -> Vec<Message> {
             Body::Mail(Mail { source, text, attachments }) => {
                 let text = match source {
                     Source::User => text.clone(),
-                    Source::Other { label } => format!("[来自{label}]\n{text}"),
+                    Source::Other { label, .. } => format!("[来自{label}]\n{text}"),
                 };
                 let files = attachments.iter().flat_map(|file| {
                     let picture = Some(file).filter(|f| f.is_image()).and_then(see);

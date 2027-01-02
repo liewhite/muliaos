@@ -26,7 +26,7 @@ use crate::db::{After, Db, now};
 use crate::execution::Execution;
 use crate::notices::{self, Notice, Notices, Target};
 use crate::refuse;
-use crate::sessions::{self, Mail, SessionError, SessionId, Sessions};
+use crate::sessions::{self, Mail, Origin, SessionError, SessionId, Sessions};
 use crate::vault::{self, Purpose, Vault};
 use check::Verdict;
 pub use how::{Check, FireWhen, How};
@@ -546,7 +546,7 @@ fn page(trigger: &Trigger) -> Target {
 }
 
 fn mail(trigger: &Trigger, text: String) -> Mail {
-    Mail::other(format!("触发器 {}", trigger.name), text)
+    Mail::other(Origin::Trigger, format!("触发器 {}", trigger.name), text)
 }
 
 /// 上一次开的会话还没做完，不能再开。

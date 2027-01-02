@@ -1,11 +1,12 @@
-import { BellRing, LogOut, SunMoon } from 'lucide-react'
+import { BellRing, LogOut, ShieldCheck, SunMoon, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import * as api from './api/client'
 import { setBadge, type Standing, standing, subscribe, unsubscribe } from './device'
+import { useFetched } from './feed'
 import { Page } from './shell'
-import { Alert, buttonCls, Card, Segmented, Spinner, useAction } from './ui'
+import { Alert, buttonCls, Card, Chip, IconBtn, Missing, Segmented, Spinner, time, useAction } from './ui'
 
-export function Settings({ signedOut }: { signedOut: () => void }) {
+export function Settings({ signedOut, changes }: { signedOut: () => void; changes: number }) {
   const { busy, error, run } = useAction()
   const leave = () => {
     if (!confirm('退出登录？\n这台设备的推送也一起取消。')) return
@@ -21,6 +22,7 @@ export function Settings({ signedOut }: { signedOut: () => void }) {
     <Page title="设置">
       <Theme />
       <Push />
+      <Grants changes={changes} />
       {error !== null && <Alert>{error}</Alert>}
       <div>
         <button type="button" disabled={busy} onClick={leave} className={buttonCls('danger-soft')}>
@@ -44,6 +46,54 @@ function Section({ Icon, title, description, footer }: { Icon: typeof SunMoon; t
       </div>
       {footer}
     </Card>
+  )
+}
+
+/** skill 脚本的「始终允许」：在审批处点「始终允许」记下的，逐条可收回（收回后同样的执行重新要批准）。 */
+function Grants({ changes }: { changes: number }) {
+  const { value, error } = useFetched('grants', changes, api.grants)
+  const action = useAction()
+  const revoke = (id: number) => {
+    if (confirm('收回这条始终允许？\n以后同样的执行重新要你批准。')) void action.run(() => api.actOnResource({ kind: 'revoke_grant', id }))
+  }
+  return (
+    <Section
+      Icon={ShieldCheck}
+      title="始终允许的脚本"
+      description="同一个 agent 以同样的参数和 secret 运行同一个脚本、且 skill 里除 SKILL.md 外的文件没变时，不再问你。"
+      footer={
+        <div className="card__content flex flex-col gap-2">
+          {action.error !== null && <Alert>{action.error}</Alert>}
+          {value === null ? (
+            <Missing error={error} />
+          ) : value.length === 0 ? (
+            <p className="text-sm text-muted">没有</p>
+          ) : (
+            <ul className="flex flex-col divide-y divide-separator">
+              {value.map((g) => (
+                <li key={g.id} className="flex items-start gap-2 py-2">
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Chip tone="accent">{g.agent.name}</Chip>
+                      <span className="font-mono break-all">
+                        {g.skill}/{g.script}
+                      </span>
+                      {!g.current && <Chip tone="warning">skill 已改，不再生效</Chip>}
+                    </div>
+                    <span className="font-mono text-xs break-all">
+                      {g.args.length === 0 ? '（无参数）' : g.args.map((a) => JSON.stringify(a)).join(' ')}
+                      {g.secrets.length > 0 && ` · secrets: ${g.secrets.join(', ')}`}
+                    </span>
+                    <span className="text-xs text-muted">{time(g.at)} 允许</span>
+                  </div>
+                  <IconBtn Icon={Trash2} label="收回" iconCls="size-4" disabled={action.busy} onClick={() => revoke(g.id)} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      }
+    />
   )
 }
 

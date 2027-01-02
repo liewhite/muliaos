@@ -1,7 +1,7 @@
 import { type ReactNode, useState } from 'react'
 import * as api from './api/client'
 import { useFetched } from './feed'
-import { percent, type Row, type Sum, summarize } from './report'
+import { percent, type Row, type Sum, summarize, tokens } from './report'
 import { Page } from './shell'
 import { Alert, Card, EmptyHint, Missing, Segmented } from './ui'
 
@@ -51,14 +51,6 @@ export function Usage({ changes }: { changes: number }) {
   )
 }
 
-/** token 数按千/百万缩写：几十万的数字逐位读没有意义。 */
-function short(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1e6).toFixed(1)}M`
-  if (n >= 10_000) return `${Math.round(n / 1000)}K`
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
-  return `${n}`
-}
-
 function Titled({ title, children }: { title: string; children: ReactNode }) {
   return (
     <Card className="p-0">
@@ -72,7 +64,7 @@ function Stat({ label, value }: { label: string; value: number }) {
   return (
     <div className="flex flex-col">
       <span className="text-[11px] text-muted">{label}</span>
-      <span className="font-mono text-sm tabular-nums">{short(value)}</span>
+      <span className="font-mono text-sm tabular-nums">{tokens(value)}</span>
     </div>
   )
 }
@@ -112,14 +104,14 @@ function Days({ days }: { days: Row[] }) {
   return (
     <div className="flex flex-col gap-2 px-4 py-3">
       {days.map(({ key, label, sum }) => (
-        <div key={key} className="flex items-center gap-2" title={`${label}：输入 ${short(sum.input)}，输出 ${short(sum.output)}，${sum.requests} 次请求`}>
+        <div key={key} className="flex items-center gap-2" title={`${label}：输入 ${tokens(sum.input)}，输出 ${tokens(sum.output)}，${sum.requests} 次请求`}>
           <span className="w-12 shrink-0 font-mono text-[11px] text-muted tabular-nums">{label.slice(5)}</span>
           <div className="h-4 min-w-0 flex-1 overflow-hidden rounded bg-surface-secondary">
             <div className="h-full bg-accent-soft" style={{ width: `${(sum.input / peak) * 100}%` }}>
               <div className="h-full bg-accent" style={{ width: `${percent(sum.cache_read, sum.input)}%` }} />
             </div>
           </div>
-          <span className="w-12 shrink-0 text-right font-mono text-[11px] tabular-nums">{short(sum.input)}</span>
+          <span className="w-12 shrink-0 text-right font-mono text-[11px] tabular-nums">{tokens(sum.input)}</span>
         </div>
       ))}
     </div>

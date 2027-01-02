@@ -107,11 +107,15 @@ export type Identity = { algorithm: Algorithm,
  */
 address: string, };
 export type Row = { label: string, value: string, };
-export type ScriptGrant = { id: number, agent: Who, script: string, args: Array<string>, secrets: Array<string>, 
+export type ScriptGrant = { id: number, agent: Who, skill: string, script: string, args: Array<string>, secrets: Array<string>, 
 /**
  * 脚本没改过，还管用
  */
-current: boolean, };
+current: boolean, 
+/**
+ * 什么时候说的，Unix 毫秒
+ */
+at: number, };
 export type SecretLent = { id: string, agent: Who, 
 /**
  * Unix 毫秒
@@ -142,16 +146,20 @@ export type Agent = { id: string, name: string, description: string, team: strin
 /**
  * 新会话默认选它，至多一个
  */
-default: boolean, };
+default: boolean, 
+/**
+ * 用的模型 `<服务商>:<模型名>`，没配就是平台默认的
+ */
+model: string, };
 export type Line = { id: string, agent: string, 
 /**
  * 归档的 agent 也有名字
  */
 agent_name: string, title: string, 
 /**
- * 第一条消息从哪来，如「触发器 daily」「issue 12」；用户发的是 null
+ * 第一条消息从哪来；用户发的、还没有消息的是 null
  */
-from: string | null, 
+from: Origin | null, 
 /**
  * 建会话时指定的 `<服务商>:<模型名>`；null 是跟着 agent
  */
@@ -160,6 +168,12 @@ model: string | null, state: State,
  * Unix 毫秒
  */
 at: number, };
+export type Origin = "trigger" | "issue" | "agent" | "job" | "thread" | "wake" | "check" | "cli";
+export type Sender = { origin: Origin, 
+/**
+ * 给模型看的名字，如「触发器 daily」
+ */
+label: string, };
 export type State = { "kind": "idle" } | { "kind": "running" } | { "kind": "waiting" } | { "kind": "failed", error: string, };
 export type NewSession = { agent: string, text: string, 
 /**
@@ -201,13 +215,18 @@ threads: Array<Thread>,
 /**
  * 它自己是哪个会话委派开出的
  */
-parent: string | null, };
+parent: string | null, size: Size, };
+export type Size = { 
+/**
+ * 压缩后还没回复过是 null
+ */
+context: number | null, compact_above: number, input: number, output: number, cache_read: number, };
 export type Item = { id: number, 
 /**
  * Unix 毫秒
  */
 at: number, body: ItemBody, };
-export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: string | null, text: string, files: Array<File>, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
+export type ItemBody = { "kind": "context", text: string, } | { "kind": "mail", from: Sender | null, text: string, files: Array<File>, } | { "kind": "reply", model: string, pieces: Array<Piece>, end: ReplyEnd, } | { "kind": "summary", text: string, } | { "kind": "notice", text: string, };
 export type ReplyEnd = "complete" | "cut";
 export type Piece = { "kind": "text", text: string, } | { "kind": "call", name: string, args: string, progress: CallProgress, };
 export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card: Card, 
@@ -490,7 +509,11 @@ export type AgentSummary = { id: string, name: string, description: string, team
 /**
  * 新会话默认选它
  */
-default: boolean, };
+default: boolean, 
+/**
+ * 用的模型 `<服务商>:<模型名>`，没配就是平台默认的
+ */
+model: string, };
 export type AgentDetail = { summary: AgentSummary, 
 /**
  * 没有就用默认的

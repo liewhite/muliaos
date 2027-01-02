@@ -3,7 +3,7 @@ import type { Target } from './api/types'
 import * as manage from './manage/place'
 
 export type Route =
-  | { page: 'home' | 'new' | 'issues' | 'graph' | 'newIssue' | 'triggers' | 'newTrigger' | 'notices' | 'history' | 'usage' | 'settings' }
+  | { page: 'home' | 'new' | 'issues' | 'graph' | 'triggers' | 'newTrigger' | 'notices' | 'history' | 'usage' | 'settings' }
   | { page: 'session' | 'trigger'; id: string }
   /** 和哪个 agent 开（不给就按默认的选） */
   | { page: 'new'; agent: string }
@@ -16,7 +16,6 @@ const PLAIN = {
   new: '/new',
   issues: '/issues',
   graph: '/issues/graph',
-  newIssue: '/issues/new',
   triggers: '/triggers',
   newTrigger: '/triggers/new',
   notices: '/notices',

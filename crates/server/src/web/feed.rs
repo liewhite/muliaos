@@ -134,7 +134,7 @@ impl Feed {
                     watched.acting = acting(&snapshot);
                     watched.outputs.clear();
                     watched.last = snapshot.last;
-                    let saved = Saved::new(snapshot, watched.from);
+                    let saved = Saved::new(snapshot, watched.from, self.sessions.compact_above());
                     watched.from = saved.next;
                     if live.is_none() {
                         watched.parts.clear();

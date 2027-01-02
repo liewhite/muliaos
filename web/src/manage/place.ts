@@ -5,10 +5,7 @@ export type Place =
   /** 工作目录里的一个目录，空的是它自己 */
   | { kind: 'folder'; agent: string; path: string }
   | { kind: 'file'; agent: string; path: string }
-  | { kind: 'role'; name: string }
   | { kind: 'secret'; name: string }
-  /** `at` 是 `memory/` 后面的部分 */
-  | { kind: 'memory'; at: string }
   | { kind: 'skill'; name: string; file: string }
   | { kind: 'site'; agent: string; name: string }
 
@@ -18,9 +15,7 @@ const PLAIN = {
   agents: 'agents',
   newAgent: 'new/agent',
   roles: 'roles',
-  newRole: 'new/role',
   memories: 'memories',
-  newMemory: 'new/memory',
   skills: 'skills',
   newSkill: 'new/skill',
   secrets: 'secrets',
@@ -46,10 +41,6 @@ export function parse(path: string): Place {
       if (more === 'files') return { kind: 'folder', agent: name, path: rest.join('/') }
       if (more === 'file') return { kind: 'file', agent: name, path: rest.join('/') }
       return { kind: 'agent', id: name }
-    case 'roles':
-      return { kind: 'role', name }
-    case 'memories':
-      return { kind: 'memory', at: name }
     case 'skills':
       return { kind: 'skill', name, file: more === undefined ? MAIN : [more, ...rest].join('/') }
     case 'secrets':
@@ -71,10 +62,6 @@ export function path(place: Place): string {
       return join('agents', place.agent, 'files', place.path)
     case 'file':
       return join('agents', place.agent, 'file', place.path)
-    case 'role':
-      return join('roles', place.name)
-    case 'memory':
-      return join('memories', place.at)
     case 'skill':
       return join('skills', place.name, place.file === MAIN ? '' : place.file)
     case 'secret':

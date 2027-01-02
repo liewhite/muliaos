@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use muliao_server::execution::{self, Execution};
 use muliao_server::roster::NewAgent;
-use muliao_server::sessions::Mail;
+use muliao_server::sessions::{Mail, Origin};
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
 use muliao_server::{Config, DataLock, Platform, agents, backups, db::Db, import};
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
             let files = config.open_files()?;
             let vault = Vault::open(db.clone(), config.vault.clone()).await?;
             let Platform { sessions, .. } = Platform::new(&db, &vault, files, &config)?;
-            let (agent, mail) = (agent.to_string(), Mail::other("命令行", *text));
+            let (agent, mail) = (agent.to_string(), Mail::other(Origin::Cli, "命令行", *text));
             // 唤醒只在这个进程里有用，不要
             let id = db.write(move |tx| Ok(sessions.open(tx, agents::named(tx, &agent)?.id, None, mail)?.0)).await?;
             println!("session {id}");

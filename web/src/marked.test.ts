@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import { html } from './marked'
+import { normalizeMath } from './math'
 
 test('#数字 指到看板上的 issue', () => {
   const link = (id: number) => `<a href="/issues/${id}">#${id}</a>`
@@ -13,4 +14,20 @@ test('#数字 指到看板上的 issue', () => {
   for (const plain of ['abc#12', '`#12`', '#12ab', 'https://example.com/#12', '[看 #12](https://example.com)', 'C#7', '**C**#7ab', '[**#7**](https://example.com)']) {
     expect(html(plain)).not.toContain('/issues/')
   }
+})
+
+test('公式：\\( \\) 与 \\[ \\] 换成 $，价格里的 $ 转义，代码不动', () => {
+  expect(normalizeMath('面积 \\(a^2\\) 元')).toBe('面积 $a^2$ 元')
+  expect(normalizeMath('$20,000 和 $30,000')).toBe('\\$20,000 和 \\$30,000')
+  expect(normalizeMath('引用 \\[1\\]')).toBe('引用 \\[1\\]')
+  expect(normalizeMath('```\n$x$ \\(y\\)\n```')).toBe('```\n$x$ \\(y\\)\n```')
+  expect(normalizeMath('`$a$` 与 $b$')).toBe('`$a$` 与 $b$')
+  expect(normalizeMath('> \\[x^2\\]')).toBe('> $$\n> x^2\n> $$')
+})
+
+test('公式出 MathML，写明语言的代码块高亮', () => {
+  expect(html('面积 $a^2$')).toContain('<math')
+  expect(html('$20 和 $30')).not.toContain('<math')
+  expect(html('```rust\nfn main() {}\n```')).toContain('<span class="hljs-keyword">fn</span>')
+  expect(html('```\n<b>\n```')).toBe('<pre><code class="hljs">&#60;b&#62;\n</code></pre>\n')
 })

@@ -70,17 +70,26 @@ pub fn add(tx: &Transaction, script: &Script) -> Result<()> {
 }
 
 pub fn of_skill(tx: &Transaction, skill: &str) -> Result<Vec<Grant>> {
-    let mut stmt = tx.prepare(
-        "SELECT id, agent, script, args, secrets, files_hash, created_at FROM script_grant WHERE skill = ?1 ORDER BY id",
-    )?;
-    let rows = stmt.query_map([skill], |r| {
+    select(tx, "WHERE skill = ?1 ORDER BY id", [skill])
+}
+
+/// 全部，按 skill、先后排。
+pub fn all(tx: &Transaction) -> Result<Vec<Grant>> {
+    select(tx, "ORDER BY skill, id", [])
+}
+
+fn select(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<Grant>> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT id, agent, skill, script, args, secrets, files_hash, created_at FROM script_grant {which}"
+    ))?;
+    let rows = stmt.query_map(params, |r| {
         let text = |i| r.get::<_, String>(i);
-        Ok((r.get(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, r.get(6)?))
+        Ok((r.get(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, r.get(7)?))
     })?;
     rows.map(|row| {
-        let (id, agent, script, args, secrets, files_hash, at) = row?;
+        let (id, agent, skill, script, args, secrets, files_hash, at) = row?;
         let (agent, args, secrets) = (agent.parse()?, json(&args)?, json(&secrets)?);
-        Ok(Grant { id, script: Script { agent, skill: skill.into(), script, args, secrets, files_hash }, at })
+        Ok(Grant { id, script: Script { agent, skill, script, args, secrets, files_hash }, at })
     })
     .collect()
 }

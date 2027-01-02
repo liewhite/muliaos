@@ -1,6 +1,6 @@
 //! AI 资源页的接口：记忆、skill、secret。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use axum::body::Bytes;
@@ -90,11 +90,15 @@ pub struct ScriptGrant {
     #[ts(type = "number")]
     pub id: i64,
     pub agent: Who,
+    pub skill: String,
     pub script: String,
     pub args: Vec<String>,
     pub secrets: Vec<String>,
     /// 脚本没改过，还管用
     pub current: bool,
+    /// 什么时候说的，Unix 毫秒
+    #[ts(type = "number")]
+    pub at: i64,
 }
 
 /// 一个 secret 保密的值以外的部分。
@@ -207,6 +211,7 @@ pub fn routes() -> Router<Web> {
         .route("/resource", get(read).post(act))
         .route("/resource/upload", post(upload).layer(DefaultBodyLimit::max(MAX_SKILL)))
         .route("/skills/{name}", get(detail))
+        .route("/grants", get(all_grants))
         .route("/passkeys", get(passkeys))
         .route("/secrets", post(create_secret))
         .route("/secrets/{name}", post(act_on_secret))
@@ -314,15 +319,34 @@ async fn detail(State(web): State<Web>, Path(name): Path<String>) -> Result<Json
             };
             let (files, users) = (library::skill_files(tx, &name)?, Users::load(tx)?);
             let now = grants::fingerprint(&files);
-            let grant = |Grant { id, script: Script { agent, script, args, secrets, files_hash, .. }, .. }| {
-                ScriptGrant { id, agent: users.who(agent), script, args, secrets, current: files_hash == now }
-            };
-            let grants = grants::of_skill(tx, &name)?.into_iter().map(grant).collect();
+            let grants = grants::of_skill(tx, &name)?.into_iter().map(|g| shown(&users, g, &now)).collect();
             let files = files.into_iter().map(file).collect();
             Ok(Some(SkillDetail { skill: about(tx, &users, asset)?, files, grants }))
         };
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "没有这个 skill，可能已经删除了");
     web.0.db.read(detail).await?.map(Json).ok_or_else(gone)
+}
+
+/// `now`：这个 skill 现在的 [`grants::fingerprint`]。
+fn shown(users: &Users, Grant { id, script, at }: Grant, now: &str) -> ScriptGrant {
+    let Script { agent, skill, script, args, secrets, files_hash } = script;
+    ScriptGrant { id, agent: users.who(agent), skill, script, args, secrets, current: files_hash == now, at }
+}
+
+/// 全部「以后都同意」的，设置页上列着好收回。
+async fn all_grants(State(web): State<Web>) -> Result<Json<Vec<ScriptGrant>>, ApiError> {
+    let list = |tx: &Transaction| {
+        let (users, all) = (Users::load(tx)?, grants::all(tx)?);
+        let skills: BTreeSet<&str> = all.iter().map(|g| g.script.skill.as_str()).collect();
+        let now = |skill: &str| Ok((skill.to_string(), grants::fingerprint(&library::skill_files(tx, skill)?)));
+        let prints: BTreeMap<String, String> = skills.into_iter().map(now).collect::<anyhow::Result<_>>()?;
+        let show = |g: Grant| {
+            let now = prints[&g.script.skill].as_str();
+            shown(&users, g, now)
+        };
+        Ok(all.into_iter().map(show).collect())
+    };
+    Ok(Json(web.0.db.read(list).await?))
 }
 
 fn text(content: Vec<u8>) -> Option<String> {

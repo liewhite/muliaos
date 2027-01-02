@@ -13,7 +13,7 @@ import { Page } from './shell'
 import {
   AgentsContext,
   Alert,
-  AttachButton,
+  DraftBox,
   buttonCls,
   Card,
   Chip,
@@ -26,7 +26,6 @@ import {
   Link,
   Missing,
   ownerStyle,
-  Pending,
   relative,
   Segmented,
   Spinner,
@@ -34,7 +33,7 @@ import {
   time,
   useAction,
   useStored,
-  useUploads,
+  useDraft,
 } from './ui'
 
 // ---- 状态与优先级 ----
@@ -541,7 +540,6 @@ function NewIssue({ agents }: { agents: Overview['agents'] }) {
 
 function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
   const [title, setTitle] = useState('')
-  const [desc, setDesc] = useState('')
   const [status, setStatus] = useState<Status>('in_progress')
   const [priority, setPriority] = useState<Priority>('none')
   const [assignee, setAssignee] = useState(NOBODY)
@@ -549,18 +547,18 @@ function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
   const [owner, setOwner] = useState<string | null>(null)
   const [deps, setDeps] = useState('')
   const parsed = parseRefs(deps)
-  const { files, setFiles, add, busy, error, run } = useUploads()
-  const ready = title.trim() !== '' && owner !== null && parsed !== null && !busy
+  const draft = useDraft()
+  const ready = title.trim() !== '' && owner !== null && parsed !== null && !draft.busy
   const submit = () => {
     if (!ready) return
-    void run(async () => {
-      const { id } = await api.createIssue({ title: title.trim(), description: desc, status, priority, owner, assignee: assign(assignee), upstream: parsed })
+    const { text: description, files } = draft.say()
+    void draft.run(async () => {
+      const { id } = await api.createIssue({ title: title.trim(), description, status, priority, owner, assignee: assign(assignee), upstream: parsed })
       // 建好了就清空，附件补发失败也不会因为再点一次「创建」多出一个
       setTitle('')
-      setDesc('')
       setDeps('')
-      setFiles([])
-      if (files.length > 0) await api.actOnIssue(id, { kind: 'comment', text: '', files: files.map(({ hash, name }) => ({ hash, name })) })
+      draft.clear()
+      if (files.length > 0) await api.actOnIssue(id, { kind: 'comment', text: '', files })
     })
   }
   return (
@@ -568,20 +566,7 @@ function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
       <Field label="标题">
         <input value={title} onChange={(e) => setTitle(e.target.value)} className={INPUT} />
       </Field>
-      <Field label="描述（Markdown）">
-        <textarea
-          rows={4}
-          value={desc}
-          onChange={(e) => setDesc(e.target.value)}
-          onPaste={(e) => {
-            if (e.clipboardData.files.length === 0) return
-            e.preventDefault()
-            add(e.clipboardData.files)
-          }}
-          className={TEXTAREA}
-        />
-      </Field>
-      <Pending files={files} busy={busy} remove={(i) => setFiles(files.filter((_, j) => j !== i))} />
+      <DraftBox draft={draft} label="描述（Markdown）" rows={4} />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <AgentPicker
           label="负责项目（owner）"
@@ -598,11 +583,9 @@ function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
       </div>
       <DepsField label="依赖的 issue（编号，逗号分隔，可不填）" value={deps} onChange={setDeps} />
       <p className="text-xs text-muted">指派给 agent 且状态为进行中时，会唤醒它来处理；有依赖的要等依赖全部完成或取消后才唤醒。</p>
-      {error !== null && <Alert>{error}</Alert>}
-      <div className="flex items-center gap-2">
-        <AttachButton add={add} busy={busy} />
+      <div>
         <button type="button" disabled={!ready} onClick={submit} className={buttonCls()}>
-          {busy && <Spinner />}
+          {draft.busy && <Spinner />}
           创建
         </button>
       </div>
@@ -954,49 +937,20 @@ function Timeline({ events }: { events: IssueEvent[] }) {
 
 /** 评论框：正文与附件至少有一样。 */
 function CommentBox({ act }: { act: (a: IssueAction) => Promise<unknown> }) {
-  const [text, setText] = useState('')
-  const { files, setFiles, add, busy, error, run } = useUploads()
-  const ready = (text.trim() !== '' || files.length > 0) && !busy
+  const draft = useDraft()
+  const ready = !draft.empty && !draft.busy
   const post = () => {
-    if (!ready) return
-    void run(async () => {
-      await act({ kind: 'comment', text, files: files.map(({ hash, name }) => ({ hash, name })) })
-      setText('')
-      setFiles([])
-    })
+    if (ready) draft.send((say) => act({ kind: 'comment', ...say }))
   }
   return (
     <Card>
-      <div className="card__content flex flex-col gap-2">
-        <Field label="评论">
-          <textarea
-            rows={3}
-            value={text}
-            placeholder="⌘↩ 发送"
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                post()
-              }
-            }}
-            onPaste={(e) => {
-              if (e.clipboardData.files.length === 0) return
-              e.preventDefault()
-              add(e.clipboardData.files)
-            }}
-            className={TEXTAREA}
-          />
-        </Field>
-        <Pending files={files} busy={busy} remove={(i) => setFiles(files.filter((_, j) => j !== i))} />
-        {error !== null && <Alert>{error}</Alert>}
-        <div className="flex items-center gap-2">
-          <AttachButton add={add} busy={busy} />
+      <div className="card__content">
+        <DraftBox draft={draft} label="评论" rows={3} placeholder="⌘↩ 发送" submit={post}>
           <button type="button" disabled={!ready} onClick={post} className={buttonCls()}>
-            {busy && <Spinner />}
+            {draft.busy && <Spinner />}
             发表评论
           </button>
-        </div>
+        </DraftBox>
       </div>
     </Card>
   )

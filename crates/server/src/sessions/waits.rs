@@ -9,7 +9,7 @@ use std::sync::MutexGuard;
 use tokio::task::AbortHandle;
 use tokio::time::{Duration, sleep};
 
-use super::{Asked, Mail, Progress, SessionId, Sessions, State, store};
+use super::{Asked, Mail, Origin, Progress, SessionId, Sessions, State, store};
 use crate::agents;
 use crate::db::{After, json, now};
 use crate::execution::{self, Call, Request, SubmitError};
@@ -167,7 +167,7 @@ impl Sessions {
             execution::release(tx, call.id())?;
             let What::Job { command, log, .. } = what else { return Ok(((), After::default())) };
             let text = format!("后台任务 {id} 结束了（{command}）。\n{text}\n全部输出在 {log}");
-            Ok(((), me.fulfil(tx, id, session, Mail::other(job(id), text))?))
+            Ok(((), me.fulfil(tx, id, session, Mail::other(Origin::Job, job(id), text))?))
         };
         self.0.db.write_after(end).await
     }
@@ -234,7 +234,7 @@ impl Sessions {
                     true => format!("agent {agent} 的 thread「{name}」没有做完：{}", output.text),
                     false => format!("agent {agent} 的 thread「{name}」做完了，回答：\n{}", output.text),
                 };
-                self.fulfil(tx, wait.id, wait.session, Mail::other(thread(agent, name), text))
+                self.fulfil(tx, wait.id, wait.session, Mail::other(Origin::Thread, thread(agent, name), text))
             }
             What::Job { .. } | What::Wake { .. } => Ok(After::default()),
         };
@@ -313,7 +313,7 @@ impl Sessions {
         let mut after = After::default();
         for wait in select(tx, "WHERE due <= ?1 ORDER BY due", [now()])? {
             if let What::Wake { note } = &wait.what {
-                after = after.and(self.fulfil(tx, wait.id, wait.session, Mail::other("你约的唤醒", note.clone()))?);
+                after = after.and(self.fulfil(tx, wait.id, wait.session, Mail::other(Origin::Wake, "你约的唤醒", note.clone()))?);
                 continue;
             }
             tx.execute("UPDATE wait SET due = ?2 WHERE id = ?1", (wait.id, wait.every.map(|every| now() + every)))?;
@@ -324,7 +324,7 @@ impl Sessions {
             // 上一次的还没看就不再投
             if !store::has_queued(tx, wait.session, &label)? {
                 let text = format!("{}\n没有要做的就只回一句「{QUIET}」，不用别的话。", self.progress(tx, &wait)?);
-                after = after.and(self.deliver(tx, wait.session, &Mail::other(label, text))?);
+                after = after.and(self.deliver(tx, wait.session, &Mail::other(Origin::Check, label, text))?);
             }
         }
         let next = tx.query_row("SELECT min(due) FROM wait", [], |r| r.get(0)).optional()?.flatten();

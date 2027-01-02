@@ -79,7 +79,7 @@ fn split(Entry { at, body, calls, .. }: Entry) -> Vec<Item> {
         Body::Summary { text, .. } => return one(Kind::Summary, text),
         Body::Notice { text } => return one(Kind::Notice, text),
         Body::Mail(Mail { source: Source::User, text, .. }) => return one(Kind::User, text),
-        Body::Mail(Mail { source: Source::Other { label }, text, .. }) => {
+        Body::Mail(Mail { source: Source::Other { label, .. }, text, .. }) => {
             return vec![Item { at, kind: Kind::Mail, about: Some(label), text }];
         }
         Body::Reply(reply) => reply,

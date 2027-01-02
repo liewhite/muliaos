@@ -15,6 +15,7 @@ use crate::agents::{self, AgentId, Role};
 use crate::db::After;
 use crate::execution;
 use crate::library::{self, Stale};
+use crate::models::ModelRef;
 use crate::refuse;
 use crate::roster::{self, NewAgent, Patch};
 
@@ -28,6 +29,8 @@ pub struct AgentSummary {
     pub archived: bool,
     /// 新会话默认选它
     pub default: bool,
+    /// 用的模型 `<服务商>:<模型名>`，没配就是平台默认的
+    pub model: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -158,8 +161,13 @@ fn texts(rules: &[Rule]) -> Vec<String> {
     rules.iter().map(|r| r.text().to_string()).collect()
 }
 
-fn summary(agents::Agent { id, archived, config }: &agents::Agent, default: Option<AgentId>) -> AgentSummary {
+fn summary(
+    agents::Agent { id, archived, config }: &agents::Agent,
+    default: Option<AgentId>,
+    default_model: &ModelRef,
+) -> AgentSummary {
     AgentSummary {
+        model: config.model.as_ref().unwrap_or(default_model).to_string(),
         id: id.to_string(),
         name: config.name.clone(),
         description: config.description.clone(),
@@ -170,9 +178,10 @@ fn summary(agents::Agent { id, archived, config }: &agents::Agent, default: Opti
 }
 
 async fn list(State(web): State<Web>) -> Result<Json<Vec<AgentSummary>>, ApiError> {
-    let list = |tx: &Transaction| {
+    let default_model = web.0.models.default_model().clone();
+    let list = move |tx: &Transaction| {
         let default = agents::default_agent(tx)?;
-        Ok(agents::all(tx)?.iter().map(|agent| summary(agent, default)).collect())
+        Ok(agents::all(tx)?.iter().map(|agent| summary(agent, default, &default_model)).collect())
     };
     Ok(Json(web.0.db.read(list).await?))
 }
@@ -180,11 +189,11 @@ async fn list(State(web): State<Web>) -> Result<Json<Vec<AgentSummary>>, ApiErro
 async fn detail(State(web): State<Web>, Path(id): Path<String>) -> Result<Json<AgentDetail>, ApiError> {
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "没有这个 agent，可能已经删除了");
     let id: AgentId = id.parse().map_err(|_| gone())?;
-    let roster = web.0.roster.clone();
+    let (roster, default_model) = (web.0.roster.clone(), web.0.models.default_model().clone());
     let detail = move |tx: &Transaction| {
         let Some(agent) = agents::find(tx, id)? else { return Ok(None) };
         let access = access::access(tx, &roster, &agents::permissions(tx, id)?)?;
-        let summary = summary(&agent, agents::default_agent(tx)?);
+        let summary = summary(&agent, agents::default_agent(tx)?, &default_model);
         let version = version(&agent.config)?;
         let agents::Config { model, workspace, roles, rules, .. } = agent.config;
         let client = execution::clients(tx)?.into_iter().find(|c| c.id == workspace.client);

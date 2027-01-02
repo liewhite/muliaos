@@ -116,7 +116,7 @@ function SessionsOf({ agent, overview, changes, shown }: { agent: Agent | null; 
   const q = useSettled(text.trim())
   const mine = (line: Line) => agent === null || line.agent === agent.id
   const card = (line: Line, excerpt?: string) => (
-    <SessionCard key={line.id} line={line} excerpt={excerpt} withAgent={agent === null} active={line.id === shown} unread={isUnread(overview, { kind: 'session', id: line.id })} />
+    <SessionCard key={line.id} line={line} excerpt={excerpt} withAgent={agent === null} agentModel={overview.agents.find((a) => a.id === line.agent)?.model} active={line.id === shown} unread={isUnread(overview, { kind: 'session', id: line.id })} />
   )
   const lines = overview.sessions.filter(mine)
   return (
@@ -170,8 +170,8 @@ const STATE_CARD: Record<Work, string> = {
   failed: '',
 }
 
-/** 一张会话卡片；`withAgent` 时（「全部」列表）带上 agent 名。 */
-function SessionCard({ line, excerpt, withAgent, active, unread }: { line: Line; excerpt?: string | undefined; withAgent: boolean; active: boolean; unread: boolean }) {
+/** 一张会话卡片；`withAgent` 时（「全部」列表）带上 agent 名和它现在配置的模型。`agentModel`：归档的 agent 没有。 */
+function SessionCard({ line, excerpt, withAgent, agentModel, active, unread }: { line: Line; excerpt?: string | undefined; withAgent: boolean; agentModel: string | undefined; active: boolean; unread: boolean }) {
   const work = line.state.kind
   return (
     <LinkCard to={{ page: 'session', id: line.id }} active={active} className={STATE_CARD[work]}>
@@ -195,6 +195,11 @@ function SessionCard({ line, excerpt, withAgent, active, unread }: { line: Line;
                 <Chip tone="accent" className="shrink-0">
                   {modelName(line.model)}
                 </Chip>
+              </span>
+            )}
+            {line.model === null && withAgent && agentModel !== undefined && (
+              <span title="跟 agent 配置走" className="shrink-0 self-center text-xs text-muted">
+                {modelName(agentModel)}
               </span>
             )}
             {work === 'running' && <Chip tone="accent">运行中</Chip>}

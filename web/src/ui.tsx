@@ -1,5 +1,5 @@
 import { ChevronDown, CircleAlert, type LucideIcon, Paperclip, Plus, Search, SendHorizontal, Square, X } from 'lucide-react'
-import { createContext, type FormEvent, type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type ClipboardEvent, createContext, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { reason, upload } from './api/client'
 import type { Agent, File as Stored, Say } from './api/types'
 import { go, type Route, url } from './route'
@@ -527,8 +527,9 @@ export function relative(at: number): string {
   return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-/** 消息里带的附件：选好就传，传好的留在这里等发出。 */
-export function useUploads() {
+/** 正文加附件的草稿。附件选好、粘贴或拖进来就传，传好的留着等发出；`send` 成功了才清空。 */
+export function useDraft() {
+  const [text, setText] = useState('')
   const [files, setFiles] = useState<Stored[]>([])
   const { busy, error, run } = useAction()
   const add = (all: FileList | null) => {
@@ -541,7 +542,78 @@ export function useUploads() {
       }
     })
   }
-  return { files, setFiles, add, busy, error, run }
+  const clear = () => {
+    setText('')
+    setFiles([])
+  }
+  const say = (): Say => ({ text, files: files.map(({ hash, name }) => ({ hash, name })) })
+  return {
+    text,
+    setText,
+    files,
+    add,
+    remove: (i: number) => setFiles(files.filter((_, j) => j !== i)),
+    busy,
+    error,
+    run,
+    clear,
+    say,
+    empty: text.trim() === '' && files.length === 0,
+    /** 交出去，成功了清空 */
+    send: (submit: (say: Say) => Promise<unknown>) =>
+      void run(async () => {
+        await submit(say())
+        clear()
+      }),
+    /** 粘贴进来的文件当附件，文字照常粘贴 */
+    paste: (e: ClipboardEvent<HTMLElement>) => {
+      if (e.clipboardData.files.length === 0) return
+      e.preventDefault()
+      add(e.clipboardData.files)
+    },
+    /** 放在接拖入文件的元素上 */
+    dropZone: {
+      onDragOver: (e: DragEvent) => e.preventDefault(),
+      onDrop: (e: DragEvent) => {
+        e.preventDefault()
+        add(e.dataTransfer.files)
+      },
+    },
+  }
+}
+
+export type Draft = ReturnType<typeof useDraft>
+
+/** 写正文的框，下面是传好的附件、出错原因和一排按钮（附件按钮在最前，`children` 接在后面）。⌘↩ 提交。 */
+export function DraftBox({ draft, label, rows, placeholder, autoFocus = false, submit, children }: { draft: Draft; label: string; rows: number; placeholder?: string; autoFocus?: boolean; submit?: () => void; children?: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-2" {...draft.dropZone}>
+      <Field label={label}>
+        <textarea
+          rows={rows}
+          autoFocus={autoFocus}
+          value={draft.text}
+          readOnly={draft.busy}
+          onChange={(e) => draft.setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (submit !== undefined && e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              submit()
+            }
+          }}
+          onPaste={draft.paste}
+          placeholder={placeholder}
+          className={TEXTAREA}
+        />
+      </Field>
+      <Pending files={draft.files} busy={draft.busy} remove={draft.remove} />
+      {draft.error !== null && <Alert>{draft.error}</Alert>}
+      <div className="flex items-center gap-2">
+        <AttachButton add={draft.add} busy={draft.busy} />
+        {children}
+      </div>
+    </div>
+  )
 }
 
 /** 添加附件的按钮（带隐藏的文件选择框）。 */
@@ -587,8 +659,8 @@ export function Pending({ files, busy, remove }: { files: Stored[]; busy: boolea
 /** 写消息：附件按钮、按住说话、输入框、停止、发送排成一行。可以粘贴、拖入或选附件。发成功了才清空。
  * `stop`：给了就显示停止按钮（会话在忙时）。 */
 export function Composer({ submit, hint = '回复…', stop, stopping = false }: { submit: (say: Say) => Promise<unknown>; hint?: string; stop?: (() => void) | undefined; stopping?: boolean }) {
-  const [text, setText] = useState('')
-  const { files, setFiles, add, busy, error, run } = useUploads()
+  const draft = useDraft()
+  const { text, setText, files, busy, error } = draft
   const area = useRef<HTMLTextAreaElement>(null)
 
   // 跟着内容长高，到头了就在里面滚
@@ -604,15 +676,9 @@ export function Composer({ submit, hint = '回复…', stop, stopping = false }:
     if (matchMedia('(pointer: fine)').matches) area.current?.focus()
   }, [])
 
-  const empty = text.trim() === '' && files.length === 0
   const send = (e?: FormEvent) => {
     e?.preventDefault()
-    if (empty) return
-    void run(async () => {
-      await submit({ text, files: files.map(({ hash, name }) => ({ hash, name })) })
-      setText('')
-      setFiles([])
-    })
+    if (!draft.empty) draft.send(submit)
   }
   const key = (e: KeyboardEvent) => {
     // 输入法选词的回车不算；手机上回车是换行
@@ -623,19 +689,11 @@ export function Composer({ submit, hint = '回复…', stop, stopping = false }:
     }
   }
   return (
-    <form
-      onSubmit={send}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        e.preventDefault()
-        add(e.dataTransfer.files)
-      }}
-      className="flex flex-col gap-2"
-    >
+    <form onSubmit={send} {...draft.dropZone} className="flex flex-col gap-2">
       {error !== null && <Alert>{error}</Alert>}
-      <Pending files={files} busy={busy} remove={(i) => setFiles(files.filter((_, j) => j !== i))} />
+      <Pending files={files} busy={busy} remove={draft.remove} />
       <div className="flex items-end gap-2">
-        <AttachButton add={add} busy={busy} />
+        <AttachButton add={draft.add} busy={busy} />
         <Voice onText={(said) => setText((was) => (was.trim() === '' ? said : `${was.trimEnd()} ${said}`))} />
         <textarea
           ref={area}
@@ -644,11 +702,7 @@ export function Composer({ submit, hint = '回复…', stop, stopping = false }:
           readOnly={busy}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={key}
-          onPaste={(e) => {
-            if (e.clipboardData.files.length === 0) return
-            e.preventDefault()
-            add(e.clipboardData.files)
-          }}
+          onPaste={draft.paste}
           aria-label="消息"
           placeholder={hint}
           className="textarea textarea--secondary flex-1 resize-none"
@@ -658,7 +712,7 @@ export function Composer({ submit, hint = '回复…', stop, stopping = false }:
             <Square className="size-4" aria-hidden />
           </button>
         )}
-        <button type="submit" aria-label="发送" title="发送" disabled={busy || empty} className={buttonCls('primary', 'md', true)}>
+        <button type="submit" aria-label="发送" title="发送" disabled={busy || draft.empty} className={buttonCls('primary', 'md', true)}>
           <SendHorizontal className="size-4" aria-hidden />
         </button>
       </div>

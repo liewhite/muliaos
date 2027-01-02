@@ -1,7 +1,8 @@
 import { AlarmClock, Archive, ArrowDown, CornerLeftUp, GitBranch, Hourglass, RotateCcw, Trash2 } from 'lucide-react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import * as api from './api/client'
-import type { Overview, State } from './api/types'
+import type { Overview, Size, State } from './api/types'
+import { percent, tokens } from './report'
 import type { Conversation } from './conversation'
 import { go } from './route'
 import { Page } from './shell'
@@ -62,6 +63,7 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
         )}
         {action.error !== null && <Alert>{action.error}</Alert>}
         {compaction.error !== null && <Alert>{compaction.error}</Alert>}
+        {open !== null && <SizeLine size={open.size} />}
         {open !== null && (
           <Composer
             submit={async (say) => {
@@ -130,6 +132,20 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
         )}
       </ScrollArea>
     </Page>
+  )
+}
+
+/** 输入框上方的一行小字：上下文现在多大、到多大会压缩，以及累计花掉的 token。 */
+function SizeLine({ size: { context, compact_above, input, output, cache_read } }: { size: Size }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 px-1 text-xs text-muted">
+      <span title="发给模型的上下文：现在的大小 / 压缩阈值（超过就压缩）">
+        上下文 {context === null ? '—' : tokens(context)} / {tokens(compact_above)}
+      </span>
+      <span title="这个会话累计花掉的 token（每次模型请求完成就记上）">
+        累计 输入 {tokens(input)} · 输出 {tokens(output)} · 缓存命中 {percent(cache_read, input)}%
+      </span>
+    </div>
   )
 }
 

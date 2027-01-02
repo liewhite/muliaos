@@ -20,6 +20,7 @@ use anyhow::{Context, Result, ensure};
 use jiff::tz::TimeZone;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use store::Stored;
 use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::task::AbortHandle;
@@ -90,8 +91,8 @@ impl Mail {
     }
 
     /// 别的来源，`label` 是给模型看的名字。
-    pub fn other(label: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { source: Source::Other { label: label.into() }, text: text.into(), attachments: Vec::new() }
+    pub fn other(origin: Origin, label: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { source: Source::Other { origin, label: label.into() }, text: text.into(), attachments: Vec::new() }
     }
 }
 
@@ -101,7 +102,27 @@ pub enum Source {
     /// 用户亲手发的。压缩时原样保留
     User,
     /// 别的来源，写明给模型看的名字
-    Other { label: String },
+    Other { origin: Origin, label: String },
+}
+
+/// 别的来源是哪一类：页面按它显示标签、把平台事件折起来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Trigger,
+    Issue,
+    /// 别的 agent 委派来的
+    Agent,
+    /// 后台任务结束了
+    Job,
+    /// 委派出去的 thread 回来了
+    Thread,
+    /// 约好的唤醒
+    Wake,
+    /// 定时检查后台任务或 thread
+    Check,
+    /// 服务端命令行
+    Cli,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -226,6 +247,10 @@ pub struct Snapshot {
     pub threads: Vec<Thread>,
     /// 它自己是谁委派开出的
     pub parent: Option<SessionId>,
+    /// 模型现在看到的上下文多少 token；压缩后还没回复过是 None
+    pub context: Option<u64>,
+    /// 到现在一共用了多少
+    pub used: Usage,
 }
 
 /// 列表里的一行。
@@ -236,8 +261,8 @@ pub struct Line {
     pub state: State,
     /// 收到的第一条消息；还没有就是空的
     pub first: String,
-    /// 第一条消息从哪来（[`Source::Other`] 的名字）；用户发的、还没有消息的是 None
-    pub from: Option<String>,
+    /// 第一条消息从哪来；用户发的、还没有消息的是 None
+    pub from: Option<Origin>,
     /// 建会话时指定的模型；None 是跟着 agent
     pub model: Option<ModelRef>,
     /// 最近一次有动静，Unix 毫秒
@@ -562,6 +587,11 @@ impl Sessions {
     /// 从现在起的变化。落后太多会丢，那就当作全都变了。
     pub fn news(&self) -> broadcast::Receiver<News> {
         self.0.news.subscribe()
+    }
+
+    /// 上下文超过多少 token 就压缩。
+    pub fn compact_above(&self) -> u64 {
+        self.0.compact_above
     }
 
     /// 正在跑的那次调用最近的输出，只用于展示。

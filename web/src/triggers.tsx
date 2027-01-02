@@ -164,9 +164,9 @@ function TriggerCard({ trigger: t, showAgent }: { trigger: Trigger; showAgent: b
 function EnableSwitch({ trigger: t }: { trigger: Trigger }) {
   const { busy, error, run } = useAction()
   return (
-    <span title={error ?? undefined}>
+    <span className="flex flex-col items-end gap-1">
       <Switch label={`启用触发器「${t.name}」`} checked={t.phase.kind === 'on'} disabled={busy} onChange={(on) => void run(() => api.actOnTrigger(t.id, { kind: 'edit', enabled: on }))} />
-      {error !== null && <span className="sr-only">{error}</span>}
+      {error !== null && <span className="max-w-48 text-right text-xs break-words text-danger">{error}</span>}
     </span>
   )
 }

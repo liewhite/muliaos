@@ -5,7 +5,7 @@ import { ModelPicker } from './model-picker'
 import { AgentPicker } from './picker'
 import { go } from './route'
 import { Page } from './shell'
-import { Alert, AttachButton, buttonCls, Card, EmptyHint, Field, Link, Pending, Spinner, TEXTAREA, useUploads } from './ui'
+import { buttonCls, Card, DraftBox, EmptyHint, Link, Spinner, useDraft } from './ui'
 import { Voice } from './voice'
 
 const LAST = 'muliao.agent'
@@ -16,16 +16,15 @@ export function New({ agents, agent: asked }: { agents: Agent[]; agent?: string 
   const [last] = useState(() => localStorage.getItem(LAST))
   // 指定的模型 `<服务商>:<模型名>`；null＝跟 agent 配置走（不展开选择器）
   const [model, setModel] = useState<string | null>(null)
-  const [text, setText] = useState('')
-  const { files, setFiles, add, busy, error, run } = useUploads()
+  const draft = useDraft()
   // 自己选的，默认的，上次用的，第一个
   const agent = agents.find((a) => a.id === chosen) ?? agents.find((a) => a.default) ?? agents.find((a) => a.id === last) ?? agents[0]
-  const ready = agent !== undefined && (text.trim() !== '' || files.length > 0) && !busy
+  const ready = agent !== undefined && !draft.empty && !draft.busy
   const start = (e?: FormEvent) => {
     e?.preventDefault()
     if (!ready) return
-    void run(async () => {
-      const { id } = await api.create({ agent: agent.id, text, files: files.map(({ hash, name }) => ({ hash, name })), ...(model !== null && model !== '' && { model }) })
+    draft.send(async (say) => {
+      const { id } = await api.create({ agent: agent.id, ...say, ...(model !== null && model !== '' && { model }) })
       localStorage.setItem(LAST, agent.id)
       go({ page: 'session', id }, 'replace')
     })
@@ -44,37 +43,13 @@ export function New({ agents, agent: asked }: { agents: Agent[]; agent?: string 
           <form onSubmit={start} className="card__content flex flex-col gap-4">
             <AgentPicker label="Agent" value={agent.id} onChange={choose} agents={agents} keyOf={(a) => a.id} />
             <ModelChoice model={model} setModel={setModel} />
-            <Field label="消息">
-              <textarea
-                rows={6}
-                autoFocus
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    start()
-                  }
-                }}
-                onPaste={(e) => {
-                  if (e.clipboardData.files.length === 0) return
-                  e.preventDefault()
-                  add(e.clipboardData.files)
-                }}
-                placeholder="⌘↩ 开始"
-                className={TEXTAREA}
-              />
-            </Field>
-            <Pending files={files} busy={busy} remove={(i) => setFiles(files.filter((_, j) => j !== i))} />
-            {error !== null && <Alert>{error}</Alert>}
-            <div className="flex items-center gap-2">
-              <AttachButton add={add} busy={busy} />
-              <Voice onText={(said) => setText((was) => (was.trim() === '' ? said : `${was.trimEnd()} ${said}`))} />
+            <DraftBox draft={draft} label="消息" rows={6} autoFocus placeholder="⌘↩ 开始" submit={start}>
+              <Voice onText={(said) => draft.setText((was) => (was.trim() === '' ? said : `${was.trimEnd()} ${said}`))} />
               <button type="submit" disabled={!ready} className={buttonCls()}>
-                {busy && <Spinner />}
+                {draft.busy && <Spinner />}
                 开始
               </button>
-            </div>
+            </DraftBox>
           </form>
         </Card>
       )}

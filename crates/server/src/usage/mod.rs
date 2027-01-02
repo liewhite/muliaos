@@ -10,7 +10,7 @@ use crate::db::now;
 use crate::models::{ModelRef, Usage};
 use crate::sessions::SessionId;
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "usage", steps: &[include_str!("schema.sql"), include_str!("by_session.sql")] };
 
 pub fn record(tx: &Transaction, agent: AgentId, session: SessionId, model: &ModelRef, used: &Usage) -> Result<()> {
     record_at(tx, agent, session, model, used, now())
@@ -41,6 +41,16 @@ pub fn record_at(
         at,
     ))?;
     Ok(())
+}
+
+/// 一个会话到现在的合计。
+pub fn of_session(tx: &Transaction, session: SessionId) -> Result<Usage> {
+    let query = "SELECT coalesce(sum(input), 0), coalesce(sum(output), 0), coalesce(sum(cache_read), 0),
+                        coalesce(sum(cache_write), 0)
+                 FROM usage WHERE session = ?1";
+    Ok(tx.query_row(query, [session.to_string()], |r| {
+        Ok(Usage { input: r.get(0)?, output: r.get(1)?, cache_read: r.get(2)?, cache_write: r.get(3)? })
+    })?)
 }
 
 /// 一段时间里，一个 agent 用一个模型的合计。

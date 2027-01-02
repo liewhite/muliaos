@@ -36,11 +36,12 @@ export function summarize({ days }: UsageReport) {
   }
 }
 
-/** 1234567 → 123.5万 */
+/** token 数按千/百万缩写：几十万的数字逐位读没有意义。 */
 export function tokens(n: number): string {
-  if (n < 10_000) return n.toLocaleString('zh-CN')
-  const [size, unit] = n < 99_995_000 ? [10_000, '万'] : [100_000_000, '亿']
-  return `${(n / size).toFixed(n / size < 1000 ? 1 : 0)}${unit}`
+  if (n >= 1_000_000) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 10_000) return `${Math.round(n / 1000)}K`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
+  return `${n}`
 }
 
 export const percent = (part: number, whole: number) => (whole === 0 ? 0 : Math.round((part / whole) * 100))

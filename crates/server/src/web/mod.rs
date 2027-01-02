@@ -277,7 +277,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 // ---- 接口 ----
 
 async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
-    let Inner { db, sessions, notices, .. } = &*web.0;
+    let Inner { db, sessions, notices, models, .. } = &*web.0;
+    let default_model = models.default_model();
     let notices = notices.clone();
     let look = move |tx: &Transaction| {
         let crew = (crew::all(tx)?, crew::default_agent(tx)?);
@@ -292,6 +293,7 @@ async fn overview(State(web): State<Web>) -> Result<Json<Overview>, ApiError> {
         description: config.description,
         team: config.team,
         default: default == Some(id),
+        model: config.model.as_ref().unwrap_or(default_model).to_string(),
     });
     let todo = |(Asked { session, agent, entry, position, at, .. }, card): (Asked, Card)| view::Todo {
         session: SessionId::to_string(&session),

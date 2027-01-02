@@ -46,6 +46,7 @@ import type {
   SecretAction,
   SiteLink,
   SiteShare,
+  ScriptGrant,
   SkillDetail,
   Speech,
   Trigger,
@@ -165,6 +166,7 @@ export const uploadResource = (at: string, file: File, version: string | null) =
 /** 原样的内容，不安全的只给下载。 */
 export const rawResource = (at: string) => `/api/resource/raw?at=${q(at)}`
 export const skill = (name: string) => json<SkillDetail>(ask('GET', `skills/${q(name)}`))
+export const grants = () => json<ScriptGrant[]>(ask('GET', 'grants'))
 export const createSecret = (body: NewSecret) => ask('POST', 'secrets', body)
 export const actOnSecret = (name: string, action: SecretAction) => ask('POST', `secrets/${q(name)}`, action)
 export const folder = (agent: string, path: string) => json<Folder>(ask('GET', `agents/${q(agent)}/files?path=${q(path)}`))

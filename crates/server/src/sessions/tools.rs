@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::waits::{Beat, Errand, Thread, Wait, What};
-use super::{Mail, SessionId, Sessions, State, store, waits};
+use super::{Mail, Origin, SessionId, Sessions, State, store, waits};
 use crate::agents;
 use crate::db::{After, now};
 use crate::models::{ModelRef, Models};
@@ -158,7 +158,7 @@ impl Commission {
     fn hand_over(self, sessions: &Sessions, tx: &Transaction, exclusive: bool) -> Result<(What, After)> {
         let Self { from, by, to, thread, model, text } = self;
         let agent = agents::named(tx, &to)?;
-        let mail = Mail::other(format!("agent {}", agents::get(tx, by)?.config.name), text);
+        let mail = Mail::other(Origin::Agent, format!("agent {}", agents::get(tx, by)?.config.name), text);
         let errand = Errand { agent: agent.id, thread: thread.clone(), model };
         let (session, after) = sessions.delegate(tx, from, &errand, mail)?;
         if waits::is_asked(tx, session)? || (exclusive && waits::is_followed(tx, session)?) {

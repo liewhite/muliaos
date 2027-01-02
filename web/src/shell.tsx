@@ -43,7 +43,6 @@ export function sectionOf(route: Route): Section {
       return 'sessions'
     case 'issues':
     case 'graph':
-    case 'newIssue':
     case 'issue':
       return 'issues'
     case 'triggers':
@@ -67,8 +66,6 @@ export function sectionOf(route: Route): Section {
         case 'file':
           return 'agents'
         case 'roles':
-        case 'newRole':
-        case 'role':
           return 'roles'
         case 'sites':
         case 'site':
@@ -76,8 +73,6 @@ export function sectionOf(route: Route): Section {
         case 'clients':
           return 'clients'
         case 'memories':
-        case 'newMemory':
-        case 'memory':
         case 'skills':
         case 'newSkill':
         case 'skill':

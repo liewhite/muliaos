@@ -1,6 +1,6 @@
 import { BellDot, CircleStop, GitBranch, Hourglass, Info } from 'lucide-react'
 import { memo, type ReactNode, useMemo, useState } from 'react'
-import type { CallProgress, File as Stored, Item, Piece, Running } from './api/types'
+import type { CallProgress, File as Stored, Item, Piece, Running, Sender } from './api/types'
 import { AskCard } from './card'
 import type { Now } from './conversation'
 import { Files } from './files'
@@ -15,7 +15,7 @@ type Step = { item: number; position: number; name: string; args: string; progre
 
 type Block =
   | { kind: 'context' | 'summary' | 'notice'; key: string; text: string; at: number }
-  | { kind: 'mail'; key: string; from: string | null; text: string; files: Stored[]; at: number }
+  | { kind: 'mail'; key: string; from: Sender | null; text: string; files: Stored[]; at: number }
   | { kind: 'text'; key: string; text: string; at: number; model: string }
   | { kind: 'ask'; key: string; item: number; position: number; progress: Extract<CallProgress, { kind: 'asking_user' }> }
   | { kind: 'process'; key: string; steps: Step[] }
@@ -96,7 +96,7 @@ function sameBlock(a: Block, b: Block): boolean {
       return t !== undefined && s.progress === t.progress && s.args === t.args && s.output === t.output && s.name === t.name
     })
   if (a.kind === 'ask' && b.kind === 'ask') return a.progress === b.progress && a.item === b.item && a.position === b.position
-  if (a.kind === 'mail' && b.kind === 'mail') return a.text === b.text && a.files === b.files && a.from === b.from
+  if (a.kind === 'mail' && b.kind === 'mail') return a.text === b.text && a.files === b.files && a.from?.label === b.from?.label
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
@@ -113,13 +113,13 @@ const Shown = memo(function Shown({ session, block: b }: { session: string; bloc
     case 'notice':
       return <Note Icon={Info}>{b.text}</Note>
     case 'mail':
-      return b.from !== null && isEvent(b.from) ? (
+      return b.from !== null && isEvent(b.from.origin) ? (
         <Fold
           className="max-w-[88%] self-start"
           lead={
             <>
               <BellDot className="size-3.5 shrink-0" aria-hidden />
-              <span className="shrink-0 text-foreground">{b.from}</span>
+              <span className="shrink-0 text-foreground">{b.from.label}</span>
             </>
           }
           title={<span className="truncate">{b.text.split('\n')[0]}</span>}
@@ -128,7 +128,7 @@ const Shown = memo(function Shown({ session, block: b }: { session: string; bloc
           <Files files={b.files} />
         </Fold>
       ) : (
-        <Letter from={b.from} text={b.text} files={b.files} at={b.at} />
+        <Letter from={b.from?.label ?? null} text={b.text} files={b.files} at={b.at} />
       )
     case 'text':
       return (

@@ -7,11 +7,10 @@ import { Page } from '../shell'
 import { Alert, buttonCls, Card, Chip, CollapsibleCard, EmptyHint, Field, Missing, useAction } from '../ui'
 import { groups, lines } from './access'
 import { Submit, To } from './parts'
-import type { Place } from './place'
 import { Preview, Rules } from './rules'
 
 /** 角色把工具与资源的权限打包分给 agent。内置角色（base、admin）不能删，只能改说明和规则；自建的可增删改。 */
-export function Roles({ changes }: { at: Extract<Place, { kind: 'roles' | 'newRole' | 'role' }>; changes: number }) {
+export function Roles({ changes }: { changes: number }) {
   const { value, error } = useFetched('roles', changes, api.roles)
   // 建好一个后换一份空表单
   const [generation, setGeneration] = useState(0)

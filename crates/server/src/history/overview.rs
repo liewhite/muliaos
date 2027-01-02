@@ -36,7 +36,7 @@ impl History {
         for Active { id, agent, state, opened_by, first, last, runs, mails, .. } in &sessions {
             let (from, subject) = match opened_by {
                 Some(Mail { source: Source::User, text, .. }) => ("用户", title(text)),
-                Some(Mail { source: Source::Other { label }, text, .. }) => (label.as_str(), title(text)),
+                Some(Mail { source: Source::Other { label, .. }, text, .. }) => (label.as_str(), title(text)),
                 None => ("不明", "（空）".into()),
             };
             let failed = failures.iter().filter(|f| f.session == *id).count();

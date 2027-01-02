@@ -24,7 +24,7 @@ use crate::db::{After, Db};
 use crate::files::File;
 use crate::notices::{self, Notice, Notices, Target};
 use crate::refuse;
-use crate::sessions::{self, Ended, Mail, SessionError, SessionId, Sessions, State, Watcher};
+use crate::sessions::{self, Ended, Mail, Origin, SessionError, SessionId, Sessions, State, Watcher};
 use render::Reader;
 pub use render::Render;
 pub use rules::Handling;
@@ -672,7 +672,7 @@ impl Board {
             let label = format!("issue {}", issue.id);
             let letter = self.render(tx)?.letter(issue, &handling, &new);
             let attachments = what.iter().flat_map(Activity::files).cloned().collect();
-            let letter = Mail { attachments, ..Mail::other(label, letter) };
+            let letter = Mail { attachments, ..Mail::other(Origin::Issue, label, letter) };
             for agent in to {
                 match self.deliver(tx, issue.id, agent, letter.clone())? {
                     Ok(wake) => {
@@ -768,7 +768,7 @@ impl Watcher for Board {
                 }
                 store::set_nudged(tx, session, true)?;
                 let label = format!("issue {}", worker.issue);
-                match self.sessions.post(tx, session, Mail::other(label, render::nudge(&issue))) {
+                match self.sessions.post(tx, session, Mail::other(Origin::Issue, label, render::nudge(&issue))) {
                     Ok(wake) => Ok(wake),
                     // 归档的不催，看板上会显示没人在处理
                     Err(SessionError::Archived) => Ok(After::default()),

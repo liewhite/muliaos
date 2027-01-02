@@ -1,4 +1,7 @@
+import hljs from 'highlight.js/lib/common'
 import { Marked, type Tokens } from 'marked'
+import markedKatex from 'marked-katex-extension'
+import { normalizeMath } from './math'
 
 const escape = (text: string) => text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`)
 
@@ -10,8 +13,17 @@ const marked = new Marked({
     html: ({ text }) => escape(text),
     // 图片显示成链接：自动去取外面的图片，地址里可以夹带数据
     image: ({ href, text }) => `<a href="${escape(href)}">${escape(text || href)}</a>`,
+    // 写明了语言且认得的才高亮；highlight.js 的输出已经转义
+    code: ({ text, lang }) => {
+      const language = lang?.trim().split(/\s+/)[0] ?? ''
+      const highlighted = language !== '' && hljs.getLanguage(language) !== undefined ? hljs.highlight(text, { language, ignoreIllegals: true }).value : escape(text)
+      return `<pre><code class="hljs">${highlighted.replace(/\n$/, '')}\n</code></pre>\n`
+    },
   },
 })
+
+// 公式只出 MathML：不用带 style 的 HTML 排版，页面里就不用放开 style
+marked.use(markedKatex({ throwOnError: false, nonStandard: true, output: 'mathml' }))
 
 /** 要转义的；写成 `&lt;` 的已经是实体，留着。 */
 const LITERAL = /[<>"]|&(?!#\d{1,7};|#[xX][\da-fA-F]{1,6};|\w+;)/g
@@ -32,4 +44,4 @@ marked.use({
 })
 
 /** 还没去掉不该有的，不能直接放进页面。 */
-export const html = (text: string) => marked.parse(text, { async: false })
+export const html = (text: string) => marked.parse(normalizeMath(text), { async: false })

@@ -9,6 +9,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::sessions::Origin;
+
 /// 旧系统的目录，只读。
 pub struct Old {
     /// 一个读事务开着，所以看到的是同一刻
@@ -123,23 +125,31 @@ pub enum Source {
     Trigger { name: String },
     Issue { id: i64 },
     Delegation { agent: String },
-    Event { kind: String },
+    Event { kind: EventKind },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventKind {
+    Wake,
+    CheckIn,
+    Job,
+    Delegation,
 }
 
 impl Source {
     /// 照新系统的叫法；用户的是 None。
-    pub fn label(self) -> Option<String> {
+    pub fn label(self) -> Option<(Origin, String)> {
         match self {
             Self::User {} => None,
-            Self::Trigger { name } => Some(format!("触发器 {name}")),
-            Self::Issue { id } => Some(format!("issue #{id}")),
-            Self::Delegation { agent } => Some(format!("agent {agent}")),
-            Self::Event { kind } => Some(match kind.as_str() {
-                "wake" => "你约的唤醒".into(),
-                "check-in" => "定时检查".into(),
-                "job" => "后台任务".into(),
-                "delegation" => "你委派的 thread".into(),
-                _ => kind,
+            Self::Trigger { name } => Some((Origin::Trigger, format!("触发器 {name}"))),
+            Self::Issue { id } => Some((Origin::Issue, format!("issue #{id}"))),
+            Self::Delegation { agent } => Some((Origin::Agent, format!("agent {agent}"))),
+            Self::Event { kind } => Some(match kind {
+                EventKind::Wake => (Origin::Wake, "你约的唤醒".into()),
+                EventKind::CheckIn => (Origin::Check, "定时检查".into()),
+                EventKind::Job => (Origin::Job, "后台任务".into()),
+                EventKind::Delegation => (Origin::Thread, "你委派的 thread".into()),
             }),
         }
     }

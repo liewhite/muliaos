@@ -9,12 +9,12 @@ import { go } from '../route'
 import { Page } from '../shell'
 import { Alert, buttonCls, Card, CenteredSpinner, Chip, CollapsibleCard, EmptyHint, Field, IconBtn, INPUT, Missing, Tabs, useAction } from '../ui'
 import { MemoryBox } from './memory'
-import { Button, Section, Sheet, To, Users } from './parts'
+import { To } from './parts'
 import type { Place } from './place'
 import { NewSecret, Secret } from './secrets'
 import { NewSkill, Skill } from './skills'
 
-type At = Extract<Place, { kind: 'memories' | 'newMemory' | 'memory' | 'skills' | 'newSkill' | 'skill' | 'secrets' | 'newSecret' | 'secret' | 'mcp' }>
+type At = Extract<Place, { kind: 'memories' | 'skills' | 'newSkill' | 'skill' | 'secrets' | 'newSecret' | 'secret' | 'mcp' }>
 
 type Tab = 'skills' | 'mcp' | 'secrets' | 'memories'
 const TABS: [Tab, string][] = [
@@ -30,40 +30,30 @@ const PLATFORM = 'platform'
 /** 全部 AI 资源，按种类与归属筛选；一项的详情、新建各是一页。 */
 export function Library({ at, agents, changes }: { at: At; agents: Agent[]; changes: number }) {
   switch (at.kind) {
-    case 'newMemory':
     case 'memories':
     case 'skills':
     case 'secrets':
     case 'mcp':
-      return <Assets tab={at.kind === 'newMemory' ? 'memories' : at.kind} agents={agents} changes={changes} />
+      return <Assets tab={at.kind} agents={agents} changes={changes} />
     case 'newSkill':
       return <NewSkill agents={agents} />
     case 'newSecret':
       return <NewSecret agents={agents} />
     case 'skill':
       return <Skill key={at.name} name={at.name} file={at.file} agents={agents} changes={changes} />
-    case 'memory':
     case 'secret':
-      return <One at={at} agents={agents} changes={changes} />
+      return <OneSecret name={at.name} agents={agents} changes={changes} />
   }
 }
 
-function One({ at, agents, changes }: { at: Extract<At, { kind: 'memory' | 'secret' }>; agents: Agent[]; changes: number }) {
+function OneSecret({ name, agents, changes }: { name: string; agents: Agent[]; changes: number }) {
   const { value, error } = useFetched('resources', changes, api.resources)
-  const back = { page: 'manage' as const, at: { kind: at.kind === 'memory' ? ('memories' as const) : ('secrets' as const) } }
-  if (value === null)
-    return (
-      <Page title="AI 资产" back={back}>
-        <Missing error={error} />
-      </Page>
-    )
-  const secret = at.kind === 'secret' ? value.secrets.find((s) => s.name === at.name) : undefined
-  const memory = at.kind === 'memory' ? value.memories.find((m) => m.at === `memory/${at.at}`) : undefined
+  const back = { page: 'manage' as const, at: { kind: 'secrets' as const } }
+  const secret = value?.secrets.find((s) => s.name === name)
   if (secret !== undefined) return <Secret key={secret.name} secret={secret} agents={agents} />
-  if (memory !== undefined) return <Memory key={memory.at} memory={memory} changes={changes} />
   return (
     <Page title="AI 资产" back={back}>
-      <EmptyHint>没有这一份，可能已经删除了</EmptyHint>
+      {value === null ? <Missing error={error} /> : <EmptyHint>没有这一份，可能已经删除了</EmptyHint>}
     </Page>
   )
 }
@@ -225,38 +215,6 @@ function MemoryRow({ memory, max, changes }: { memory: Resources['memories'][num
   )
 }
 
-function Memory({ memory, changes }: { memory: Resources['memories'][number]; changes: number }) {
-  const { at, name, owner, permanent, users } = memory
-  const { busy, error, run } = useAction()
-  const remove = () => {
-    if (!confirm(`删除共享记忆「${name}」？不能恢复。`)) return
-    void run(async () => {
-      await api.actOnResource({ kind: 'delete', at })
-      go({ page: 'manage', at: { kind: 'memories' } }, 'replace')
-    })
-  }
-  return (
-    <Sheet
-      back={{ kind: 'memories' }}
-      title={name ?? `${owner?.name} 的记忆`}
-      error={error}
-      {...(!permanent && {
-        actions: (
-          <Button look="danger-soft" disabled={busy} onClick={remove}>
-            删除
-          </Button>
-        ),
-      })}
-    >
-      <MemoryBox at={at} changes={changes} />
-      {name !== null && (
-        <Section title="谁能用">
-          <Users users={users} />
-        </Section>
-      )}
-    </Sheet>
-  )
-}
 
 function NewMemory() {
   const [name, setName] = useState('')

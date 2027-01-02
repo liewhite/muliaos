@@ -13,6 +13,12 @@ purify.addHook('afterSanitizeAttributes', (node) => {
   }
 })
 
+// 页面的 class 不许模型用（能把内容摆成页面的样子），只留代码高亮的
+const HIGHLIGHT = /^(hljs[\w-]*|[a-z]+_)( (hljs[\w-]*|[a-z]+_))*$/
+purify.addHook('uponSanitizeAttribute', (_, data) => {
+  if (data.attrName === 'class' && HIGHLIGHT.test(data.attrValue)) data.forceKeepAttr = true
+})
+
 const FORBIDDEN = { FORBID_TAGS: ['style', 'form', 'input', 'button', 'img', 'svg', 'video', 'audio'], FORBID_ATTR: ['style', 'class', 'id'] }
 
 /** 指到看板的链接在这一页里打开。 */

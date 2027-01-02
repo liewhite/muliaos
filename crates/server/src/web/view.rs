@@ -9,7 +9,7 @@ use crate::agents::AgentId;
 use crate::files;
 use crate::models::{Part, Stop};
 use crate::notices::Target;
-use crate::sessions::{self, Body, End, Entry, Mail, Progress, Snapshot, Source, Wait, What};
+use crate::sessions::{self, Body, End, Entry, Mail, Origin, Progress, Snapshot, Source, Wait, What};
 use crate::tools::{Answer, Ask, Card, Output, shown_args};
 use crate::vault;
 
@@ -123,6 +123,16 @@ pub struct Agent {
     pub team: Option<String>,
     /// 新会话默认选它，至多一个
     pub default: bool,
+    /// 用的模型 `<服务商>:<模型名>`，没配就是平台默认的
+    pub model: String,
+}
+
+/// 别的来源的消息是谁发来的。
+#[derive(Debug, Serialize, TS)]
+pub struct Sender {
+    pub origin: Origin,
+    /// 给模型看的名字，如「触发器 daily」
+    pub label: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -132,8 +142,8 @@ pub struct Line {
     /// 归档的 agent 也有名字
     pub agent_name: String,
     pub title: String,
-    /// 第一条消息从哪来，如「触发器 daily」「issue 12」；用户发的是 null
-    pub from: Option<String>,
+    /// 第一条消息从哪来；用户发的、还没有消息的是 null
+    pub from: Option<Origin>,
     /// 建会话时指定的 `<服务商>:<模型名>`；null 是跟着 agent
     pub model: Option<String>,
     pub state: State,
@@ -229,6 +239,23 @@ pub struct Saved {
     pub threads: Vec<Thread>,
     /// 它自己是哪个会话委派开出的
     pub parent: Option<String>,
+    pub size: Size,
+}
+
+/// 上下文多大、到多大会压缩，和一共用了多少 token。`input` 含缓存读写的部分。
+#[derive(Debug, Serialize, TS)]
+pub struct Size {
+    /// 压缩后还没回复过是 null
+    #[ts(type = "number | null")]
+    pub context: Option<u64>,
+    #[ts(type = "number")]
+    pub compact_above: u64,
+    #[ts(type = "number")]
+    pub input: u64,
+    #[ts(type = "number")]
+    pub output: u64,
+    #[ts(type = "number")]
+    pub cache_read: u64,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -287,7 +314,7 @@ pub enum ItemBody {
     },
     /// `from`：别的来源；没有就是用户自己
     Mail {
-        from: Option<String>,
+        from: Option<Sender>,
         text: String,
         files: Vec<File>,
     },
@@ -423,7 +450,7 @@ impl From<Entry> for Item {
             Body::Mail(Mail { source, text, attachments }) => {
                 let from = match source {
                     Source::User => None,
-                    Source::Other { label } => Some(label),
+                    Source::Other { origin, label } => Some(Sender { origin, label }),
                 };
                 ItemBody::Mail { from, text, files: shown(attachments) }
             }
@@ -453,7 +480,9 @@ impl From<Entry> for Item {
 
 /// `from`：取快照时从哪条起，一条都没有时下次还从它起。
 impl Saved {
-    pub fn new(Snapshot { agent, state, entries, queued, waits, threads, parent, .. }: Snapshot, from: i64) -> Self {
+    /// `compact_above`：上下文超过多少 token 就压缩。
+    pub fn new(snapshot: Snapshot, from: i64, compact_above: u64) -> Self {
+        let Snapshot { agent, state, entries, queued, waits, threads, parent, context, used, .. } = snapshot;
         let open = entries.iter().find(|e| e.calls.iter().any(|c| !matches!(c, Progress::Done { .. })));
         let next = open.map(|e| e.id).or_else(|| entries.last().map(|e| e.id + 1)).unwrap_or(from);
         Self {
@@ -465,6 +494,13 @@ impl Saved {
             waits: waits.into_iter().map(Waiting::from).collect(),
             threads: threads.into_iter().map(Thread::from).collect(),
             parent: parent.map(|id| id.to_string()),
+            size: Size {
+                context,
+                compact_above,
+                input: used.input,
+                output: used.output,
+                cache_read: used.cache_read,
+            },
         }
     }
 }
@@ -516,12 +552,15 @@ mod tests {
             Thread,
             Agent,
             Line,
+            Origin,
+            Sender,
             State,
             NewSession,
             Created,
             Say,
             Event,
             Saved,
+            Size,
             Item,
             ItemBody,
             ReplyEnd,

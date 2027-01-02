@@ -19,6 +19,7 @@ pub const SCHEMA: crate::db::Schema = crate::db::Schema {
         include_str!("search.sql"),
         include_str!("past_usage.sql"),
         include_str!("mcp.sql"),
+        include_str!("origin.sql"),
     ],
 };
 
@@ -196,14 +197,10 @@ pub fn asks(tx: &Transaction, id: Option<SessionId>) -> Result<Vec<Asked>> {
     .collect()
 }
 
-const LINES: &str = "SELECT id, coalesce(
-   (SELECT body ->> '$.text' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
-   (SELECT mail ->> '$.text' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1), ''), active_at,
- CASE WHEN EXISTS (SELECT 1 FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail')
-   THEN (SELECT body ->> '$.source.label' FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1)
-   ELSE (SELECT mail ->> '$.source.label' FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1) END,
- model
- FROM session";
+/// 第一条消息：进了时间线的（条目里多一个 kind，读成 [`Mail`] 时不管它），还没有就是排着队的。
+const FIRST_MAIL: &str = "coalesce(
+   (SELECT body FROM entry WHERE session_id = session.id AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
+   (SELECT mail FROM mail WHERE session_id = session.id ORDER BY id LIMIT 1))";
 
 /// 最近有动静的在前；委派开出的在发起它的会话里看，不在这里。
 pub fn recent(tx: &Transaction, limit: usize) -> Result<Vec<Line>> {
@@ -217,14 +214,19 @@ pub fn line(tx: &Transaction, id: SessionId) -> Result<Line> {
 }
 
 fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<Line>> {
-    let mut stmt = tx.prepare(&format!("{LINES} {which}"))?;
+    let mut stmt = tx.prepare(&format!("SELECT id, {FIRST_MAIL}, active_at, model FROM session {which}"))?;
     let rows = stmt.query_map(params, |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?))
     })?;
     rows.map(|row| {
-        let (id, first, at, from, model) = row?;
+        let (id, first, at, model) = row?;
         let id = id.parse()?;
         let model = model.map(|m| m.parse().map_err(anyhow::Error::msg)).transpose()?;
+        let (first, from) = match first.as_deref().map(json::<Mail>).transpose()? {
+            None => (String::new(), None),
+            Some(Mail { source: Source::User, text, .. }) => (text, None),
+            Some(Mail { source: Source::Other { origin, .. }, text, .. }) => (text, Some(origin)),
+        };
         Ok(Line { id, agent: agent(tx, id)?, state: state(tx, id)?, first, from, model, at })
     })
     .collect()
@@ -232,10 +234,9 @@ fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result
 
 /// 它收到的第一条消息；还没有就是空的。
 pub fn first_mail(tx: &Transaction, id: SessionId) -> Result<String> {
-    let first = "SELECT coalesce(
-        (SELECT body ->> '$.text' FROM entry WHERE session_id = ?1 AND body ->> '$.kind' = 'mail' ORDER BY id LIMIT 1),
-        (SELECT mail ->> '$.text' FROM mail WHERE session_id = ?1 ORDER BY id LIMIT 1), '')";
-    Ok(tx.query_row(first, [id.to_string()], |r| r.get(0))?)
+    let first = format!("SELECT {FIRST_MAIL} FROM session WHERE id = ?1");
+    let first: Option<String> = tx.query_row(&first, [id.to_string()], |r| r.get(0))?;
+    Ok(first.as_deref().map(json::<Mail>).transpose()?.map(|m| m.text).unwrap_or_default())
 }
 
 /// 还有事要做、在等什么，或者有命令没收尾。失败了的也可能有。
@@ -328,7 +329,7 @@ pub fn enqueue(tx: &Transaction, id: SessionId, mail: &Mail) -> Result<()> {
 
 /// 有没有这个来源的消息还在排队。
 pub fn has_queued(tx: &Transaction, id: SessionId, label: &str) -> Result<bool> {
-    Ok(queued(tx, id)?.iter().any(|m| matches!(&m.source, Source::Other { label: l } if l == label)))
+    Ok(queued(tx, id)?.iter().any(|m| matches!(&m.source, Source::Other { label: l, .. } if l == label)))
 }
 
 fn queued(tx: &Transaction, id: SessionId) -> Result<Vec<Mail>> {
@@ -461,7 +462,18 @@ pub fn snapshot(tx: &Transaction, id: SessionId, from: i64) -> Result<Snapshot> 
         waits: waits::of(tx, id)?,
         threads: waits::threads(tx, id)?,
         parent: parent(tx, id)?,
+        context: context(tx, id)?,
+        used: usage::of_session(tx, id)?,
     })
+}
+
+/// 模型现在看到的上下文多大，量法同 [`super::timeline::should_compact`]：压缩点之后最后一次回复的输入加输出。
+/// 压缩后还没回复过是 None。
+fn context(tx: &Transaction, id: SessionId) -> Result<Option<u64>> {
+    let last = "SELECT (body ->> '$.end.usage.input') + (body ->> '$.end.usage.output') FROM entry
+                WHERE session_id = ?1 AND id >= ?2 AND body ->> '$.kind' = 'reply' AND body ->> '$.end.kind' = 'model'
+                ORDER BY id DESC LIMIT 1";
+    Ok(tx.query_row(last, (id.to_string(), visible_from(tx, id)?), |r| r.get(0)).optional()?)
 }
 
 /// 模型看得到的时间线。
@@ -508,6 +520,102 @@ mod tests {
     use super::*;
     use crate::db::{Db, Schema};
     use crate::models::{Stop, Turn};
+    use crate::sessions::Origin;
+
+    #[tokio::test]
+    async fn the_size_counts_the_context_since_the_last_summary_and_all_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::migrate(&dir.path().join("t.db"), &[usage::SCHEMA, SCHEMA]).unwrap();
+        let (agent, id) = (AgentId::new(), SessionId(uuid::Uuid::new_v4()));
+        let model: ModelRef = "a:b".parse().unwrap();
+        let used = |input| Usage { input, output: 5, cache_read: input / 2, cache_write: 0 };
+        let reply = |input| {
+            Body::Reply(Reply {
+                turn: Turn { parts: vec![], sealed: None },
+                model: model.clone(),
+                end: End::Model { stop: Stop::Finished, usage: used(input) },
+            })
+        };
+        let summary = Body::Summary { text: "s".into(), model: model.clone(), usage: used(30) };
+        let steps = [vec![reply(100)], vec![reply(200), summary], vec![reply(40), Body::Notice { text: "n".into() }]];
+        let sizes = db
+            .write(move |tx| {
+                create(tx, id, agent, None)?;
+                let mut sizes = vec![(context(tx, id)?, usage::of_session(tx, id)?.input)];
+                for bodies in steps {
+                    for body in bodies {
+                        if let Body::Reply(Reply { end: End::Model { usage: u, .. }, .. })
+                        | Body::Summary { usage: u, .. } = &body
+                        {
+                            usage::record(tx, agent, id, &model, u)?;
+                        }
+                        let summary = matches!(body, Body::Summary { .. });
+                        let row = (id.to_string(), serde_json::to_string(&body)?, summary);
+                        tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, ?3, 7)", row)?;
+                    }
+                    sizes.push((context(tx, id)?, usage::of_session(tx, id)?.input));
+                }
+                Ok(sizes)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sizes, [(None, 0), (Some(105), 100), (None, 330), (Some(45), 370)]);
+    }
+
+    #[tokio::test]
+    async fn old_mails_learn_where_they_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let steps = SCHEMA.steps.len() - 1;
+        let old =
+            Db::migrate(&path, &[usage::SCHEMA, Schema { domain: "sessions", steps: &SCHEMA.steps[..steps] }]).unwrap();
+        let labels = [
+            ("触发器 daily", Origin::Trigger),
+            ("issue 12", Origin::Issue),
+            ("issue #7", Origin::Issue),
+            ("agent bob", Origin::Agent),
+            ("后台任务 3", Origin::Job),
+            ("后台任务", Origin::Job),
+            ("委派给 bob 的 thread「x」", Origin::Thread),
+            ("你委派的 thread", Origin::Thread),
+            ("你约的唤醒", Origin::Wake),
+            ("定时检查（委派给 bob 的 thread「x」）", Origin::Check),
+            ("定时检查", Origin::Check),
+            ("命令行", Origin::Cli),
+        ];
+        let (agent, id) = (AgentId::new(), SessionId(uuid::Uuid::new_v4()));
+        old.write(move |tx| {
+            create(tx, id, agent, None)?;
+            for (label, _) in labels {
+                let body = serde_json::json!({ "kind": "mail", "source": { "kind": "other", "label": label }, "text": "t" });
+                let row = (id.to_string(), body.to_string());
+                tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
+            }
+            let mail = serde_json::json!({ "source": { "kind": "other", "label": "issue 3" }, "text": "q" });
+            tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (id.to_string(), mail.to_string()))?;
+            let user = serde_json::json!({ "source": { "kind": "user" }, "text": "u" });
+            tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (id.to_string(), user.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(old);
+        let new = Db::migrate(&path, &[usage::SCHEMA, SCHEMA]).unwrap();
+        let (entries, queued) = new.read(move |tx| Ok((entries(tx, id, 0)?, queued(tx, id)?))).await.unwrap();
+        let origin = |source: &Source| match source {
+            Source::Other { origin, .. } => Some(*origin),
+            Source::User => None,
+        };
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| match &e.body {
+                Body::Mail(mail) => origin(&mail.source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, labels.map(|(_, o)| Some(o)));
+        assert_eq!(queued.iter().map(|m| origin(&m.source)).collect::<Vec<_>>(), [Some(Origin::Issue), None]);
+    }
 
     #[tokio::test]
     async fn an_old_database_keeps_its_usage() {
@@ -556,14 +664,14 @@ mod tests {
                 create(tx, empty, agent, None)?;
                 create(tx, queued, agent, None)?;
                 // 还在排队、没进时间线的
-                let mail = serde_json::to_string(&Mail::other("agent x", "queued"))?;
+                let mail = serde_json::to_string(&Mail::other(Origin::Agent, "agent x", "queued"))?;
                 tx.execute(
                     "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)",
                     (queued.to_string(), mail),
                 )?;
                 let mails = [
                     (mine, Mail::user("hi")),
-                    (theirs, Mail::other("触发器 daily", "go")),
+                    (theirs, Mail::other(Origin::Trigger, "触发器 daily", "go")),
                     (theirs, Mail::user("later")),
                 ];
                 for (id, mail) in mails {
@@ -582,9 +690,9 @@ mod tests {
             seen,
             [
                 ("hi".into(), None, Some("a:b".into())),
-                ("go".into(), Some("触发器 daily".into()), None),
+                ("go".into(), Some(Origin::Trigger), None),
                 (String::new(), None, None),
-                ("queued".into(), Some("agent x".into()), None)
+                ("queued".into(), Some(Origin::Agent), None)
             ]
         );
     }

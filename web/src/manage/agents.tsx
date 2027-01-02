@@ -7,7 +7,7 @@ import { useFetched } from '../feed'
 import { go } from '../route'
 import { Archive, ArchiveRestore, FolderOpen, MessageSquarePlus, Plus, Star, Trash2 } from 'lucide-react'
 import { Page } from '../shell'
-import { Alert, buttonCls, Card, Code, EmptyHint, Field, GroupSection, Link, Missing, Panes, SearchBox, Select, Tabs, useAction } from '../ui'
+import { Alert, buttonCls, Card, Chip, Code, EmptyHint, Field, GroupSection, Link, Missing, Panes, SearchBox, Select, Tabs, useAction } from '../ui'
 import { lines } from './access'
 import { MemoryBox } from './memory'
 import { Row, Submit, Tag, To } from './parts'
@@ -43,12 +43,11 @@ function AgentList({ changes, shown }: { changes: number; shown: string | null }
           title={a.name}
           about={a.description}
           chips={
-            (a.default || a.archived) && (
-              <>
-                {a.default && <Tag>默认</Tag>}
-                {a.archived && <Tag tone="warning">已归档</Tag>}
-              </>
-            )
+            <>
+              {a.default && <Tag>默认</Tag>}
+              {a.archived && <Tag tone="warning">已归档</Tag>}
+              <Chip look="secondary">{modelLabel(a.model)}</Chip>
+            </>
           }
         />
       ))}
@@ -88,6 +87,9 @@ function AgentList({ changes, shown }: { changes: number; shown: string | null }
     </Page>
   )
 }
+
+/** 模型 `<服务商>:<模型名>` 显示成「服务商 · 模型名」。 */
+const modelLabel = (m: string) => m.replace(':', ' · ')
 
 type Tab = 'config' | 'grants' | 'memory' | 'history'
 const TABS: [Tab, string][] = [

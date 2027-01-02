@@ -17,12 +17,8 @@ export function Manage({ at, overview, changes }: { at: Place; overview: Overvie
     case 'file':
       return <Files at={at} overview={overview} />
     case 'roles':
-    case 'newRole':
-    case 'role':
-      return <Roles at={at} changes={changes} />
+      return <Roles changes={changes} />
     case 'memories':
-    case 'newMemory':
-    case 'memory':
     case 'skills':
     case 'newSkill':
     case 'skill':

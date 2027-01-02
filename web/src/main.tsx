@@ -105,7 +105,7 @@ function Main({ signedOut }: { signedOut: () => void }) {
         {section === 'issues' && <Board route={route} overview={overview} changes={changes} />}
         {section === 'triggers' && <Triggers route={route} overview={overview} changes={changes} />}
         {section === 'notices' && <Notices overview={overview} changes={changes} />}
-        {section === 'settings' && <Settings signedOut={signedOut} />}
+        {section === 'settings' && <Settings signedOut={signedOut} changes={changes} />}
         {section === 'history' && <HistoryPage changes={changes} />}
         {section === 'usage' && <Usage changes={changes} />}
         {route.page === 'manage' && <Manage at={route.at} overview={overview} changes={changes} />}
