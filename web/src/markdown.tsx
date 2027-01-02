@@ -28,7 +28,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const clean = useMemo(() => purify.sanitize(html(text), FORBIDDEN), [text])
   return (
     <div
-      className="prose prose-sm dark:prose-invert max-w-none break-words prose-pre:overflow-x-auto prose-code:before:content-none prose-code:after:content-none"
+      className="prose prose-sm dark:prose-invert max-w-none break-words prose-pre:overflow-x-auto"
       onClick={follow}
       dangerouslySetInnerHTML={{ __html: clean }}
     />
