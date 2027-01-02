@@ -574,18 +574,21 @@ impl Board {
         Ok((Outcome { reach, downstream: vec![] }, after))
     }
 
-    /// 用户审核通过。
+    /// 用户审核通过：只有待审核的能通过，别的在用户手上的是等他拍板或办事，不是做完了。
     pub fn approve(&self, tx: &Transaction, id: IssueId) -> Result<(Outcome, After)> {
-        with_user(&store::get(tx, id)?)?;
+        let issue = store::get(tx, id)?;
+        if with_user(&issue)? != Status::InReview {
+            refuse!("{id} 不是待审核，没有可通过的");
+        }
         let patch = Patch { status: Some(Status::Done), ..Patch::default() };
         self.change(tx, &Actor::User, id, None, patch, None)
     }
 
-    /// 用户打回，由把它交出来的 agent 接着做。
+    /// 用户交回（打回、同意开始、办完了接着做），由把它交出来的 agent 接着做。只有打回待审核的要写理由。
     pub fn send_back(&self, tx: &Transaction, id: IssueId, reason: String) -> Result<(Outcome, After)> {
         let issue = store::get(tx, id)?;
-        with_user(&issue)?;
-        if reason.trim().is_empty() {
+        let said = Some(reason.trim()).filter(|r| !r.is_empty()).map(str::to_string);
+        if with_user(&issue)? == Status::InReview && said.is_none() {
             refuse!("打回要写明理由");
         }
         let Some(agent) = rules::answers(&issue, &history(tx, id)?) else {
@@ -593,7 +596,7 @@ impl Board {
         };
         let assignee = Some(Some(Assignee::Agent(agent)));
         let patch = Patch { status: Some(Status::InProgress), assignee, ..Patch::default() };
-        self.change(tx, &Actor::User, id, None, patch, Some(reason))
+        self.change(tx, &Actor::User, id, None, patch, said)
     }
 
     /// 用户让它开始。没指派给 agent 的交给 owner。
@@ -891,12 +894,12 @@ fn inside(tx: &Transaction, actor: &Actor) -> Result<Option<IssueId>> {
     }
 }
 
-/// 审核只对现在还在用户手上的有效：页面上看到的可能已经过时。
-fn with_user(issue: &Issue) -> Result<()> {
+/// 审核、交回只对现在还在用户手上的有效：页面上看到的可能已经过时。给出它现在的状态。
+fn with_user(issue: &Issue) -> Result<Status> {
     if issue.assignee != Some(Assignee::User) || issue.status.is_finished() {
-        refuse!("{} 现在不在等你审核，可能已经处理过了", issue.id);
+        refuse!("{} 现在不在等你处理，可能已经处理过了", issue.id);
     }
-    Ok(())
+    Ok(issue.status)
 }
 
 /// 要存的成不成立；顺手理好写法。只查变了的：别的字段可能是后来才失效的。

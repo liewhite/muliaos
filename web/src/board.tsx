@@ -34,6 +34,7 @@ import {
   useAction,
   useStored,
   useDraft,
+  type Variant,
 } from './ui'
 
 // ---- 状态与优先级 ----
@@ -62,7 +63,8 @@ const STATUS_COLOR: Record<Status, string> = {
   cancelled: 'border-muted bg-muted',
 }
 
-const finished = (s: Status) => s === 'done' || s === 'cancelled'
+type Finished = 'done' | 'cancelled'
+const finished = (s: Status): s is Finished => s === 'done' || s === 'cancelled'
 
 function StatusDot({ status }: { status: Status }) {
   return <span aria-hidden className={`inline-block size-3 shrink-0 rounded-full border-2 ${STATUS_COLOR[status]}`} />
@@ -683,7 +685,7 @@ function IssueBody({ detail, sendBack, overview, editing, done }: { detail: Issu
       {change.error !== null && <Alert>{change.error}</Alert>}
       <Links detail={detail} />
       <Sessions detail={detail} act={act} />
-      {issue.standing === 'with_user' && <Review act={act} focus={sendBack} />}
+      {issue.standing === 'with_user' && !finished(issue.status) && <UserActions key={issue.status} card={USER_CARD[issue.status]} act={act} focus={sendBack} />}
       {!editing && (
         <div className="border-t border-separator pt-3">{detail.description.trim() === '' ? <p className="text-sm text-muted">没有描述</p> : <Markdown text={detail.description} />}</div>
       )}
@@ -710,7 +712,8 @@ function Controls({ detail, act }: { detail: IssueDetail; act: (a: IssueAction) 
   const agentHasIt = issue.standing === 'working' || issue.standing === 'stalled' || issue.standing === 'waiting'
   // 已经不归它做了，它那个会话却还在跑
   const running = detail.workers.find((w) => w.current && (w.state.kind === 'running' || w.state.kind === 'waiting'))?.session ?? null
-  const startable = issue.standing === 'parked' && issue.assignee?.agent != null
+  // 没指派的交给 owner
+  const startable = issue.standing === 'parked' && (issue.assignee?.agent ?? issue.owner?.agent) != null
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 empty:hidden">
@@ -720,7 +723,7 @@ function Controls({ detail, act }: { detail: IssueDetail; act: (a: IssueAction) 
               {busy ? <Spinner /> : <Play className="size-4" aria-hidden />}
               开始
             </button>
-            <span className="text-xs text-muted">改成进行中，交给指派的 agent</span>
+            <span className="text-xs text-muted">{issue.assignee === null ? '改成进行中，交给 owner' : '改成进行中，交给指派的 agent'}</span>
           </span>
         )}
         {agentHasIt && (
@@ -859,32 +862,61 @@ function Sessions({ detail, act }: { detail: IssueDetail; act: (a: IssueAction) 
   )
 }
 
-/** 指派给用户的 issue 在这里审核（通知上的「打回」点进来时聚焦理由）。 */
-function Review({ act, focus }: { act: (a: IssueAction) => Promise<unknown>; focus: boolean }) {
-  const [reason, setReason] = useState('')
+/** 交回 agent 接着做：留言框的说明、留言必不必填。 */
+type Back = { label: string; variant: Variant; note: string; required: boolean }
+/** 直接改状态的按钮。 */
+type Close = { label: string; variant: Variant; action: IssueAction }
+/** 在用户手上时一种状态给的按钮，至少有一个。 */
+type UserCard = { title: string } & ({ back: Back; close: Close | null } | { back: null; close: Close })
+
+const GIVE_BACK = '留言（可不填；记成评论，回到进行中并指派回交给你的 agent，没有就给 owner）'
+const USER_CARD: Record<Exclude<Status, Finished>, UserCard> = {
+  in_review: {
+    title: '待你审核',
+    back: { label: '打回', variant: 'danger-soft', note: '打回理由（记成评论，回到进行中并指派回交给你的 agent）', required: true },
+    close: { label: '通过', variant: 'primary', action: { kind: 'approve' } },
+  },
+  blocked: { title: '等你处理，办完交回', back: { label: '交回继续', variant: 'primary', note: GIVE_BACK, required: false }, close: null },
+  backlog: {
+    title: '等你拍板',
+    back: { label: '同意开始', variant: 'primary', note: GIVE_BACK, required: false },
+    close: { label: '不做了', variant: 'secondary', action: { kind: 'edit', status: 'cancelled' } },
+  },
+  in_progress: { title: '在你手上', back: null, close: { label: '完成', variant: 'primary', action: { kind: 'edit', status: 'done' } } },
+}
+
+/** 指派给用户的 issue 按状态给按钮（通知上的「打回」点进来时聚焦留言框）。 */
+function UserActions({ card: { title, back, close }, act, focus }: { card: UserCard; act: (a: IssueAction) => Promise<unknown>; focus: boolean }) {
+  const [note, setNote] = useState('')
   const { busy, error, run } = useAction()
-  const sendBack = () => {
-    if (busy || reason.trim() === '') return
+  const giveBack = (back: Back) => {
+    if (busy || (back.required && note.trim() === '')) return
     void run(async () => {
-      await act({ kind: 'send_back', reason: reason.trim() })
-      setReason('')
+      await act({ kind: 'send_back', reason: note.trim() })
+      setNote('')
     })
   }
   return (
     <Card>
       <div className="card__content flex flex-col gap-2">
-        <p className="text-sm font-medium">待你审核</p>
-        <Field label="打回理由（记成评论，回到进行中并指派回交给你的 agent）">
-          <textarea rows={2} autoFocus={focus} value={reason} onChange={(e) => setReason(e.target.value)} className={TEXTAREA} />
-        </Field>
+        <p className="text-sm font-medium">{title}</p>
+        {back !== null && (
+          <Field label={back.note}>
+            <textarea rows={2} autoFocus={focus} value={note} onChange={(e) => setNote(e.target.value)} className={TEXTAREA} />
+          </Field>
+        )}
         {error !== null && <Alert>{error}</Alert>}
         <div className="flex gap-2">
-          <button type="button" disabled={busy} onClick={() => void run(() => act({ kind: 'approve' }))} className={buttonCls()}>
-            通过
-          </button>
-          <button type="button" disabled={busy || reason.trim() === ''} onClick={sendBack} className={buttonCls('danger-soft')}>
-            打回
-          </button>
+          {close !== null && (
+            <button type="button" disabled={busy} onClick={() => void run(() => act(close.action))} className={buttonCls(close.variant)}>
+              {close.label}
+            </button>
+          )}
+          {back !== null && (
+            <button type="button" disabled={busy || (back.required && note.trim() === '')} onClick={() => giveBack(back)} className={buttonCls(back.variant)}>
+              {back.label}
+            </button>
+          )}
         </div>
       </div>
     </Card>

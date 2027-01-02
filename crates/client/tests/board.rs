@@ -118,7 +118,7 @@ fn work_goes_round_between_agents_and_the_user() {
     w.board(move |board, tx| board.approve(tx, one)).unwrap();
     until("the next step is done", || w.issue(two).row.issue.status == Status::Done);
     let why = w.board(move |board, tx| board.approve(tx, one)).unwrap_err();
-    assert!(why.contains("不在等你审核"), "{why}");
+    assert!(why.contains("不在等你处理"), "{why}");
 }
 
 #[test]
@@ -301,6 +301,24 @@ fn the_owner_answers_for_a_departed_agent() {
     w.comment(id, "不错");
     w.board(move |board, tx| board.send_back(tx, id, "再改改".into())).unwrap();
     assert_eq!(w.issue(id).row.issue.assignee, Some(Assignee::Agent(w.agent)));
+}
+
+/// 交给用户拍板的提议不是做完了：不能通过；同意开始不用写理由，交回给提议的 agent。
+#[test]
+fn a_proposal_is_started_not_approved() {
+    let w = World::new(|_, _| Answer::Say("好"));
+    let other = w.add("提议者", json!({}));
+    let id = w.file_issue(draft("提议", w.agent, Assignee::Agent(other)));
+    let session = w.workers(id)[0];
+    w.rest(session);
+    let patch = Patch { status: Some(Status::Backlog), assignee: Some(Some(Assignee::User)), ..Patch::default() };
+    let hander = Actor::Agent { agent: other, session: Some(session) };
+    w.board(move |board, tx| board.update(tx, &hander, id, patch, Some("要不要做".into()))).unwrap();
+    let why = w.board(move |board, tx| board.approve(tx, id)).unwrap_err();
+    assert!(why.contains("不是待审核"), "{why}");
+    w.board(move |board, tx| board.send_back(tx, id, " ".into())).unwrap();
+    let issue = w.issue(id).row.issue;
+    assert_eq!((issue.status, issue.assignee), (Status::InProgress, Some(Assignee::Agent(other))));
 }
 
 /// 会话连开始都开始不了：也算失败，不算在做。
