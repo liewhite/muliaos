@@ -111,7 +111,7 @@ function summary({ how, phase }: Trigger): string {
 function warning(t: Trigger): string | null {
   if (t.fault !== null) return t.how.kind === 'stream' ? '流式命令反复退出' : '前置检查出错'
   if (t.phase.kind === 'finished' && t.phase.missed !== null) return '过去了，没有触发'
-  return t.skipped > 0 ? `已连续跳过 ${t.skipped} 次` : null
+  return null
 }
 
 const checkOf = (how: How) => (how.kind === 'stream' ? null : how.check)
@@ -202,7 +202,6 @@ function KindStatus({ trigger: t }: { trigger: Trigger }) {
         <span>
           <Code className="text-xs">{t.how.cron}</Code>
           {t.phase.kind === 'on' && t.phase.next !== null && ` · 下次 ${time(t.phase.next)}`}
-          {t.skipped > 0 && <span className="text-warning"> · 已连续跳过 {t.skipped} 次：上次的会话还没做完</span>}
         </span>
       )
     case 'once':
@@ -214,6 +213,18 @@ function KindStatus({ trigger: t }: { trigger: Trigger }) {
           <span>{t.phase.kind === 'on' ? '一直在听' : '未在运行'} · stderr：<code className="font-mono text-xs">trigger-logs/{t.name}.stderr.log</code></span>
         </span>
       )
+  }
+}
+
+/** 被上次的会话挡着时这种方式怎么办。 */
+function heldMeans(how: How): string {
+  switch (how.kind) {
+    case 'schedule':
+      return '到点的会跳过'
+    case 'once':
+      return '等它做完再触发'
+    case 'stream':
+      return '事件攒着等它'
   }
 }
 
@@ -231,6 +242,7 @@ function Facts({ trigger: t }: { trigger: Trigger }) {
             </Link>
           </span>
         )}
+        {t.held && <span className="text-warning"> · 上次的会话还没做完，{heldMeans(t.how)}</span>}
       </div>
       {t.fault !== null && (
         <Alert title={t.how.kind === 'stream' ? '流式命令反复退出' : '前置检查出错，未触发'}>

@@ -71,7 +71,7 @@ fn shown(triggers: &Triggers, tx: &Transaction, trigger: &Trigger) -> Result<Val
         "how": trigger.how,
         "prompt": trigger.prompt,
         "last_fired": trigger.last_fired.map(time),
-        "skipped_since_last_fired": trigger.skipped,
+        "held_by_last_session": super::held(tx, trigger)?,
         "fault": trigger.fault.as_ref().map(|f| json!({ "since": time(f.at), "error": f.error })),
     });
     match &trigger.phase {

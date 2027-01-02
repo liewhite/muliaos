@@ -66,8 +66,6 @@ pub struct Trigger {
     pub phase: Phase,
     /// 有人改过几次
     revision: i64,
-    /// 上一次开的会话没做完，连续跳过了几次
-    pub skipped: i64,
     pub last_session: Option<SessionId>,
     /// Unix 毫秒
     pub last_fired: Option<i64>,
@@ -88,7 +86,6 @@ pub struct Past {
     pub how: How,
     /// 已经过去了的一次性触发器：什么时候结束的，没触发的话是为什么
     pub finished: Option<(i64, Option<String>)>,
-    pub skipped: i64,
     pub last_session: Option<SessionId>,
     pub last_fired: Option<i64>,
     pub baseline: Option<String>,
@@ -96,7 +93,7 @@ pub struct Past {
 }
 
 pub fn restore(tx: &Transaction, past: Past) -> Result<()> {
-    let Past { id, name, agent, prompt, how, finished, skipped, last_session, last_fired, baseline, fault } = past;
+    let Past { id, name, agent, prompt, how, finished, last_session, last_fired, baseline, fault } = past;
     let phase = finished.map_or(Phase::Off, |(at, missed)| Phase::Finished { at, missed });
     let (revision, stream, warned) = (0, stream::Progress::default(), None);
     let trigger = Trigger {
@@ -107,7 +104,6 @@ pub fn restore(tx: &Transaction, past: Past) -> Result<()> {
         how,
         phase,
         revision,
-        skipped,
         last_session,
         last_fired,
         baseline,
@@ -257,7 +253,6 @@ impl Triggers {
             phase: if enabled { self.armed(&how)? } else { Phase::Off },
             how,
             revision: 0,
-            skipped: 0,
             last_session: None,
             last_fired: None,
             baseline: None,
@@ -289,7 +284,6 @@ impl Triggers {
         }
         if on != was_on || rewired {
             trigger.phase = if on { self.armed(&trigger.how)? } else { Phase::Off };
-            trigger.skipped = 0;
             after = after.and(trigger.stream.end(tx, self.execution())?);
         }
         self.save(tx, &trigger)?;
@@ -407,7 +401,6 @@ impl Triggers {
         if (&trigger.baseline, trigger.last_session) != (&seen.baseline, seen.last_session) {
             return Ok((Fired::Missed("这期间它已经检查或触发过一次，这次不算".into()), After::default()));
         }
-        trigger.skipped = 0;
         let mut after = After::default();
         let fired = match verdict {
             Verdict::Quiet => Fired::Quiet("检查说没事"),
@@ -549,7 +542,11 @@ fn mail(trigger: &Trigger, text: String) -> Mail {
     Mail::other(Origin::Trigger, format!("触发器 {}", trigger.name), text)
 }
 
-/// 上一次开的会话还没做完，不能再开。
+/// 上一次开的会话还没做完：定时的到点跳过，一次性的等它，常驻流的事件攒着。每次现问会话，不另记。
+pub fn held(tx: &Transaction, trigger: &Trigger) -> Result<bool> {
+    Ok(blocked(tx, trigger)?.is_some())
+}
+
 fn blocked(tx: &Transaction, trigger: &Trigger) -> Result<Option<String>> {
     Ok(match way(tx, trigger)? {
         Way::Blocked | Way::Stuck => Some("上一次开的会话还没做完".into()),

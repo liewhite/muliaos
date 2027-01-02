@@ -34,13 +34,12 @@ pub fn triggers(
         config: String,
         enabled: bool,
         precheck: Option<String>,
-        skipped: i64,
         last_session: Option<String>,
         last_fired: Option<i64>,
         baseline: Option<String>,
         finished_at: Option<i64>,
     }
-    let query = "SELECT id, name, agent_id, prompt, config, enabled, precheck, skipped, last_session_id, last_fired_at,
+    let query = "SELECT id, name, agent_id, prompt, config, enabled, precheck, last_session_id, last_fired_at,
                         baseline, finished_at FROM trigger_def ORDER BY id";
     let all = rows(&old.db, query, |r| {
         Ok(Row {
@@ -51,11 +50,10 @@ pub fn triggers(
             config: r.get(4)?,
             enabled: r.get(5)?,
             precheck: r.get(6)?,
-            skipped: r.get(7)?,
-            last_session: r.get(8)?,
-            last_fired: r.get(9)?,
-            baseline: r.get(10)?,
-            finished_at: r.get(11)?,
+            last_session: r.get(7)?,
+            last_fired: r.get(8)?,
+            baseline: r.get(9)?,
+            finished_at: r.get(10)?,
         })
     })?;
     let now = crate::db::now();
@@ -92,7 +90,6 @@ pub fn triggers(
             prompt: row.prompt,
             how,
             finished,
-            skipped: row.skipped,
             last_session: row.last_session.map(|id| anyhow::Ok(uuid(&id)?.parse()?)).transpose()?,
             last_fired: row.last_fired,
             baseline: row.baseline,

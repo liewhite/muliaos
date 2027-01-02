@@ -122,7 +122,7 @@ impl Triggers {
         Ok(Next::Go)
     }
 
-    /// 到期的这次不做了：agent 归档了（`missed`），或上一次还没做完，记一次跳过。
+    /// 到期的这次不做了：agent 归档了（`missed`），或上一次还没做完。
     async fn pass(&self, id: TriggerId, revision: i64, due: i64, missed: Option<&'static str>) -> Result<()> {
         let me = self.clone();
         let pass = move |tx: &Transaction| {
@@ -131,13 +131,7 @@ impl Triggers {
                 return Ok(((), After::default()));
             };
             trigger.phase = me.advanced(&trigger.how, missed.map(Into::into))?;
-            let after = match missed {
-                Some(why) => me.missed(tx, &trigger, why)?,
-                None => {
-                    trigger.skipped += 1;
-                    After::default()
-                }
-            };
+            let after = missed.map(|why| me.missed(tx, &trigger, why)).transpose()?.unwrap_or_default();
             store::save(tx, &trigger)?;
             Ok(((), after))
         };

@@ -23,7 +23,7 @@ use muliao_server::board::{Actor, Assignee, Draft, IssueId, Patch, Priority, Sta
 use muliao_server::db::After;
 use muliao_server::notices::{Notice, Target};
 use muliao_server::sessions::{Mail, Origin, SessionId};
-use muliao_server::triggers::{Check, FireWhen, Fired, How, New, TriggerId};
+use muliao_server::triggers::{Check, FireWhen, Fired, How, New, Phase, TriggerId};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use reqwest::{Client as Http, Method, Response};
 use rusqlite::Transaction;
@@ -354,9 +354,15 @@ fn a_trigger_that_cannot_do_its_job_tells_the_user() {
         Ok(tx.execute("UPDATE trigger_def SET phase = ?1 WHERE name = '慢的'", [phase])?)
     };
     let triggers = w.server.platform.triggers.clone();
-    let skipped = || {
+    let held = || {
         let triggers = triggers.clone();
-        w.server.block(w.server.db.read(move |tx| Ok(triggers.get(tx, slow)?.skipped))).unwrap()
+        w.server.block(w.server.db.read(move |tx| muliao_server::triggers::held(tx, &triggers.get(tx, slow)?))).unwrap()
+    };
+    // 照看它的任务把到期时刻推到将来，就是这一次跳过了
+    let ahead = || {
+        let triggers = triggers.clone();
+        let phase = w.server.block(w.server.db.read(move |tx| Ok(triggers.get(tx, slow)?.phase))).unwrap();
+        matches!(phase, Phase::On { next: Some(next) } if next > muliao_server::db::now())
     };
     // 改过就换一个任务照看，不然它还睡着
     let nudge = || {
@@ -365,19 +371,22 @@ fn a_trigger_that_cannot_do_its_job_tells_the_user() {
         let touch = move |tx: &Transaction| triggers.update(tx, slow, Default::default());
         w.server.block(w.server.db.write_after(touch)).unwrap();
     };
-    nudge();
-    until("it is skipped", || skipped() == 1);
+    assert!(held(), "it is held up while its session works");
+    let skip = || {
+        nudge();
+        until("it is skipped", ahead);
+    };
+    skip();
     assert_eq!(w.notices().len(), 2, "it is just busy");
     let age = |tx: &Transaction| Ok(tx.execute("UPDATE session SET active_at = 0", [])?);
     w.server.block(w.server.db.write(age)).unwrap();
-    for n in [2, 3] {
-        nudge();
-        until("it is skipped again", || skipped() == n);
-    }
+    skip();
+    skip();
     let notices = w.notices();
     assert_eq!(notices.len(), 3, "only once");
     assert!(notices[2].title.contains("「慢的」被挡住了") && notices[2].target == Target::Session(session));
     w.stop(session);
+    until("it is no longer held up", || !held());
 
     // 东西没了，指向它的通知也没了
     w.rest(w.prompt(admin, "删掉它"));

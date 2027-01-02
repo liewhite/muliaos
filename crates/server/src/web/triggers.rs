@@ -19,9 +19,8 @@ pub struct Trigger {
     pub prompt: String,
     pub how: How,
     pub phase: Phase,
-    /// 上一次开的会话没做完，连续跳过了几次
-    #[ts(type = "number")]
-    pub skipped: i64,
+    /// 上一次开的会话还没做完：定时的到点跳过，一次性的等它，常驻流的事件攒着
+    pub held: bool,
     pub last_session: Option<String>,
     /// Unix 毫秒
     #[ts(type = "number | null")]
@@ -75,19 +74,21 @@ async fn list(State(web): State<Web>) -> Result<Json<Vec<Trigger>>, ApiError> {
     let triggers = web.0.triggers.clone();
     let list = move |tx: &Transaction| {
         let names = agents::names(tx)?;
-        let line = |t: triggers::Trigger| Trigger {
-            id: t.id.to_string(),
-            name: t.name,
-            agent: view::who(t.agent, names.get(&t.agent).cloned().unwrap_or_default()),
-            prompt: t.prompt,
-            how: t.how,
-            phase: t.phase,
-            skipped: t.skipped,
-            last_session: t.last_session.map(|id| id.to_string()),
-            last_fired: t.last_fired,
-            fault: t.fault,
+        let line = |t: triggers::Trigger| -> anyhow::Result<Trigger> {
+            Ok(Trigger {
+                held: triggers::held(tx, &t)?,
+                id: t.id.to_string(),
+                name: t.name,
+                agent: view::who(t.agent, names.get(&t.agent).cloned().unwrap_or_default()),
+                prompt: t.prompt,
+                how: t.how,
+                phase: t.phase,
+                last_session: t.last_session.map(|id| id.to_string()),
+                last_fired: t.last_fired,
+                fault: t.fault,
+            })
         };
-        Ok(triggers.all(tx)?.into_iter().map(line).collect())
+        triggers.all(tx)?.into_iter().map(line).collect()
     };
     Ok(Json(web.0.db.read(list).await?))
 }

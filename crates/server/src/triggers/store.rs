@@ -9,19 +9,21 @@ use crate::agents::AgentId;
 use crate::db::json;
 use crate::refuse;
 
-pub const SCHEMA: crate::db::Schema =
-    crate::db::Schema { domain: "triggers", steps: &[include_str!("schema.sql"), include_str!("warned.sql")] };
+pub const SCHEMA: crate::db::Schema = crate::db::Schema {
+    domain: "triggers",
+    steps: &[include_str!("schema.sql"), include_str!("warned.sql"), include_str!("held.sql")],
+};
 
 const COLUMNS: &str =
-    "id, name, agent, prompt, how, phase, revision, skipped, last_session, last_fired, baseline, fault, stream, warned";
+    "id, name, agent, prompt, how, phase, revision, last_session, last_fired, baseline, fault, stream, warned";
 
 fn trigger(r: &Row) -> rusqlite::Result<Result<Trigger>> {
     let text = |i| r.get::<_, String>(i);
     let maybe = |i| r.get::<_, Option<String>>(i);
     let (id, name, agent, prompt) = (text(0)?, text(1)?, text(2)?, text(3)?);
-    let (how, phase, revision, skipped) = (text(4)?, text(5)?, r.get(6)?, r.get(7)?);
-    let (last_session, last_fired, baseline) = (maybe(8)?, r.get(9)?, maybe(10)?);
-    let (fault, stream, warned) = (maybe(11)?, text(12)?, maybe(13)?);
+    let (how, phase, revision) = (text(4)?, text(5)?, r.get(6)?);
+    let (last_session, last_fired, baseline) = (maybe(7)?, r.get(8)?, maybe(9)?);
+    let (fault, stream, warned) = (maybe(10)?, text(11)?, maybe(12)?);
     Ok((|| {
         Ok(Trigger {
             id: id.parse()?,
@@ -31,7 +33,6 @@ fn trigger(r: &Row) -> rusqlite::Result<Result<Trigger>> {
             how: json(&how)?,
             phase: json(&phase)?,
             revision,
-            skipped,
             last_session: last_session.map(|id| id.parse()).transpose()?,
             last_fired,
             baseline,
@@ -70,12 +71,11 @@ pub fn save(tx: &Transaction, t: &Trigger) -> Result<()> {
         Ok(serde_json::to_string(value)?)
     }
     tx.execute(
-        "INSERT INTO trigger_def (id, name, key, agent, prompt, how, phase, revision, skipped, last_session, last_fired,
+        "INSERT INTO trigger_def (id, name, key, agent, prompt, how, phase, revision, last_session, last_fired,
            baseline, fault, stream, warned)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT (id) DO UPDATE SET name = ?2, key = ?3, agent = ?4, prompt = ?5, how = ?6, phase = ?7, revision = ?8,
-           skipped = ?9, last_session = ?10, last_fired = ?11, baseline = ?12, fault = ?13, stream = ?14,
-           warned = ?15",
+           last_session = ?9, last_fired = ?10, baseline = ?11, fault = ?12, stream = ?13, warned = ?14",
         rusqlite::params![
             t.id.to_string(),
             t.name,
@@ -85,7 +85,6 @@ pub fn save(tx: &Transaction, t: &Trigger) -> Result<()> {
             text(&t.how)?,
             text(&t.phase)?,
             t.revision,
-            t.skipped,
             t.last_session.map(|s| s.to_string()),
             t.last_fired,
             t.baseline,
