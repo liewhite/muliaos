@@ -124,6 +124,7 @@ if [ -n "${BACKUP_BUCKET:-}" ]; then
   # 从这时起，很久没有验证成功就会通知用户
   $SSH "$k exec deploy/muliao -- muliao-server backup mark /etc/muliao/config.toml"
 fi
-# 只留现在的和换下来的那个，好退回去（ctr 按名字排，不按时间，所以点名留）
-$SSH "sudo k3s ctr -n k8s.io images ls -q name~=library/muliao-server | grep -vxF -e docker.io/library/$image -e '${old:-none}' | xargs -r sudo k3s ctr -n k8s.io images rm" >/dev/null || true
+# 只留现在的和换下来的那个，好退回去（ctr 按名字排，不按时间，所以点名留）；
+# 同一个版本再部署一次时换下来的就是它自己，不知道上一个是哪个，不删
+[ "$old" = "docker.io/library/$image" ] || $SSH "sudo k3s ctr -n k8s.io images ls -q name~=library/muliao-server | grep -vxF -e docker.io/library/$image -e '${old:-none}' | xargs -r sudo k3s ctr -n k8s.io images rm" >/dev/null || true
 echo "deployed $image to https://$HOST"
