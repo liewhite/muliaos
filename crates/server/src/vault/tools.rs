@@ -299,11 +299,12 @@ fn deliver(context: &Context, request: &ssh::Request, certificate: &str) -> Resu
     let name: String = request.nonce[..8].iter().map(|b| format!("{b:02x}")).collect();
     let (logins, minutes) = (request.logins.join("、"), request.minutes);
     let told = format!("证书已签好，可登 {logins}，{minutes} 分钟内有效。");
+    // 变量后紧跟全角标点要写 ${key}：UTF-8 环境下 bash 把标点的字节算进变量名
     let command = format!(
         "set -e; umask 077; dir=\"$HOME/.cache/muliao/ssh\"; mkdir -p \"$dir\"\n\
          find \"$dir\" -type f -mmin +{LONGEST} -delete\n\
          key=\"$dir/{name}\"; printf '%s\\n' \"$MULIAO_SSH_KEY\" > \"$key\"; printf '%s\\n' {} > \"$key-cert.pub\"\n\
-         printf '%s\\n' {} \"钥匙：$key（证书在旁边的 -cert.pub，ssh 自动带上）\" \"用法：ssh -i $key -l <账户> <主机>\"",
+         printf '%s\\n' {} \"钥匙：${{key}}（证书在旁边的 -cert.pub，ssh 自动带上）\" \"用法：ssh -i ${{key}} -l <账户> <主机>\"",
         quote(certificate),
         quote(&told),
     );
