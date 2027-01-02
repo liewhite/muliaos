@@ -402,7 +402,10 @@ fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
     assert!(out[..5].iter().all(|(_, e)| !e), "{out:?}");
     let ran = &out[5].0;
     assert!(
-        ran.starts_with(&format!("exit_code: 0\n数据\n同伴可执行\n{}\n<a b>\n<it's $HOME>\nHUNTER-ONLY_SCRIPTS\n", work.display())),
+        ran.starts_with(&format!(
+            "exit_code: 0\n数据\n同伴可执行\n{}\n<a b>\n<it's $HOME>\nHUNTER-ONLY_SCRIPTS\n",
+            work.display()
+        )),
         "{ran}"
     );
     assert!(out[6].1 && out[6].0.contains("shebang") && out[7].1);

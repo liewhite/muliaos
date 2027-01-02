@@ -218,7 +218,9 @@ pub fn line(tx: &Transaction, id: SessionId) -> Result<Line> {
 
 fn lines(tx: &Transaction, which: &str, params: impl rusqlite::Params) -> Result<Vec<Line>> {
     let mut stmt = tx.prepare(&format!("{LINES} {which}"))?;
-    let rows = stmt.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?))
+    })?;
     rows.map(|row| {
         let (id, first, at, from, model) = row?;
         let id = id.parse()?;
@@ -555,11 +557,21 @@ mod tests {
                 create(tx, queued, agent, None)?;
                 // 还在排队、没进时间线的
                 let mail = serde_json::to_string(&Mail::other("agent x", "queued"))?;
-                tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (queued.to_string(), mail))?;
-                let mails = [(mine, Mail::user("hi")), (theirs, Mail::other("触发器 daily", "go")), (theirs, Mail::user("later"))];
+                tx.execute(
+                    "INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)",
+                    (queued.to_string(), mail),
+                )?;
+                let mails = [
+                    (mine, Mail::user("hi")),
+                    (theirs, Mail::other("触发器 daily", "go")),
+                    (theirs, Mail::user("later")),
+                ];
                 for (id, mail) in mails {
                     let row = (id.to_string(), serde_json::to_string(&Body::Mail(mail))?);
-                    tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
+                    tx.execute(
+                        "INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)",
+                        row,
+                    )?;
                 }
                 Ok([line(tx, mine)?, line(tx, theirs)?, line(tx, empty)?, line(tx, queued)?])
             })

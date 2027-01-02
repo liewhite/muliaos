@@ -42,6 +42,36 @@ fn turns(request: &Value) -> usize {
 }
 
 #[test]
+fn a_skill_script_can_run_in_the_background() {
+    let script = "#!/bin/sh\n\"$SKILL_DIR/helper.sh\" \"$1\"; until [ -e go ]; do sleep 0.05; done; echo done\n";
+    let w = World::new(move |n, _| match n {
+        0 => Answer::Call(vec![
+            ("resource_write", json!({ "resource": "skill/tool", "content": "---\ndescription: 时\n---\n" })),
+            ("resource_write", json!({ "resource": "skill/tool/run.sh", "content": script })),
+            (
+                "resource_write",
+                json!({ "resource": "skill/tool/helper.sh", "content": "#!/bin/sh\necho \"helper $1\"\n" }),
+            ),
+            ("skill_run", json!({ "skill": "tool", "script": "run.sh" })),
+            ("skill_run", json!({ "skill": "tool", "script": "run.sh", "background": true, "timeout": 5 })),
+            ("skill_run", json!({ "skill": "tool", "script": "run.sh", "args": ["a b"], "background": true })),
+        ]),
+        _ => Answer::Say("好"),
+    });
+    let id = w.open("跑");
+    until("it is running", || w.model.requests().len() == 2);
+    fs::write(w.file("go"), "").unwrap();
+    let done = w.rest(id);
+    let out = outputs(&done);
+    assert!(out[3].is_error && out[3].text.contains("timeout"), "{out:?}");
+    assert!(out[4].is_error && out[4].text.contains("后台"), "{out:?}");
+    assert!(!out[5].is_error, "{out:?}");
+    let report = mails(&done).into_iter().find(|m| m.contains("exit_code")).expect("it reports back");
+    assert!(report.contains("exit_code: 0") && report.contains("helper a b") && report.contains("done"), "{report}");
+    assert!(report.contains("skill tool 的 run.sh"), "{report}");
+}
+
+#[test]
 fn a_background_command_reports_back_across_a_restart() {
     let command = "echo begun; until [ -e go ]; do sleep 0.05; done; echo oops >&2; exit 4";
     let w = World::new(move |n, _| match n {

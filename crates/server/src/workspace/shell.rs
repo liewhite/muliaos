@@ -1,4 +1,4 @@
-//! `run_shell`。
+//! `run_shell`，以及它和 `skill_run` 共用的前台/后台执行方式。
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::agents::Workspace;
 use crate::execution::SecretRef;
-use crate::tools::{Action, Background, Order, Plan, Tool, rejected};
+use crate::tools::{Action, Background, Order, Plan, Problem, Tool, rejected};
 use crate::vault::{Deed, Obtained, Purpose, Vault};
 
 /// 结果里最多带多少字节的输出。
@@ -32,6 +32,27 @@ struct Args {
     secrets: Vec<String>,
 }
 
+/// 命令怎么跑：前台等到结束（有时限），或后台跑、结束时回信。
+pub enum Mode {
+    Wait(NonZeroU64),
+    Background { heartbeat_seconds: Option<f64> },
+}
+
+impl Mode {
+    /// 从工具参数里的 background、timeout、heartbeat_seconds 得出；组合不对就拒绝。
+    pub fn of(background: bool, timeout: Option<NonZeroU64>, heartbeat_seconds: Option<f64>) -> Result<Mode, Problem> {
+        match (background, timeout, heartbeat_seconds) {
+            (false, _, Some(_)) => Err(rejected("heartbeat_seconds 只用于后台运行")),
+            (false, None, None) => {
+                Err(rejected("前台运行必须给 timeout（秒，按命令预计要多久估）；要长时间跑就用 background=true"))
+            }
+            (false, Some(timeout), None) => Ok(Mode::Wait(timeout)),
+            (true, Some(_), _) => Err(rejected("后台运行不给 timeout：它没有时限，用 job_kill 结束")),
+            (true, None, heartbeat_seconds) => Ok(Mode::Background { heartbeat_seconds }),
+        }
+    }
+}
+
 pub fn run_shell(vault: Vault) -> Tool {
     Tool::new(
         "run_shell",
@@ -48,31 +69,13 @@ pub fn run_shell(vault: Vault) -> Tool {
                 if command.trim().is_empty() {
                     return Err(rejected("command 不能为空"));
                 }
-                if heartbeat_seconds.is_some() && !background {
-                    return Err(rejected("heartbeat_seconds 只用于后台运行"));
-                }
-                match (background, timeout) {
-                    (false, None) => {
-                        return Err(rejected(
-                            "前台运行必须给 timeout（秒，按命令预计要多久估）；要长时间跑就用 background=true",
-                        ));
-                    }
-                    (true, Some(_)) => return Err(rejected("后台运行不给 timeout：它没有时限，用 job_kill 结束")),
-                    (false, Some(_)) | (true, None) => {}
-                }
+                let mode = Mode::of(background, timeout, heartbeat_seconds)?;
                 let deed = Deed { title: "执行命令".into(), what: command.clone(), approval: false };
                 let secrets = match vault.obtain(&context, secrets, Purpose::Command, deed).await? {
                     Obtained::Ready { secrets, .. } => secrets,
                     Obtained::Ask(plan) => return Ok(plan),
                 };
-                Ok(match timeout {
-                    Some(timeout) => plan(&context.workspace, command, timeout, secrets),
-                    None => {
-                        let shell = shell(command.clone(), None);
-                        let request = context.workspace.request(shell, secrets);
-                        Plan::Background(Background { request, label: command, heartbeat_seconds })
-                    }
-                })
+                Ok(run(&context.workspace, command.clone(), command, mode, secrets))
             }
         },
     )
@@ -81,6 +84,23 @@ pub fn run_shell(vault: Vault) -> Tool {
 /// 在工作目录里执行，最多等 `timeout` 秒。
 pub fn plan(workspace: &Workspace, command: String, timeout: NonZeroU64, secrets: BTreeMap<String, SecretRef>) -> Plan {
     Plan::Act(Action::Shell(workspace.request(shell(command, Some(timeout)), secrets)))
+}
+
+/// 在工作目录里按 `mode` 执行；`label` 是后台任务在列表和结束消息里显示的名字。
+pub fn run(
+    workspace: &Workspace,
+    command: String,
+    label: String,
+    mode: Mode,
+    secrets: BTreeMap<String, SecretRef>,
+) -> Plan {
+    match mode {
+        Mode::Wait(timeout) => plan(workspace, command, timeout, secrets),
+        Mode::Background { heartbeat_seconds } => {
+            let request = workspace.request(shell(command, None), secrets);
+            Plan::Background(Background { request, label, heartbeat_seconds })
+        }
+    }
 }
 
 fn shell(command: String, timeout: Option<NonZeroU64>) -> Shell {

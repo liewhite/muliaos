@@ -188,19 +188,26 @@ struct RunArgs {
     /// 作为同名环境变量注入的 secret，可以用只给脚本的（usage = scripts）
     #[serde(default)]
     secrets: Vec<String>,
-    /// 最多等多少秒，到时结束整组进程
-    timeout: NonZeroU64,
+    /// 前台运行必须给：最多等多少秒，到时结束整组进程
+    timeout: Option<NonZeroU64>,
+    /// true：后台运行，立即返回任务号；结束时结果作为消息回到这个会话（同 run_shell 的 background）
+    #[serde(default)]
+    background: bool,
+    /// 仅后台：每隔多少秒给你投一条检查（跑了多久、最近的输出）
+    heartbeat_seconds: Option<f64>,
 }
 
 fn skill_run(db: Db, vault: Vault) -> Tool {
     Tool::new(
         "skill_run",
-        "运行 skill 里的脚本，在你的工作目录里执行，返回和 run_shell 一样。整个 skill 会先放到那台机器上的一个目录，\
-         环境变量 SKILL_DIR 是它；那是一份拷贝，改 skill 用 resource_edit。",
+        "运行 skill 里的脚本，在你的工作目录里执行，没有标准输入；前台（timeout）、后台（background）和返回都同 run_shell。\
+         整个 skill 会先放到那台机器上的一个目录，环境变量 SKILL_DIR 是它，里面带 shebang 的文件都可执行；\
+         那是一份拷贝，改 skill 用 resource_edit。",
         Order::InTurn,
-        move |RunArgs { skill, script, args, secrets, timeout }, context| {
+        move |RunArgs { skill, script, args, secrets, timeout, background, heartbeat_seconds }, context| {
             let (db, vault) = (db.clone(), vault.clone());
             async move {
+                let mode = workspace::shell::Mode::of(background, timeout, heartbeat_seconds)?;
                 let (agent, name) = (context.agent, skill.clone());
                 let open =
                     move |tx: &rusqlite::Transaction| super::open_skill(tx, &agents::permissions(tx, agent)?, &name);
@@ -258,11 +265,12 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 let copy = WriteFiles { files: files.into_iter().map(file).collect() };
                 context.repeat(copy).await.map_err(|e| e.during("把 skill 放到工作目录那台机器上时出错"))?;
                 let args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
+                let label = format!("skill {skill} 的 {script}{args}");
                 let command = format!(
                     "export SKILL_DIR=\"$HOME/{dir}\"; script=\"$SKILL_DIR\"/{}; chmod +x{runnable} && exec \"$script\"{args}",
                     quote(&script)
                 );
-                Ok(workspace::shell::plan(&context.workspace, command, timeout, secrets))
+                Ok(workspace::shell::run(&context.workspace, command, label, mode, secrets))
             }
         },
     )
