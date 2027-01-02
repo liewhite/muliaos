@@ -434,6 +434,16 @@ impl Vault {
         mac.finalize().into_bytes().into()
     }
 
+    /// 别的领域自己存的保密数据（如 MCP 登录得到的令牌），用主密钥加密。它们不是 secret：不列出、不给 agent。
+    pub fn seal(&self, plain: &[u8]) -> String {
+        self.key.encrypt(plain)
+    }
+
+    /// [`Self::seal`] 的反面；解不开是 `None`。
+    pub fn unseal(&self, sealed: &str) -> Option<Vec<u8>> {
+        self.key.decrypt(sealed).ok()
+    }
+
     fn decrypt(&self, name: &str, sealed: &str) -> Result<String> {
         match self.key.decrypt(sealed).ok().and_then(|value| String::from_utf8(value).ok()) {
             Some(value) => Ok(value),

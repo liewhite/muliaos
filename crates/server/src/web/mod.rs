@@ -186,6 +186,7 @@ impl Web {
             .merge(library::raw_routes())
             .route_layer(middleware::from_fn_with_state(self.clone(), login::require))
             .layer(middleware::from_fn(login::same_origin))
+            .merge(mcp::back_routes().route_layer(middleware::from_fn_with_state(self.clone(), login::require)))
             .merge(sites::raw_routes());
         let pages = Router::new().nest("/api", api);
         let pages = match &self.0.dir {

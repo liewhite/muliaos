@@ -2,7 +2,7 @@ import { type FormEvent, useState } from 'react'
 import * as api from './api/client'
 import type { Agent, McpEdit, McpFound, McpServer, McpTransport } from './api/types'
 import { useFetched } from './feed'
-import { Pencil, PlugZap, Trash2 } from 'lucide-react'
+import { LogIn, LogOut, Pencil, PlugZap, Trash2 } from 'lucide-react'
 import { Alert, buttonCls, Card, CenteredSpinner, Chip, CollapsibleCard, EmptyHint, Field, Segmented, Select, Spinner, Switch, useAction } from './ui'
 
 const PLATFORM = ''
@@ -34,10 +34,15 @@ export function McpServers({ agents, changes }: { agents: Agent[]; changes: numb
 }
 
 function ServerCard({ server, agents }: { server: McpServer; agents: Agent[] }) {
-  const { name, owner, enabled, transport } = server
+  const { name, owner, enabled, transport, logged_in } = server
   const { busy, error, run } = useAction()
   const [trying, setTrying] = useState(false)
   const [editing, setEditing] = useState(false)
+  // 跳到对方的授权页，同意后回到这一页
+  const login = () => void run(async () => window.location.assign((await api.loginMcp(name)).url))
+  const logout = () => {
+    if (confirm(`退出「${name}」的登录？用它的 agent 都会连不上，直到再登录。`)) void run(() => api.actOnMcp(name, { kind: 'logout' }))
+  }
   const remove = () => {
     if (confirm(`删除 MCP server「${name}」？不能恢复。`)) void run(() => api.actOnMcp(name, { kind: 'delete' }))
   }
@@ -57,6 +62,7 @@ function ServerCard({ server, agents }: { server: McpServer; agents: Agent[] }) 
           <Chip look="secondary">{KIND[transport.kind]}</Chip>
           {owner === null ? <Chip look="secondary">平台</Chip> : <Chip tone="accent">{owner.name}</Chip>}
           {!enabled && <Chip tone="warning">停用</Chip>}
+          {logged_in && <Chip tone="accent">已登录</Chip>}
         </div>
         {error !== null && <Alert>{error}</Alert>}
         {editing && (
@@ -72,6 +78,18 @@ function ServerCard({ server, agents }: { server: McpServer; agents: Agent[] }) 
           <PlugZap className="size-4" aria-hidden />
           试连
         </button>
+        {transport.kind === 'http' && (
+          <button type="button" disabled={busy} onClick={login} className={buttonCls('ghost', 'sm')}>
+            <LogIn className="size-4" aria-hidden />
+            {logged_in ? '重新登录' : '登录'}
+          </button>
+        )}
+        {logged_in && (
+          <button type="button" disabled={busy} onClick={logout} className={buttonCls('ghost', 'sm')}>
+            <LogOut className="size-4" aria-hidden />
+            退出登录
+          </button>
+        )}
         <button type="button" onClick={() => setEditing(!editing)} className={buttonCls('ghost', 'sm')}>
           <Pencil className="size-4" aria-hidden />
           {editing ? '取消' : '编辑'}

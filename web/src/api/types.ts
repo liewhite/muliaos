@@ -465,13 +465,17 @@ export type McpServer = { name: string,
 /**
  * 没有就是平台的，按规则给谁用
  */
-owner: Who | null, enabled: boolean, transport: McpTransport, };
+owner: Who | null, enabled: boolean, transport: McpTransport, 
+/**
+ * 有没有 OAuth 登录过，所有 agent 共用这份登录
+ */
+logged_in: boolean, };
 export type NewMcpServer = { name: string, 
 /**
  * agent 编号；null 是平台的
  */
 owner: string | null, enabled: boolean, transport: McpTransport, };
-export type McpAction = { "kind": "edit" } & McpEdit | { "kind": "delete" };
+export type McpAction = { "kind": "edit" } & McpEdit | { "kind": "delete" } | { "kind": "logout" };
 export type McpEdit = { 
 /**
  * agent 编号；空的是平台的
@@ -489,6 +493,7 @@ export type McpFound = { tools: Array<McpToolLine>,
  */
 problems: Array<string>, };
 export type McpToolLine = { name: string, description: string, };
+export type McpLogin = { url: string, };
 export type Access = { usable: Array<Usable>, 
 /**
  * 有规则禁止的

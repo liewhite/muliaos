@@ -615,6 +615,7 @@ mod tests {
             McpTry,
             McpFound,
             McpToolLine,
+            McpLogin,
             Access,
             Usable,
             Denied,

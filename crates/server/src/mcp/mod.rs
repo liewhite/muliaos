@@ -4,6 +4,7 @@
 //! 所以断线、服务端重启都和命令一样。连着的留着接着用，各 agent 各用各的。
 
 mod http;
+pub mod login;
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -28,7 +29,8 @@ use crate::refused::{self, Refused};
 use crate::tools::{self, Once, Order, Plan, Problem, Tool, rejected};
 use crate::vault::{Purpose, Vault};
 
-pub const SCHEMA: crate::db::Schema = crate::db::Schema { domain: "mcp", steps: &[include_str!("schema.sql")] };
+pub const SCHEMA: crate::db::Schema =
+    crate::db::Schema { domain: "mcp", steps: &[include_str!("schema.sql"), include_str!("2-login.sql")] };
 
 /// 一次运行开始时最多等多久：再慢的就先不带上。
 const START: Duration = Duration::from_secs(15);
@@ -57,6 +59,16 @@ pub enum Transport {
     Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String> },
     /// Streamable HTTP
     Http { url: String, headers: BTreeMap<String, String> },
+}
+
+impl Transport {
+    /// HTTP 的地址。
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Http { url, .. } => Some(url),
+            Self::Stdio { .. } => None,
+        }
+    }
 }
 
 impl Transport {
@@ -129,10 +141,15 @@ pub fn create(tx: &Transaction, server: &Server) -> Result<()> {
     update(tx, server)
 }
 
-/// 换掉同名的那个。
+/// 换掉同名的那个。地址变了，之前的登录就不算数了。
 pub fn update(tx: &Transaction, server: &Server) -> Result<()> {
     let Server { name, owner, enabled, transport } = server;
     transport.check()?;
+    let before: String = tx.query_row("SELECT transport FROM mcp_server WHERE name = ?1", [name], |r| r.get(0))?;
+    let before = serde_json::from_str::<Transport>(&before).ok();
+    if before.as_ref().and_then(Transport::url) != transport.url() {
+        login::forget(tx, name)?;
+    }
     if let Some(owner) = owner {
         agents::get(tx, *owner)?;
     }
@@ -144,6 +161,7 @@ pub fn update(tx: &Transaction, server: &Server) -> Result<()> {
 }
 
 pub fn remove(tx: &Transaction, name: &str) -> Result<()> {
+    login::forget(tx, name)?;
     tx.execute("DELETE FROM mcp_server WHERE name = ?1", [name])?;
     Ok(())
 }
@@ -197,9 +215,11 @@ pub struct Offers {
 /// 连上一个 server 要的：核对过权限，secret 还没解开。
 struct Route {
     agent: AgentId,
+    server: String,
     workspace: Workspace,
     transport: Transport,
     secrets: BTreeMap<String, SecretRef>,
+    logged_in: bool,
 }
 
 #[derive(Clone)]
@@ -208,12 +228,13 @@ pub struct Mcp {
     vault: Vault,
     /// 服务端直接连着的
     pool: Pool,
+    pub logins: login::Logins,
 }
 
 impl Mcp {
     /// 要在 tokio 里调用。
     pub fn new(db: Db, vault: Vault) -> Self {
-        Self { db, vault, pool: Pool::new() }
+        Self { logins: login::Logins::new(db.clone(), vault.clone()), db, vault, pool: Pool::new() }
     }
 
     /// 这个 agent 现在能用的。连不上的只说原因，不耽误运行。
@@ -250,13 +271,19 @@ impl Mcp {
 
     /// 以这个 agent 的身份连上，看它有哪些工具。没连上是拒绝。
     pub async fn look(&self, agent: AgentId, name: &str, execution: &Execution) -> Result<Result<Offers, Refused>> {
-        let Route { workspace, transport, secrets, agent } = match refused::sort(self.route(agent, name).await)? {
+        let route = match refused::sort(self.route(agent, name).await)? {
             Ok(route) => route,
             Err(refused) => return Ok(Err(refused)),
         };
+        let Route { workspace, transport, secrets, agent, server, logged_in } = route;
         let listed = match transport {
             Transport::Http { url, headers } => match self.reveal(secrets).await {
-                Ok(secrets) => http::list(&self.pool, agent, &url, &headers, &secrets).await.map_err(|f| f.message),
+                Ok(secrets) => {
+                    let login = logged_in.then_some(&self.logins);
+                    let target =
+                        http::Target { agent, server: &server, url: &url, headers: &headers, secrets: &secrets, login };
+                    http::list(&self.pool, &target).await.map_err(|f| f.message)
+                }
                 Err(why) => Err(why),
             },
             Transport::Stdio { .. } if !execution.is_online(workspace.client) => {
@@ -284,7 +311,8 @@ impl Mcp {
             let Agent { config, .. } = agents::get(tx, agent)?;
             let Server { transport, .. } = get(tx, &name)?;
             let secrets = vault.issue_in(tx, agent, transport.secrets()?, Purpose::Mcp)?;
-            Ok(Route { agent, workspace: config.workspace, transport, secrets })
+            let logged_in = login::is_logged_in(tx, &name)?;
+            Ok(Route { agent, server: name, workspace: config.workspace, transport, secrets, logged_in })
         };
         self.db.read(route).await
     }
@@ -320,7 +348,7 @@ impl Mcp {
         if !self.db.read(allowed).await? {
             return Err(rejected(format!("MCP server {server} 已经停用，或者你不能再用它")));
         }
-        let Route { workspace, transport, secrets, .. } = self.route(agent, &server).await?;
+        let Route { workspace, transport, secrets, logged_in, .. } = self.route(agent, &server).await?;
         Ok(Plan::Act(match transport {
             Transport::Stdio { command, args, env } => {
                 let process = McpProcess { user: agent.to_string(), command, args, env };
@@ -329,9 +357,12 @@ impl Mcp {
             }
             Transport::Http { url, headers } => {
                 let secrets = self.reveal(secrets).await.map_err(rejected)?;
-                let pool = self.pool.clone();
+                let (pool, logins) = (self.pool.clone(), self.logins.clone());
                 tools::Action::Once(Once::new(async move {
-                    match http::call(&pool, agent, &url, &headers, &secrets, tool, arguments, CALL).await {
+                    let login = logged_in.then_some(&logins);
+                    let target =
+                        http::Target { agent, server: &server, url: &url, headers: &headers, secrets: &secrets, login };
+                    match http::call(&pool, &target, tool, arguments, CALL).await {
                         Ok(said) => Settled::Done(said),
                         Err(failure) => Settled::Failed(failure),
                     }

@@ -21,6 +21,7 @@ import type {
   Issues,
   McpAction,
   McpFound,
+  McpLogin,
   McpServer,
   McpTry,
   Models,
@@ -140,6 +141,7 @@ export const mcpServers = () => json<McpServer[]>(ask('GET', 'mcp'))
 export const createMcp = (body: NewMcpServer) => ask('POST', 'mcp', body)
 export const actOnMcp = (name: string, action: McpAction) => ask('POST', `mcp/${name}`, action)
 export const tryMcp = (name: string, body: McpTry) => json<McpFound>(ask('POST', `mcp/${name}/try`, body))
+export const loginMcp = (name: string) => json<McpLogin>(ask('POST', `mcp/${name}/login`))
 export const voice = () => json<Voice>(ask('GET', 'transcribe'))
 export const transcribe = (audio: Blob) => json<Speech>(ask('POST', 'transcribe', audio))
 export const events = (session: string | null) =>

@@ -237,8 +237,9 @@ muliao-server session add config.toml <agent> <要它做的事>             # �
 - 工具名 `mcp__<server>__<工具>`；模型服务商收不下的名字不加载并说明。
 - 参数、环境变量、地址、请求头的值里用 `${vault:名字}` 引用 secret，用途 `scripts` 和 `shell` 的都可以。库里只有名字；答复、报错、标准错误都打码。
 - 配置只有用户能在网页上改，所以 HTTP 地址不限公网：要连内网的 server 是正常用法。重定向不跟，免得请求头里的密钥被带走。
+- **OAuth 登录**（`mcp/login.rs`）只给 HTTP 的：用户在 MCP 页面点「登录」，服务端按 MCP 授权规范（由 rmcp 做：发现授权服务器、注册客户端、PKCE、resource 参数）给出授权页，回调 `/api/mcp/login/back` 回到用户打开平台用的地址（浏览器的 `Origin`），凭据存在 `mcp_login`。一个 server 一份，能用它的 agent 共用；用主密钥加密，不是 secret，agent 拿不到。连接时带上，到期由 rmcp 自动续，同时只续一个；对方不认就删掉，报错说要重新登录。回调是别的网站发起的跳转，不过同源检查，靠登录 cookie 和只发给这次登录的 `state` 认人；走到一半的登录只在内存里，15 分钟有效。改了地址、删了 server，登录一起删。stdio 的（如 mcp-remote）自己管登录。
 
-还没做：OAuth 登录；旧的 SSE 传输；agent 自己建 MCP server。
+还没做：旧的 SSE 传输；agent 自己建 MCP server。
 
 ## 看板
 
