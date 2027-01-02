@@ -8,12 +8,15 @@ use muliao_server::roster::NewAgent;
 use muliao_server::sessions::Mail;
 use muliao_server::vault::{self, Secret, Vault};
 use muliao_server::web::Web;
-use muliao_server::{Config, DataLock, Platform, agents, db::Db, import};
+use muliao_server::{Config, DataLock, Platform, agents, backups, db::Db, import};
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: muliao-server serve <config.toml>
        muliao-server key                                      print a new vault.key
        muliao-server backup <config.toml>                     copies the database next to itself, keeps the last 2
+       muliao-server backup mark <config.toml>                before restoring an off-site copy: what it must contain
+       muliao-server backup verify <config.toml> <copy.db>    checks a restored copy, so nobody is told backups are broken
+       muliao-server backup off <config.toml>                 backups were turned off on purpose, stop saying so
        muliao-server client add <config.toml> <name>
        muliao-server agent add <config.toml> <agent.toml>
        muliao-server session add <config.toml> <agent> <text>   the agent starts on it when the server next starts
@@ -44,6 +47,10 @@ async fn main() -> Result<()> {
             println!("{}", db.backup(&config.data_dir.join("backups"), BACKUPS).await?.display());
             Ok(())
         }
+        // 服务端正在升级或没在跑时不去抢着升，等下一次
+        ["backup", "mark", config] => backups::mark(&load(config)?.open_db()?).await,
+        ["backup", "verify", config, copy] => backups::verify(&load(config)?.open_db()?, Path::new(copy)).await,
+        ["backup", "off", config] => backups::forget(&load(config)?.open_db()?).await,
         ["client", "add", config, name] => {
             let (db, _lock) = open(&load(config)?)?;
             let (id, token) = execution::add_client(&db, name).await?;

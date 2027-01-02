@@ -1,0 +1,239 @@
+# 异地备份到阿里云 OSS：数据库由 Litestream 一直同步，附件每 15 分钟增量传一次，每天恢复一遍验证。
+# 都和服务端分开跑，备份出了问题不影响它；很久没有验证成功，服务端会通知用户。
+# @IMAGE@、@BUCKET@、@REGION@、@TIMEZONE@ 由 deploy.sh 填；Secret `muliao-oss` 里是 OSS_ACCESS_KEY_ID、OSS_ACCESS_KEY_SECRET。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup
+data:
+  litestream.yml: |
+    # 能恢复到最近 7 天里的任一时刻；删掉的由桶的版本控制再留一段
+    snapshot: {interval: 24h, retention: 168h}
+    dbs:
+      - path: /var/lib/muliao/muliao.db
+        busy-timeout: 10s
+        replica: {type: oss, bucket: @BUCKET@, region: @REGION@, path: db, sync-interval: 5s}
+  # 内容按 sha256 命名，写好就不再变。partial 是没写完的，pictures 是能重新生成的
+  exclude: |
+    partial/**
+    *.pictures
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litestream
+spec:
+  replicas: 1
+  # 一个库只许一个 Litestream
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: litestream}
+  template:
+    metadata:
+      labels: {app: litestream}
+      # 配置变了才重启
+      annotations: {config: "@SUM@"}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      # 本机没有同步到哪的记录，远端却有备份：多半是新机器上的空库，接着写会盖掉真的。
+      # 恢复好、确认过数据之后，在卷里放一个 continue-backup 文件放行（用一次就删）
+      initContainers:
+        - name: guard
+          image: docker.io/rclone/rclone:1.76.1
+          command: [sh, -ec]
+          args:
+            - |
+              cd /var/lib/muliao
+              [ ! -e .muliao.db-litestream ] || exit 0
+              found=$(rclone lsf oss:@BUCKET@ --dirs-only)
+              if echo "$found" | grep -qx db/ && [ ! -e continue-backup ]; then
+                echo "there is already a backup in the bucket; restore it first, see docs/rewrite.md" >&2
+                exit 1
+              fi
+              rm -f continue-backup
+          env:
+              - {name: RCLONE_CONFIG, value: ""}
+              - {name: RCLONE_S3_NO_CHECK_BUCKET, value: "true"}
+              - {name: RCLONE_CONFIG_OSS_TYPE, value: s3}
+              - {name: RCLONE_CONFIG_OSS_PROVIDER, value: Alibaba}
+              - {name: RCLONE_CONFIG_OSS_ENDPOINT, value: oss-@REGION@.aliyuncs.com}
+              - name: RCLONE_CONFIG_OSS_ACCESS_KEY_ID
+                valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_ID}}
+              - name: RCLONE_CONFIG_OSS_SECRET_ACCESS_KEY
+                valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_SECRET}}
+          resources: {limits: {memory: 128Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/muliao}
+      containers:
+        - name: litestream
+          image: docker.io/litestream/litestream:0.5.22-scratch
+          args: [replicate]
+          envFrom:
+            - secretRef: {name: muliao-oss}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/muliao}
+            - {name: backup, mountPath: /etc/litestream.yml, subPath: litestream.yml, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: data}
+        - name: backup
+          configMap: {name: backup}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-files
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # 第一次要传全部
+      activeDeadlineSeconds: 7200
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+          containers:
+            - name: copy
+              image: docker.io/rclone/rclone:1.76.1
+              args: [copy, /var/lib/muliao/files, "oss:@BUCKET@/files", --ignore-existing, --exclude-from, /etc/backup/exclude, --stats-one-line, -v]
+              env:
+                - {name: RCLONE_CONFIG, value: ""}
+                - {name: RCLONE_S3_NO_CHECK_BUCKET, value: "true"}
+                - {name: RCLONE_CONFIG_OSS_TYPE, value: s3}
+                - {name: RCLONE_CONFIG_OSS_PROVIDER, value: Alibaba}
+                - {name: RCLONE_CONFIG_OSS_ENDPOINT, value: oss-@REGION@.aliyuncs.com}
+                - name: RCLONE_CONFIG_OSS_ACCESS_KEY_ID
+                  valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_ID}}
+                - name: RCLONE_CONFIG_OSS_SECRET_ACCESS_KEY
+                  valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_SECRET}}
+              resources: {limits: {memory: 256Mi}}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: data, mountPath: /var/lib/muliao, readOnly: true}
+                - {name: backup, mountPath: /etc/backup, readOnly: true}
+          volumes:
+            - name: data
+              persistentVolumeClaim: {claimName: data}
+            - name: backup
+              configMap: {name: backup}
+---
+# 挨个做，哪一步失败就停在那里：留记号，等它同步出去，恢复出来，核对附件，最后认记号。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-verify
+spec:
+  schedule: "30 4 * * *"
+  timeZone: @TIMEZONE@
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+          initContainers:
+            - name: mark
+              image: @IMAGE@
+              imagePullPolicy: Never
+              args: [backup, mark, /etc/muliao/config.toml]
+              securityContext: &locked
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts: &server
+                - {name: data, mountPath: /var/lib/muliao}
+                - {name: config, mountPath: /etc/muliao, readOnly: true}
+                - {name: copy, mountPath: /copy}
+            # 附件先补齐再核对，顺便等记号同步出去（每 5 秒一次）
+            - name: files
+              image: docker.io/rclone/rclone:1.76.1
+              command: [sh, -ec]
+              args:
+                - |
+                  files="/var/lib/muliao/files oss:@BUCKET@/files --exclude-from /etc/backup/exclude"
+                  both() { rclone copy $files --ignore-existing && rclone check $files --one-way --size-only; }
+                  # 核对时可能正好有新的存好，再来一次就有了
+                  both || both
+                  sleep 30
+              env:
+                - {name: RCLONE_CONFIG, value: ""}
+                - {name: RCLONE_S3_NO_CHECK_BUCKET, value: "true"}
+                - {name: RCLONE_CONFIG_OSS_TYPE, value: s3}
+                - {name: RCLONE_CONFIG_OSS_PROVIDER, value: Alibaba}
+                - {name: RCLONE_CONFIG_OSS_ENDPOINT, value: oss-@REGION@.aliyuncs.com}
+                - name: RCLONE_CONFIG_OSS_ACCESS_KEY_ID
+                  valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_ID}}
+                - name: RCLONE_CONFIG_OSS_SECRET_ACCESS_KEY
+                  valueFrom: {secretKeyRef: {name: muliao-oss, key: OSS_ACCESS_KEY_SECRET}}
+              resources: {limits: {memory: 256Mi}}
+              securityContext: *locked
+              volumeMounts:
+                - {name: data, mountPath: /var/lib/muliao, readOnly: true}
+                - {name: backup, mountPath: /etc/backup, readOnly: true}
+            - name: restore
+              image: docker.io/litestream/litestream:0.5.22-scratch
+              args: [restore, -o, /copy/muliao.db, /var/lib/muliao/muliao.db]
+              envFrom:
+                - secretRef: {name: muliao-oss}
+              resources: {limits: {memory: 512Mi}}
+              securityContext: *locked
+              volumeMounts:
+                - {name: copy, mountPath: /copy}
+                - {name: backup, mountPath: /etc/litestream.yml, subPath: litestream.yml, readOnly: true}
+          containers:
+            - name: verify
+              image: @IMAGE@
+              imagePullPolicy: Never
+              args: [backup, verify, /etc/muliao/config.toml, /copy/muliao.db]
+              securityContext: *locked
+              volumeMounts: *server
+          volumes:
+            - name: data
+              persistentVolumeClaim: {claimName: data}
+            - name: config
+              secret: {secretName: muliao-config}
+            - name: backup
+              configMap: {name: backup}
+            - name: copy
+              emptyDir: {sizeLimit: 10Gi}

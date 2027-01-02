@@ -1,6 +1,7 @@
 //! muliao 服务端。设计见 docs/rewrite.md。
 
 pub mod agents;
+pub mod backups;
 pub mod board;
 pub mod calendar;
 pub mod db;
@@ -124,7 +125,7 @@ impl Config {
 }
 
 /// 各领域的表。
-const SCHEMAS: [db::Schema; 13] = [
+const SCHEMAS: [db::Schema; 14] = [
     execution::SCHEMA,
     agents::SCHEMA,
     library::SCHEMA,
@@ -139,6 +140,7 @@ const SCHEMAS: [db::Schema; 13] = [
     mcp::SCHEMA,
     sites::SCHEMA,
     web::SCHEMA,
+    backups::SCHEMA,
 ];
 
 /// 装配好的各领域。[`Self::start`] 之前什么都不会自己动。
@@ -149,6 +151,7 @@ pub struct Platform {
     pub triggers: triggers::Triggers,
     pub history: history::History,
     pub roster: roster::Roster,
+    backups: backups::Backups,
     pub files: files::Files,
     mcp: mcp::Mcp,
     pub vault: vault::Vault,
@@ -182,13 +185,15 @@ impl Platform {
             .chain([notices::notify_user(&notices)])
             .chain(config.web_tools.clone().map(web_tools::all).transpose()?.unwrap_or_default());
         let (roster, tools) = roster::with_tools(tools.collect(), models.clone(), triggers.clone());
+        let backups = backups::Backups::new(db.clone(), notices.clone());
         let (vault, mcp) = (vault.clone(), mcp::Mcp::new(db.clone(), vault.clone()));
-        Ok(Self { sessions, notices, board, triggers, history, roster, vault, files, mcp, models, tools })
+        Ok(Self { sessions, notices, board, triggers, history, roster, backups, vault, files, mcp, models, tools })
     }
 
     /// 开始干活，接着做上次没做完的。只能一次。
     pub async fn start(&mut self, execution: &execution::Execution) -> Result<()> {
         self.notices.start();
+        tokio::spawn(self.backups.clone().watch());
         // 会话一跑起来就可能用到触发器的工具，所以触发器先开始
         self.triggers.start(execution.clone())?;
         let engine = sessions::Engine {

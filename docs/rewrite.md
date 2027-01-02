@@ -383,6 +383,43 @@ api_key = "…"
 - 目录里只能看，不能传文件进去；页面不显示标题、不能在界面里删。
 - 客户端离线不写库，所以客户端页每 10 秒看一次。
 
+## 备份
+
+服务端的一切都在 `data_dir`：`muliao.db` 和 `files/`。部署时先在同一块盘上存一份（`muliao-server backup`，留 2 份），只防升级出错；盘坏了靠异地的。`deploy/server/backup.yaml` 是异地备份，和服务端分开跑，坏了不影响它：
+
+| 什么 | 怎么备 | 最多丢多少 |
+|---|---|---|
+| 数据库 | Litestream 一直同步到 OSS，能恢复到 7 天里任一时刻 | 几秒 |
+| 附件 | rclone 每 15 分钟传新增的；按 sha256 命名，写好就不变 | 15 分钟 |
+| `config.toml` | 不在备份里：有 `[vault] key`，和数据放一起就等于没锁。自己另外存一份，丢了它，服务端加密的 secret 都解不开 | |
+
+- **桶**：私有、开版本控制，删掉和覆盖的旧版本留 30 天。服务器上的密钥只能读写这一个桶，删不掉旧版本；服务器被攻破的话，30 天内用桶主人的账号还能找回旧版本，过了就没有了。
+- **每天验证**：`backup mark` 在库里留一个记号，从 OSS 恢复出一份，`backup verify` 查它完整、有这个记号；附件逐个核对在不在、大小对不对（不比内容）。
+- **没验证成功才要说**：服务端（`backups/`）发现 50 小时（连着两次）没有成功过就通知用户，每天一次。任务根本没跑也看得出来。服务端自己停了它说不了。不想备份了：删掉 `litestream` 和两个 CronJob，再 `muliao-server backup off config.toml`。
+- **唯一会连累服务端的**：OSS 一直连不上，没传出去的改动堆在卷里的 `.muliao.db-litestream`。收到通知又一时修不好，就先停掉 `deploy/litestream`。
+
+**恢复**。新机器上先照 `deploy.sh` 部署，**不要给 `BACKUP_*`**；在原来的机器上就先把备份都停掉：
+
+```
+kubectl -n $NS patch cronjob backup-files -p '{"spec":{"suspend":true}}'    # backup-verify 也一样；新机器上没有这些
+kubectl -n $NS scale deploy/litestream --replicas=0
+```
+
+然后换数据。两个工具都要密钥：`export OSS_ACCESS_KEY_ID=… OSS_ACCESS_KEY_SECRET=…`，rclone 的 `oss:` 用 `backup.yaml` 里那几个 `RCLONE_CONFIG_OSS_*` 环境变量。
+
+```
+kubectl -n $NS scale deploy/muliao --replicas=0
+# 在卷的目录里：挪走 muliao.db、muliao.db-wal、muliao.db-shm、.muliao.db-litestream 和 files
+litestream restore [-timestamp 2027-01-02T00:00:00Z] -o muliao.db oss://<桶>.oss-<地域>.aliyuncs.com/db
+rclone copy oss:<桶>/files files
+chown -R 65532:65532 .
+kubectl -n $NS scale deploy/muliao --replicas=1
+```
+
+打开网页**确认数据对了**，再在卷里 `touch continue-backup`，把备份开回来（新机器上带 `BACKUP_*` 再部署一次）。没有这个文件，Litestream 见远端已有备份就不肯启动，免得空库盖掉真的。
+
+客户端的 `state_dir` 不要动：靠它认出库倒退过，不重复执行（见上面「断线之后」）。恢复后先等客户端连上再取消或移除什么。
+
 ## 从旧系统搬数据
 
 `crates/server/src/import/`，上线时用一次，搬完连同旧系统的代码一起删。旧系统停了再搬，只读它的目录：
