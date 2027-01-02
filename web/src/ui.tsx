@@ -219,6 +219,34 @@ export function Fold({ title, lead, className = '', defaultOpen = false, childre
   )
 }
 
+// ---- 弹窗 ----
+
+/** 居中的弹窗（HeroUI 的 Modal 外观），带右上角关闭按钮。点背景不关：误触会丢掉编辑中的草稿；只用 Esc 或关闭按钮。 */
+export function Dialog({ onClose, label, size = 'lg', className = '', children }: { onClose: () => void; label: string; size?: 'xs' | 'sm' | 'md' | 'lg' | 'full'; className?: string; children: ReactNode }) {
+  useEffect(() => {
+    const escape = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && onClose()
+    addEventListener('keydown', escape)
+    return () => removeEventListener('keydown', escape)
+  }, [onClose])
+  return (
+    <div className="modal__backdrop modal__backdrop--opaque z-40" style={{ '--visual-viewport-height': '100dvh' } as React.CSSProperties}>
+      <div className="modal__container" data-placement="auto">
+        <section role="dialog" aria-modal="true" aria-label={label} className={`modal__dialog modal__dialog--scroll-inside modal__dialog--${size} pointer-events-auto ${className}`}>
+          {children}
+          <button type="button" aria-label="关闭" onClick={onClose} className="close-button close-button--default modal__close-trigger">
+            <X className="size-4" aria-hidden />
+          </button>
+        </section>
+      </div>
+    </div>
+  )
+}
+
+export const DialogHeader = ({ className = '', children }: { className?: string; children: ReactNode }) => <div className={`modal__header ${className}`}>{children}</div>
+export const DialogHeading = ({ className = '', children }: { className?: string; children: ReactNode }) => <h2 className={`modal__heading ${className}`}>{children}</h2>
+export const DialogBody = ({ className = '', children }: { className?: string; children: ReactNode }) => <div className={`modal__body modal__body--scroll-inside ${className}`}>{children}</div>
+export const DialogFooter = ({ className = '', children }: { className?: string; children: ReactNode }) => <div className={`modal__footer ${className}`}>{children}</div>
+
 // ---- 状态展示 ----
 
 /** 提示框：图标、标题、说明。 */
