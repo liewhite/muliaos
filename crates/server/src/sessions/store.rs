@@ -544,19 +544,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::migrate(&dir.path().join("t.db"), &[usage::SCHEMA, SCHEMA]).unwrap();
         let agent = AgentId::new();
-        let (mine, theirs, empty) = (SessionId(uuid::Uuid::new_v4()), SessionId(uuid::Uuid::new_v4()), SessionId(uuid::Uuid::new_v4()));
+        let new = || SessionId(uuid::Uuid::new_v4());
+        let (mine, theirs, empty, queued) = (new(), new(), new(), new());
         let model: ModelRef = "a:b".parse().unwrap();
         let lines = db
             .write(move |tx| {
                 create(tx, mine, agent, Some(&model))?;
                 create(tx, theirs, agent, None)?;
                 create(tx, empty, agent, None)?;
+                create(tx, queued, agent, None)?;
+                // 还在排队、没进时间线的
+                let mail = serde_json::to_string(&Mail::other("agent x", "queued"))?;
+                tx.execute("INSERT INTO mail (session_id, mail, created_at) VALUES (?1, ?2, 7)", (queued.to_string(), mail))?;
                 let mails = [(mine, Mail::user("hi")), (theirs, Mail::other("触发器 daily", "go")), (theirs, Mail::user("later"))];
                 for (id, mail) in mails {
                     let row = (id.to_string(), serde_json::to_string(&Body::Mail(mail))?);
                     tx.execute("INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)", row)?;
                 }
-                Ok([line(tx, mine)?, line(tx, theirs)?, line(tx, empty)?])
+                Ok([line(tx, mine)?, line(tx, theirs)?, line(tx, empty)?, line(tx, queued)?])
             })
             .await
             .unwrap();
@@ -566,7 +571,8 @@ mod tests {
             [
                 ("hi".into(), None, Some("a:b".into())),
                 ("go".into(), Some("触发器 daily".into()), None),
-                (String::new(), None, None)
+                (String::new(), None, None),
+                ("queued".into(), Some("agent x".into()), None)
             ]
         );
     }

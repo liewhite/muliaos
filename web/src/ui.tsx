@@ -219,12 +219,31 @@ export function Fold({ title, lead, className = '', defaultOpen = false, childre
   )
 }
 
+/** 存在本设备的一个选择（视图、筛选），跨刷新记住。 */
+export function useStored<T>(key: string, initial: T): [T, (v: T) => void] {
+  const [value, setValue] = useState<T>(() => {
+    try {
+      const had = localStorage.getItem(key)
+      return had === null ? initial : (JSON.parse(had) as T)
+    } catch {
+      return initial
+    }
+  })
+  return [
+    value,
+    (v: T) => {
+      localStorage.setItem(key, JSON.stringify(v))
+      setValue(v)
+    },
+  ]
+}
+
 // ---- 弹窗 ----
 
 /** 居中的弹窗（HeroUI 的 Modal 外观），带右上角关闭按钮。点背景不关：误触会丢掉编辑中的草稿；只用 Esc 或关闭按钮。 */
 export function Dialog({ onClose, label, size = 'lg', className = '', children }: { onClose: () => void; label: string; size?: 'xs' | 'sm' | 'md' | 'lg' | 'full'; className?: string; children: ReactNode }) {
   useEffect(() => {
-    const escape = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && onClose()
+    const escape = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && !e.isComposing && onClose()
     addEventListener('keydown', escape)
     return () => removeEventListener('keydown', escape)
   }, [onClose])
@@ -483,10 +502,6 @@ export function Panes({ label, list, open, empty, listWidth = 'xl:w-96', childre
       {open ? <div className="h-full min-w-0 flex-1">{children}</div> : <div className="hidden flex-1 items-center justify-center text-sm text-muted xl:flex">{empty}</div>}
     </div>
   )
-}
-
-export function Nothing({ children }: { children: ReactNode }) {
-  return <div className="flex h-full items-center justify-center gap-2 p-4 text-sm text-muted">{children}</div>
 }
 
 /** 还没取到，或取不到。 */

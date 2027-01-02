@@ -174,7 +174,7 @@ pub struct IssueEdit {
     priority: Option<Priority>,
     owner: Option<String>,
     assignee: Option<AssignTo>,
-    #[ts(type = "Array<number>")]
+    #[ts(optional, type = "Array<number>")]
     upstream: Option<Vec<i64>>,
 }
 

@@ -214,7 +214,7 @@ function Config({ detail, changes }: { detail: AgentDetail; changes: number }) {
       </Card>
       <Card>
         <div className="card__content flex flex-col gap-3">
-          <Edit key={`${detail.version}:${reset}`} before={detail} changes={changes} done={() => setReset(reset + 1)} />
+          <Edit key={reset} before={detail} changes={changes} done={() => setReset(reset + 1)} />
         </div>
       </Card>
       {action.error !== null && <Alert>{action.error}</Alert>}

@@ -37,10 +37,6 @@ export function useSeen(route: Route, overview: Overview | null) {
   }, [url(route), overview, visible])
 }
 
-export function Dot() {
-  return <span role="img" aria-label="未读" className="size-2 shrink-0 self-center rounded-full bg-accent" />
-}
-
 export function Notices({ overview, changes }: { overview: Overview; changes: number }) {
   const { value, error } = useFetched('notices', changes, api.notices)
   const { busy, error: trouble, run } = useAction()

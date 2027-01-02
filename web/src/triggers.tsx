@@ -4,7 +4,7 @@ import * as api from './api/client'
 import type { Agent, How, Overview, Trigger } from './api/types'
 import { useFetched } from './feed'
 import { AgentPicker, Pick } from './picker'
-import { go, type Route } from './route'
+import { go, type Route, url } from './route'
 import { Page } from './shell'
 import {
   Alert,
@@ -90,16 +90,6 @@ export function Triggers({ route, overview, changes }: { route: Route; overview:
           </>
         )}
       </div>
-      {route.page === 'newTrigger' && (
-        <Dialog onClose={close} label="新建触发器" className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogHeading>新建触发器</DialogHeading>
-          </DialogHeader>
-          <DialogBody className="flex flex-col gap-4">
-            <NewForm agents={overview.agents} />
-          </DialogBody>
-        </Dialog>
-      )}
       {opened !== null && current !== undefined && <Detail key={current.id} trigger={current} agents={overview.agents} close={close} />}
     </Page>
   )
@@ -261,8 +251,9 @@ function Shown({ trigger: t, edit, close }: { trigger: Trigger; edit: () => void
     void run(async () => {
       setQuiet(null)
       const did = await api.actOnTrigger(t.id, { kind: 'run' })
-      if (did.session !== null) go({ page: 'session', id: did.session })
-      else setQuiet(did.quiet)
+      // 检查可能要跑很久，这期间去了别的页面就不拉回来
+      if (did.session !== null && location.pathname === url({ page: 'trigger', id: t.id })) go({ page: 'session', id: did.session })
+      else if (did.session === null) setQuiet(did.quiet)
     })
   const remove = () => {
     if (!confirm(finished ? `删除「${t.name}」的记录？\n它发起的会话不会被删除。` : `删除触发器「${t.name}」？`)) return
@@ -292,7 +283,7 @@ function Shown({ trigger: t, edit, close }: { trigger: Trigger; edit: () => void
               <Pencil className="size-4" aria-hidden />
               编辑
             </button>
-            <button type="button" disabled={busy || t.phase.kind !== 'on'} onClick={start} className={buttonCls('secondary', 'sm')}>
+            <button type="button" disabled={busy} onClick={start} className={buttonCls('secondary', 'sm')}>
               {busy ? <Spinner /> : <Play className="size-4" aria-hidden />}
               立即运行
             </button>

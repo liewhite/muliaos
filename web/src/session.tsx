@@ -51,7 +51,7 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
     })
   }
   const working = open !== null && (open.state.kind === 'running' || (open.state.kind === 'idle' && open.queued.length > 0))
-  const active = open !== null && (working || open.state.kind === 'waiting' || open.waits.length > 0)
+  const active = open !== null && (working || open.state.kind === 'waiting' || open.state.kind === 'failed' || open.waits.length > 0)
 
   const footer = (
     // 底部安全区由下面的导航栏留出，这里不重复

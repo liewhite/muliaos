@@ -1,10 +1,11 @@
 import { BellDot, CircleStop, GitBranch, Hourglass, Info } from 'lucide-react'
-import { memo, type ReactNode, useState } from 'react'
+import { memo, type ReactNode, useMemo, useState } from 'react'
 import type { CallProgress, File as Stored, Item, Piece, Running } from './api/types'
 import { AskCard } from './card'
 import type { Now } from './conversation'
 import { Files } from './files'
 import { Markdown } from './markdown'
+import { isEvent } from './origin'
 import { CODE_BLOCK, Fold, Link, Spinner, time } from './ui'
 
 // 会话时间线：先把条目整理成展示块（连续的工具调用收成一组），再照旧版的样子画。
@@ -75,15 +76,28 @@ export function blocks(items: Item[], outputs: Running[]): Block[] {
 }
 
 export function Transcript({ session, items, outputs }: { session: string; items: Item[]; outputs: Running[] }) {
+  const all = useMemo(() => blocks(items, outputs), [items, outputs])
   return (
     <div className="flex flex-col gap-3">
-      {blocks(items, outputs).map((b) => (
+      {all.map((b) => (
         <div key={b.key} className="flex flex-col">
           <Shown session={session} block={b} />
         </div>
       ))}
     </div>
   )
+}
+
+/** 块每次整理都是新对象，内容没变就不重画（流式输出时只有最后几块在变）：比的是它引用的原数据。 */
+function sameBlock(a: Block, b: Block): boolean {
+  if (a.kind === 'process' && b.kind === 'process')
+    return a.steps.length === b.steps.length && a.steps.every((s, i) => {
+      const t = b.steps[i]
+      return t !== undefined && s.progress === t.progress && s.args === t.args && s.output === t.output && s.name === t.name
+    })
+  if (a.kind === 'ask' && b.kind === 'ask') return a.progress === b.progress && a.item === b.item && a.position === b.position
+  if (a.kind === 'mail' && b.kind === 'mail') return a.text === b.text && a.files === b.files && a.from === b.from
+  return JSON.stringify(a) === JSON.stringify(b)
 }
 
 const Shown = memo(function Shown({ session, block: b }: { session: string; block: Block }) {
@@ -129,12 +143,7 @@ const Shown = memo(function Shown({ session, block: b }: { session: string; bloc
     case 'cut':
       return <Note Icon={CircleStop}>已停止（生成到一半）</Note>
   }
-})
-
-/** 平台投来的事件（后台任务结束、委派回报、到点唤醒、定时检查）：折起来，只露第一行。
- * 来源只有文字标签，按服务端 sessions/waits.rs 给事件起的名字认；其余（用户、别的 agent、触发器、issue）画成气泡。 */
-const EVENTS = ['后台任务 ', '委派给 ', '你约的唤醒', '定时检查（']
-const isEvent = (from: string) => EVENTS.some((e) => from.startsWith(e))
+}, (x, y) => x.session === y.session && sameBlock(x.block, y.block))
 
 function Note({ Icon, children }: { Icon: typeof Info; children: ReactNode }) {
   return (

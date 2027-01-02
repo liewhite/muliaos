@@ -7,7 +7,7 @@ import { Files } from './files'
 import { layout } from './graph'
 import { Markdown } from './markdown'
 import { isUnread } from './notices'
-import { AgentPicker, type Opt, Pick, type PickableAgent } from './picker'
+import { AgentPicker, type Opt, Pick } from './picker'
 import { go, type Route, url } from './route'
 import { Page } from './shell'
 import {
@@ -33,6 +33,7 @@ import {
   TEXTAREA,
   time,
   useAction,
+  useStored,
   useUploads,
 } from './ui'
 
@@ -127,8 +128,6 @@ function groupByStatus(issues: Issue[]): Record<Status, Issue[]> {
   return Object.fromEntries(STATUSES.map((s) => [s, sorted.filter((i) => i.status === s)])) as Record<Status, Issue[]>
 }
 
-const pickable = (agents: Overview['agents']): PickableAgent[] => agents.map(({ id, name, description, team }) => ({ id, name, description, team }))
-
 // ---- 看板页 ----
 
 export function Board({ route, overview, changes }: { route: Route; overview: Overview; changes: number }) {
@@ -143,25 +142,6 @@ const ALL = ''
 const USER = 'user'
 const NOBODY = 'nobody'
 
-/** 选过的视图与筛选跨刷新记住。 */
-function useStored<T>(key: string, initial: T): [T, (v: T) => void] {
-  const [value, setValue] = useState<T>(() => {
-    try {
-      const had = localStorage.getItem(key)
-      return had === null ? initial : (JSON.parse(had) as T)
-    } catch {
-      return initial
-    }
-  })
-  return [
-    value,
-    (v: T) => {
-      localStorage.setItem(key, JSON.stringify(v))
-      setValue(v)
-    },
-  ]
-}
-
 function IssuesPage({ overview, changes, graph }: { overview: Overview; changes: number; graph: boolean }) {
   const [stored, setView] = useStored<View>('muliao.issues.view', 'board')
   const view = graph ? 'graph' : stored
@@ -174,7 +154,8 @@ function IssuesPage({ overview, changes, graph }: { overview: Overview; changes:
   const shown = all.filter(
     (i) =>
       (filters.owner === ALL || i.owner?.agent === filters.owner) &&
-      (filters.assignee === ALL || (filters.assignee === USER ? i.assignee !== null && i.assignee.agent === null : i.assignee?.agent === filters.assignee)),
+      (filters.assignee === ALL || (filters.assignee === USER ? i.assignee !== null && i.assignee.agent === null : i.assignee?.agent === filters.assignee)) &&
+      (filters.status.length === 0 || filters.status.includes(i.status)),
   )
   const columns = filters.status.length === 0 ? STATUSES : STATUSES.filter((s) => filters.status.includes(s))
   const move = useAction()
@@ -211,7 +192,7 @@ function IssuesPage({ overview, changes, graph }: { overview: Overview; changes:
               label="负责项目"
               value={filters.owner}
               onChange={(owner) => setFilters({ ...filters, owner })}
-              agents={pickable(overview.agents)}
+              agents={overview.agents}
               keyOf={(a) => a.id}
               fixed={[{ id: ALL, label: '所有项目' }]}
               prefix={(a) => <OwnerDot hue={hueOf(overview.agents, a.id)} />}
@@ -220,7 +201,7 @@ function IssuesPage({ overview, changes, graph }: { overview: Overview; changes:
               label="指派给"
               value={filters.assignee}
               onChange={(assignee) => setFilters({ ...filters, assignee })}
-              agents={pickable(overview.agents)}
+              agents={overview.agents}
               keyOf={(a) => a.id}
               fixed={[
                 { id: ALL, label: '所有人' },
@@ -300,10 +281,10 @@ function Kanban({ issues, all, columns, overview, onMove }: { issues: Issue[]; a
     const moved = (d: Drag, x: number, y: number): Drag => ({ ...d, dx: x - d.x0, dy: y - d.y0, over: columnAt(x, y) })
     const finish = () => {
       const d = dragRef.current
-      if (d?.active === true) {
+      if (d?.active === true && d.over !== null && d.over !== d.from) {
         justDragged.current = true
         setTimeout(() => (justDragged.current = false), 0)
-        if (d.over !== null && d.over !== d.from) moveTo.current(d.id, d.over)
+        moveTo.current(d.id, d.over)
       }
       setDrag(null)
     }
@@ -574,11 +555,12 @@ function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
     if (!ready) return
     void run(async () => {
       const { id } = await api.createIssue({ title: title.trim(), description: desc, status, priority, owner, assignee: assign(assignee), upstream: parsed })
-      if (files.length > 0) await api.actOnIssue(id, { kind: 'comment', text: '', files: files.map(({ hash, name }) => ({ hash, name })) })
+      // 建好了就清空，附件补发失败也不会因为再点一次「创建」多出一个
       setTitle('')
       setDesc('')
       setDeps('')
       setFiles([])
+      if (files.length > 0) await api.actOnIssue(id, { kind: 'comment', text: '', files: files.map(({ hash, name }) => ({ hash, name })) })
     })
   }
   return (
@@ -605,14 +587,14 @@ function NewIssueForm({ agents }: { agents: Overview['agents'] }) {
           label="负责项目（owner）"
           value={owner}
           onChange={setOwner}
-          agents={pickable(agents)}
+          agents={agents}
           keyOf={(a) => a.id}
           prefix={(a) => <OwnerDot hue={hueOf(agents, a.id)} />}
           hint="转派给别人做也不变"
         />
         <Pick label="状态" value={status} options={STATUS_OPTIONS} onChange={setStatus} />
         <Pick label="优先级" value={priority} options={PRIORITY_OPTIONS} onChange={setPriority} />
-        <AgentPicker label="指派给" value={assignee} onChange={setAssignee} agents={pickable(agents)} keyOf={(a) => a.id} fixed={ASSIGNEE_FIXED} />
+        <AgentPicker label="指派给" value={assignee} onChange={setAssignee} agents={agents} keyOf={(a) => a.id} fixed={ASSIGNEE_FIXED} />
       </div>
       <DepsField label="依赖的 issue（编号，逗号分隔，可不填）" value={deps} onChange={setDeps} />
       <p className="text-xs text-muted">指派给 agent 且状态为进行中时，会唤醒它来处理；有依赖的要等依赖全部完成或取消后才唤醒。</p>
@@ -676,7 +658,7 @@ function IssueBody({ detail, sendBack, overview, editing, done }: { detail: Issu
   const change = useAction()
   const act = (action: IssueAction) => api.actOnIssue(issue.id, action)
   const patch = (edit: Record<string, unknown>) => void change.run(() => act({ kind: 'edit', ...edit } as IssueAction))
-  const agents = pickable(overview.agents)
+  const agents = overview.agents
   // 当前值对应的 agent 归档了也要显示得出
   const withCurrent = (who: Who | null) => (who?.agent != null && !agents.some((a) => a.id === who.agent) ? [...agents, { id: who.agent, name: who.name, description: '', team: null, archived: true }] : agents)
   const assignee = issue.assignee === null ? NOBODY : (issue.assignee.agent ?? USER)

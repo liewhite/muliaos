@@ -4,9 +4,10 @@ import * as api from './api/client'
 import type { Agent, Line, Overview, State } from './api/types'
 import { useFetched } from './feed'
 import { isUnread } from './notices'
+import { originTag } from './origin'
 import { useSettled } from './search'
 import { Page } from './shell'
-import { Alert, Avatar, CenteredSpinner, Chip, EmptyHint, IconBtn, LinkCard, relative, SearchBox, Spinner } from './ui'
+import { Alert, Avatar, CenteredSpinner, Chip, EmptyHint, IconBtn, LinkCard, relative, SearchBox, Spinner, useStored } from './ui'
 
 /** 选中的 agent（编号；空是「全部」）跨刷新记住。 */
 const OPENED = 'muliao.sessions.agent'
@@ -14,11 +15,7 @@ const OPENED = 'muliao.sessions.agent'
 /** 会话列表（首页左列），像 Telegram 的文件夹栏：最左一竖列是「全部」和各 agent 的头像（角标显示运行、等待、未读），
  * 右边是选中项的会话列表。 */
 export function SessionList({ overview, changes, shown }: { overview: Overview; changes: number; shown: string | null }) {
-  const [opened, setOpened] = useState(() => localStorage.getItem(OPENED) ?? '')
-  const open = (agent: string) => {
-    localStorage.setItem(OPENED, agent)
-    setOpened(agent)
-  }
+  const [opened, open] = useStored(OPENED, '')
   const agent = overview.agents.find((a) => a.id === opened) ?? null
   return (
     <div className="flex h-full min-w-0">
@@ -161,15 +158,6 @@ function Found({ q, changes, mine, card }: { q: string; changes: number; mine: (
       {value.more && <p className="p-2 text-center text-xs text-muted">只列了最近提到的 {value.sessions.length} 个，多写几个字缩小范围</p>}
     </div>
   )
-}
-
-/** 会话从哪来的小标签：第一条消息的来源（服务端 Mail::other 的名字）。 */
-function originTag(from: string | null): string {
-  if (from === null) return '对话'
-  if (from.startsWith('触发器')) return '触发'
-  if (from.startsWith('issue')) return 'Issue'
-  if (from.startsWith('agent ')) return '委派'
-  return from
 }
 
 /** 模型 `<服务商>:<模型名>` 只显示模型名。 */
