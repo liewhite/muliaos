@@ -1,4 +1,4 @@
-import { ChevronDown, CircleAlert, type LucideIcon, Plus, Search } from 'lucide-react'
+import { ChevronDown, CircleAlert, type LucideIcon, Paperclip, Plus, Search, SendHorizontal, Square, X } from 'lucide-react'
 import { createContext, type FormEvent, type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { reason, upload } from './api/client'
 import type { Agent, File as Stored, Say } from './api/types'
@@ -484,12 +484,68 @@ export function relative(at: number): string {
   return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-/** 写消息。可以粘贴、拖入或选附件。发成功了才清空。`children`：按钮左边放什么。 */
-export function Composer({ submit, hint = '发消息…', children }: { submit: (say: Say) => Promise<unknown>; hint?: string; children?: ReactNode }) {
-  const [text, setText] = useState('')
+/** 消息里带的附件：选好就传，传好的留在这里等发出。 */
+export function useUploads() {
   const [files, setFiles] = useState<Stored[]>([])
   const { busy, error, run } = useAction()
+  const add = (all: FileList | null) => {
+    const picked = [...(all ?? [])]
+    if (picked.length === 0) return
+    void run(async () => {
+      for (const file of picked) {
+        const stored = await upload(file)
+        setFiles((had) => [...had, stored])
+      }
+    })
+  }
+  return { files, setFiles, add, busy, error, run }
+}
+
+/** 添加附件的按钮（带隐藏的文件选择框）。 */
+export function AttachButton({ add, busy }: { add: (files: FileList | null) => void; busy: boolean }) {
   const picker = useRef<HTMLInputElement>(null)
+  return (
+    <>
+      <input
+        ref={picker}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          add(e.target.files)
+          e.target.value = ''
+        }}
+      />
+      <button type="button" aria-label="添加附件" title="添加附件" disabled={busy} onClick={() => picker.current?.click()} className={buttonCls('ghost', 'md', true)}>
+        {busy ? <Spinner /> : <Paperclip className="size-4" aria-hidden />}
+      </button>
+    </>
+  )
+}
+
+/** 传好、还没发出的附件，可以去掉。 */
+export function Pending({ files, busy, remove }: { files: Stored[]; busy: boolean; remove: (i: number) => void }) {
+  if (files.length === 0) return null
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {files.map((file, i) => (
+        <div key={i} className="flex max-w-full items-center gap-1.5 rounded-lg border border-separator px-2 py-1 text-xs">
+          <Paperclip className="size-3.5 shrink-0 text-muted" aria-hidden />
+          <span className="truncate">{file.name}</span>
+          <button type="button" aria-label={`去掉 ${file.name}`} disabled={busy} onClick={() => remove(i)} className="text-muted hover:text-foreground">
+            <X className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** 写消息：附件按钮、按住说话、输入框、停止、发送排成一行。可以粘贴、拖入或选附件。发成功了才清空。
+ * `stop`：给了就显示停止按钮（会话在忙时）。 */
+export function Composer({ submit, hint = '回复…', stop, stopping = false }: { submit: (say: Say) => Promise<unknown>; hint?: string; stop?: (() => void) | undefined; stopping?: boolean }) {
+  const [text, setText] = useState('')
+  const { files, setFiles, add, busy, error, run } = useUploads()
   const area = useRef<HTMLTextAreaElement>(null)
 
   // 跟着内容长高，到头了就在里面滚
@@ -515,16 +571,6 @@ export function Composer({ submit, hint = '发消息…', children }: { submit: 
       setFiles([])
     })
   }
-  const add = (all: FileList | null) => {
-    const picked = [...(all ?? [])]
-    if (picked.length === 0) return
-    void run(async () => {
-      for (const file of picked) {
-        const stored = await upload(file)
-        setFiles((had) => [...had, stored])
-      }
-    })
-  }
   const key = (e: KeyboardEvent) => {
     // 输入法选词的回车不算；手机上回车是换行
     const typing = e.nativeEvent.isComposing || e.keyCode === 229
@@ -544,52 +590,33 @@ export function Composer({ submit, hint = '发消息…', children }: { submit: 
       className="flex flex-col gap-2"
     >
       {error !== null && <Alert>{error}</Alert>}
-      {files.length > 0 && (
-        <ul className="flex flex-wrap gap-2">
-          {files.map((file, i) => (
-            <li key={i} className="flex max-w-full items-center gap-1 rounded-lg border border-separator px-2 py-1 text-xs">
-              <span className="truncate">{file.name}</span>
-              <button type="button" aria-label={`去掉 ${file.name}`} disabled={busy} onClick={() => setFiles(files.filter((_, j) => j !== i))}>
-                ✕
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <textarea
-        ref={area}
-        rows={1}
-        value={text}
-        readOnly={busy}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={key}
-        onPaste={(e) => {
-          if (e.clipboardData.files.length === 0) return
-          e.preventDefault()
-          add(e.clipboardData.files)
-        }}
-        aria-label="消息"
-        placeholder={hint}
-        className="textarea textarea--primary w-full resize-none"
-      />
-      <div className="flex items-center justify-end gap-2">
-        <input
-          ref={picker}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            add(e.target.files)
-            e.target.value = ''
+      <Pending files={files} busy={busy} remove={(i) => setFiles(files.filter((_, j) => j !== i))} />
+      <div className="flex items-end gap-2">
+        <AttachButton add={add} busy={busy} />
+        <Voice onText={(said) => setText((was) => (was.trim() === '' ? said : `${was.trimEnd()} ${said}`))} />
+        <textarea
+          ref={area}
+          rows={1}
+          value={text}
+          readOnly={busy}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={key}
+          onPaste={(e) => {
+            if (e.clipboardData.files.length === 0) return
+            e.preventDefault()
+            add(e.clipboardData.files)
           }}
+          aria-label="消息"
+          placeholder={hint}
+          className="textarea textarea--secondary flex-1 resize-none"
         />
-        <button type="button" disabled={busy} onClick={() => picker.current?.click()} className="button button--ghost button--sm mr-auto">
-          {busy ? <Spinner /> : '附件'}
-        </button>
-        <Voice onText={(said) => setText((was) => (was === '' ? said : `${was} ${said}`))} />
-        {children}
-        <button type="submit" disabled={busy || empty} className="button button--primary button--sm">
-          发送
+        {stop !== undefined && (
+          <button type="button" aria-label="停止" title="停止" disabled={stopping} onClick={stop} className={buttonCls('danger-soft', 'md', true)}>
+            <Square className="size-4" aria-hidden />
+          </button>
+        )}
+        <button type="submit" aria-label="发送" title="发送" disabled={busy || empty} className={buttonCls('primary', 'md', true)}>
+          <SendHorizontal className="size-4" aria-hidden />
         </button>
       </div>
     </form>

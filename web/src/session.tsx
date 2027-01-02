@@ -1,150 +1,194 @@
-import { useLayoutEffect, useRef } from 'react'
+import { AlarmClock, Archive, ArrowDown, CornerLeftUp, GitBranch, Hourglass, RotateCcw, Trash2 } from 'lucide-react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import * as api from './api/client'
 import type { Overview, State } from './api/types'
 import type { Conversation } from './conversation'
-import { Current, Transcript } from './transcript'
 import { go } from './route'
-import { Alert, Composer, Link, Spinner, time, useAction } from './ui'
+import { Page } from './shell'
+import { Current, Queued, ThreadLink, Transcript } from './transcript'
+import { Alert, buttonCls, CenteredSpinner, Chip, CODE_BLOCK, Composer, EmptyHint, IconBtn, Link, Spinner, time, useAction } from './ui'
 
-export function Session({ id, conversation, overview }: { id: string; conversation: Conversation; overview: Overview }) {
+export function Session({ id, conversation: c, overview }: { id: string; conversation: Conversation; overview: Overview }) {
   const line = overview.sessions.find((s) => s.id === id)
-  const agent = conversation.kind === 'open' ? overview.agents.find((a) => a.id === conversation.agent)?.name : undefined
-  return (
-    <div className="flex h-full min-w-0 flex-col">
-      <header className="flex items-center gap-2 border-b border-separator px-4 py-3">
-        <Link to={{ page: 'home' }} className="button button--ghost button--sm md:hidden">
-          ‹ 返回
-        </Link>
-        {conversation.kind === 'open' && conversation.parent !== null && (
-          <Link to={{ page: 'session', id: conversation.parent }} className="button button--ghost button--sm">
-            ‹ 发起它的会话
-          </Link>
-        )}
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate font-medium">{line?.title ?? '会话'}</h1>
-          <div className="truncate text-xs text-muted">{agent ?? line?.agent_name}</div>
-        </div>
-        {conversation.kind === 'open' && <More id={id} state={conversation.state} />}
-      </header>
-      <Body id={id} conversation={conversation} />
-    </div>
-  )
-}
-
-function More({ id, state }: { id: string; state: State }) {
-  const { busy, error, run } = useAction()
-  const resting = state.kind === 'idle' || state.kind === 'failed'
-  const remove = () => {
-    if (!confirm('删除这个会话和它委派开出的会话？删了找不回来。')) return
-    void run(async () => {
-      await api.remove(id)
-      go({ page: 'home' }, 'replace')
-    })
-  }
-  return (
-    <div className="flex shrink-0 items-center gap-1">
-      {error !== null && <span className="max-w-48 truncate text-xs text-danger" title={error}>{error}</span>}
-      <button type="button" disabled={busy || state.kind === 'failed'} onClick={() => void run(() => api.compact(id))} className="button button--ghost button--sm">
-        压缩
-      </button>
-      <button type="button" disabled={busy || !resting} onClick={remove} className="button button--ghost button--sm">
-        删除
-      </button>
-    </div>
-  )
-}
-
-const STATES: Record<State['kind'], string> = { idle: '空闲', running: '在运行', waiting: '在等待', failed: '失败' }
-
-/** 在等的事和委派开出的会话。 */
-function Around({ c }: { c: Conversation & { kind: 'open' } }) {
-  if (c.waits.length === 0 && c.threads.length === 0) return null
-  return (
-    <div className="flex flex-col gap-1 rounded-xl border border-separator p-3 text-xs text-muted">
-      {c.waits.map((w, i) => (
-        <div key={i} className="truncate">
-          在等 {w.what}（{w.until === null ? `从 ${time(w.since)} 起` : time(w.until)}）
-        </div>
-      ))}
-      {c.threads.map((t) => (
-        <Link key={t.session} to={{ page: 'session', id: t.session }} className="truncate text-accent">
-          {t.agent} 的 thread「{t.name}」· {STATES[t.state.kind]} ›
-        </Link>
-      ))}
-    </div>
-  )
-}
-
-function Body({ id, conversation: c }: { id: string; conversation: Conversation }) {
-  const scroller = useRef<HTMLDivElement>(null)
-  const atEnd = useRef(true)
-  const { busy, error, run } = useAction()
+  const open = c.kind === 'open' ? c : null
+  const agentName = open !== null ? (overview.agents.find((a) => a.id === open.agent)?.name ?? line?.agent_name) : line?.agent_name
+  const action = useAction()
+  // 压缩单独一个：它要做完才返回，期间停止等操作照常可用
+  const compaction = useAction()
+  const scroller = useRef<HTMLElement>(null)
+  const pinned = useRef(true)
+  const [atBottom, setAtBottom] = useState(true)
+  const lastTop = useRef(0)
 
   // 停在末尾时跟着新内容走；往上翻着看时不打扰
   useLayoutEffect(() => {
     const el = scroller.current
-    if (el !== null && atEnd.current) el.scrollTop = el.scrollHeight
+    if (el !== null && pinned.current) {
+      el.scrollTop = el.scrollHeight
+      lastTop.current = el.scrollTop
+    }
   })
+  const onScroll = (el: HTMLElement) => {
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 50) pinned.current = true
+    else if (el.scrollTop < lastTop.current) pinned.current = false
+    lastTop.current = el.scrollTop
+    setAtBottom(pinned.current)
+  }
+  const pin = () => {
+    pinned.current = true
+    setAtBottom(true)
+    const el = scroller.current
+    if (el !== null) el.scrollTop = el.scrollHeight
+  }
 
-  if (c.kind === 'loading') {
-    return (
-      <div className="flex flex-1 items-center justify-center text-muted">
-        <Spinner />
+  const back = open?.parent != null ? { page: 'session' as const, id: open.parent } : { page: 'home' as const }
+  const resting = open !== null && (open.state.kind === 'idle' || open.state.kind === 'failed')
+  const remove = () => {
+    if (!confirm('删除这个会话？\n会话的全部消息和它委派开出的会话都会被删除，删了找不回来。')) return
+    void action.run(async () => {
+      await api.remove(id)
+      go(back, 'replace')
+    })
+  }
+  const working = open !== null && (open.state.kind === 'running' || (open.state.kind === 'idle' && open.queued.length > 0))
+  const active = open !== null && (working || open.state.kind === 'waiting' || open.waits.length > 0)
+
+  const footer = (
+    // 底部安全区由下面的导航栏留出，这里不重复
+    <div className="border-t border-separator bg-surface px-3 pt-2 pb-2">
+      <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-2">
+        {!atBottom && (
+          <IconBtn Icon={ArrowDown} label="回到底部" variant="secondary" iconCls="size-4" className="absolute -top-14 right-0 rounded-full shadow" onClick={pin} />
+        )}
+        {action.error !== null && <Alert>{action.error}</Alert>}
+        {compaction.error !== null && <Alert>{compaction.error}</Alert>}
+        {open !== null && (
+          <Composer
+            submit={async (say) => {
+              await api.send(id, say)
+              pin()
+            }}
+            stop={active ? () => void action.run(() => api.stop(id)) : undefined}
+            stopping={action.busy}
+          />
+        )}
       </div>
-    )
-  }
-  if (c.kind === 'gone') {
-    return <div className="flex flex-1 items-center justify-center text-sm text-muted">没有这个会话，可能已经删除了</div>
-  }
-  if (c.kind === 'broken') {
-    return (
-      <div className="p-4">
-        <Alert>这个会话读不出来，正在重试：{c.error}</Alert>
-      </div>
-    )
-  }
-  const working = c.state.kind === 'running' || (c.state.kind === 'idle' && c.queued.length > 0)
-  const follow = (el: HTMLElement) => (atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48)
+    </div>
+  )
+
   return (
-    <>
-      <div ref={scroller} onScroll={(e) => follow(e.currentTarget)} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
-          <Transcript session={id} items={c.items} outputs={c.outputs} />
-          <Current now={c.now} working={working} />
-          <Around c={c} />
-          {c.queued.map((text, i) => (
-            <div key={i} className="max-w-[88%] self-end rounded-2xl rounded-br-md border border-accent px-3.5 py-2.5 break-words whitespace-pre-wrap opacity-70">
-              {text}
-              <div className="text-xs text-muted">排队中</div>
+    <Page
+      title={line?.title ?? '会话'}
+      back={back}
+      actions={
+        <>
+          <button
+            type="button"
+            title="把早期对话压缩成摘要，减少发给模型的上下文"
+            disabled={compaction.busy || action.busy || open?.state.kind === 'failed'}
+            onClick={() => void compaction.run(() => api.compact(id))}
+            className={buttonCls('secondary', 'sm')}
+          >
+            {compaction.busy ? <Spinner /> : <Archive className="size-4" aria-hidden />}
+            压缩
+          </button>
+          <IconBtn Icon={Trash2} label="删除会话" iconCls="size-4" disabled={!resting || action.busy} onClick={remove} />
+        </>
+      }
+      footer={footer}
+      wide
+    >
+      <ScrollArea scroller={scroller} onScroll={onScroll}>
+        {c.kind === 'loading' && <CenteredSpinner />}
+        {c.kind === 'gone' && <EmptyHint>没有这个会话，可能已经删除了</EmptyHint>}
+        {c.kind === 'broken' && <Alert title="加载失败">这个会话读不出来，正在重试：{c.error}</Alert>}
+        {open !== null && (
+          <>
+            <div className="flex items-center justify-center gap-2">
+              <Link to={{ page: 'manage', at: { kind: 'agent', id: open.agent } }} className="contents">
+                <Chip tone="accent">{agentName ?? open.agent}</Chip>
+              </Link>
+              {line !== undefined && <span className="text-xs text-muted">{time(line.at)}</span>}
+            </div>
+            {open.parent !== null && (
+              <Link to={{ page: 'session', id: open.parent }} className="flex items-center justify-center gap-1 text-xs text-accent">
+                <CornerLeftUp className="size-3.5" aria-hidden />
+                来自上级会话的 thread
+              </Link>
+            )}
+            <Transcript session={id} items={open.items} outputs={open.outputs} />
+            <Current now={open.now} working={working} />
+            {open.queued.length > 0 && open.state.kind === 'waiting' && (
+              <div className="self-end text-xs text-muted">下面的消息在排队：等待中的事（见等待面板）结束后再交给它</div>
+            )}
+            {open.queued.map((text, i) => (
+              <Queued key={i} text={text} />
+            ))}
+            {open.state.kind === 'failed' && <Failed error={open.state.error} busy={action.busy} retry={() => void action.run(() => api.retry(id))} />}
+            <Waits waits={open.waits} threads={open.threads} />
+          </>
+        )}
+      </ScrollArea>
+    </Page>
+  )
+}
+
+function ScrollArea({ scroller, onScroll, children }: { scroller: React.RefObject<HTMLElement | null>; onScroll: (el: HTMLElement) => void; children: React.ReactNode }) {
+  // Page 的滚动容器是它的 main；这里自己滚，好知道在不在底部
+  return (
+    <section ref={scroller} onScroll={(e) => onScroll(e.currentTarget)} className="h-full overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-3">{children}</div>
+    </section>
+  )
+}
+
+/** 最终失败：给原因和重试。 */
+function Failed({ error, busy, retry }: { error: string; busy: boolean; retry: () => void }) {
+  return (
+    <div className="flex flex-col gap-2 rounded-xl bg-danger-soft p-3 text-sm text-danger-soft-foreground">
+      <div>运行失败了</div>
+      <pre className={CODE_BLOCK}>{error}</pre>
+      <div className="text-xs">如果是上下文过长，先点右上角「压缩」，完成后再重试。重试从失败的那一步继续。</div>
+      <button type="button" disabled={busy} onClick={retry} className={`${buttonCls('secondary', 'sm')} self-start`}>
+        <RotateCcw className="size-4" aria-hidden />
+        重试
+      </button>
+    </div>
+  )
+}
+
+/** 等待面板：会话在等的事、委派开出的会话——让人看得出它为什么挂起、在等谁。 */
+function Waits({ waits, threads }: { waits: (Conversation & { kind: 'open' })['waits']; threads: (Conversation & { kind: 'open' })['threads'] }) {
+  if (waits.length === 0 && threads.length === 0) return null
+  const busy = (s: State) => s.kind === 'running'
+  return (
+    <div className="flex flex-col gap-1.5 rounded-xl border border-dashed border-separator p-3 text-sm">
+      {waits.length > 0 && (
+        <>
+          <div className="flex items-center gap-1.5 text-muted">
+            <Hourglass className="size-3.5" aria-hidden />
+            等待中
+          </div>
+          {waits.map((w, i) => (
+            <div key={i} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+              <AlarmClock className="size-3.5 shrink-0 text-muted" aria-hidden />
+              <span className="max-w-full truncate">{w.what}</span>
+              <span className="text-muted">{w.until === null ? `从 ${time(w.since)} 起` : `到 ${time(w.until)}`}</span>
             </div>
           ))}
-          {c.state.kind === 'failed' && (
-            <>
-              <Alert>{c.state.error}</Alert>
-              <button type="button" disabled={busy} onClick={() => void run(() => api.retry(id))} className="button button--secondary button--sm self-start">
-                重试
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-      <div className="border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div className="mx-auto max-w-3xl">
-          {error !== null && <Alert>{error}</Alert>}
-          <Composer
-            submit={(say) => {
-              atEnd.current = true
-              return api.send(id, say)
-            }}
-          >
-            {(working || c.state.kind === 'waiting' || c.state.kind === 'failed' || c.waits.length > 0) && (
-              <button type="button" disabled={busy} onClick={() => void run(() => api.stop(id))} className="button button--danger-soft button--sm">
-                停止
-              </button>
-            )}
-          </Composer>
-        </div>
-      </div>
-    </>
+        </>
+      )}
+      {threads.length > 0 && (
+        <>
+          <div className="flex items-center gap-1.5 text-muted">
+            <GitBranch className="size-3.5" aria-hidden />
+            开出的 thread
+          </div>
+          {threads.map((t) => (
+            <ThreadLink key={t.session} session={t.session} name={t.name} agent={t.agent} running={busy(t.state)} waiting={t.state.kind === 'waiting'} />
+          ))}
+        </>
+      )}
+    </div>
   )
 }

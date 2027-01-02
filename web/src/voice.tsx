@@ -106,14 +106,14 @@ export function Voice({ onText }: { onText: (text: string) => void }) {
       : '按住说话'
   const isKey = (e: KeyboardEvent) => e.key === ' ' || e.key === 'Enter'
   return (
-    <div className="mr-auto flex min-w-0 items-center gap-2">
+    <div className="relative flex shrink-0 items-center">
       <button
         type="button"
         aria-label={label}
         title={label}
         disabled={phase.kind === 'transcribing'}
         // 长按时不滚动、不选字、不弹菜单
-        className={`button button--sm shrink-0 touch-none select-none [-webkit-touch-callout:none] ${recording && !phase.outside ? 'button--danger' : 'button--ghost'}`}
+        className={`inline-flex h-10 min-w-10 shrink-0 touch-none items-center justify-center gap-1.5 rounded-xl px-2.5 text-sm transition-colors select-none [-webkit-touch-callout:none] disabled:opacity-50 ${recording ? (phase.outside ? 'bg-default text-muted' : 'bg-danger text-danger-foreground') : 'text-foreground hover:bg-default'}`}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={(e) => {
           if (e.button !== 0) return
@@ -143,7 +143,11 @@ export function Voice({ onText }: { onText: (text: string) => void }) {
         <Microphone />
         {recording && <Clock since={phase.since} />}
       </button>
-      <span role="status" className={`min-w-0 text-xs break-words ${error === null ? 'text-muted' : 'text-danger'}`}>
+      {/* 录音时的说明、出错的原因：浮在按钮上方，不挤输入框 */}
+      <span
+        role="status"
+        className={`absolute bottom-full left-0 mb-2 w-max max-w-[70vw] rounded-lg bg-overlay px-2 py-1 text-xs break-words shadow ring-1 ring-separator empty:hidden ${error === null ? 'text-muted' : 'text-danger'}`}
+      >
         {error ?? (phase.kind === 'idle' ? '' : phase.kind === 'asking' ? '等待麦克风…' : label)}
       </span>
     </div>
