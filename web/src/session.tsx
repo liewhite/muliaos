@@ -87,6 +87,12 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
       back={back}
       actions={
         <>
+          {open?.issue != null && (
+            // 放在顶栏：会话长了不用滑到最上面找
+            <Link to={{ page: 'issue', id: open.issue }} label={`这个会话在处理 issue #${open.issue}`} className={buttonCls('secondary', 'sm')}>
+              <SquareKanban className="size-4" aria-hidden />#{open.issue}
+            </Link>
+          )}
           <button
             type="button"
             title="把早期对话压缩成摘要，减少发给模型的上下文"
@@ -120,12 +126,6 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
               <Link to={{ page: 'session', id: open.parent }} className="flex items-center justify-center gap-1 text-xs text-accent">
                 <CornerLeftUp className="size-3.5" aria-hidden />
                 来自上级会话的 thread
-              </Link>
-            )}
-            {open.issue !== null && (
-              <Link to={{ page: 'issue', id: open.issue }} className="flex items-center justify-center gap-1 text-xs text-accent">
-                <SquareKanban className="size-3.5" aria-hidden />
-                处理 issue #{open.issue} 的会话
               </Link>
             )}
             <Transcript session={id} items={open.items} outputs={open.outputs} />
