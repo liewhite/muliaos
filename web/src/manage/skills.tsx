@@ -161,10 +161,10 @@ function NewFile({ at, done }: { at: (path: string) => string; done: (path: stri
   return (
     <form onSubmit={create} className="flex flex-col gap-3 rounded-2xl border border-separator p-3">
       <Field label="路径" hint="如 scripts/deploy.sh">
-        <input value={path} onChange={(e) => setPath(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--primary w-full font-mono" />
+        <input value={path} onChange={(e) => setPath(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width font-mono" />
       </Field>
       <Field label="内容">
-        <textarea rows={8} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} className="textarea textarea--primary w-full font-mono" />
+        <textarea rows={8} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} className="textarea textarea--secondary textarea--full-width font-mono" />
       </Field>
       <Submit label="新建" ready={!busy && path.trim() !== ''} error={error} cancel={() => done(null)} />
     </form>
@@ -195,11 +195,11 @@ export function NewSkill({ agents }: { agents: Agent[] }) {
       <form onSubmit={create} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
         <h1 className="text-lg font-medium">新建 skill</h1>
         <Field label="名字" hint="小写字母、数字和 -">
-          <input value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--primary w-full" />
+          <input value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width" />
         </Field>
         <Owner agents={agents} value={owner} onChange={setOwner} />
         <Field label={MAIN} hint="开头的 description 写清什么时候该用它，agent 靠它决定读不读。脚本等附件建好之后再加">
-          <textarea rows={14} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} className="textarea textarea--primary w-full font-mono" />
+          <textarea rows={14} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} className="textarea textarea--secondary textarea--full-width font-mono" />
         </Field>
         <Submit label="新建" ready={!busy && name.trim() !== ''} error={error} cancel={() => go({ page: 'manage', at: ALL })} />
       </form>

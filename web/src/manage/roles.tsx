@@ -2,105 +2,130 @@ import { type FormEvent, useState } from 'react'
 import * as api from '../api/client'
 import type { AccessItem, RoleDetail, RoleEdit } from '../api/types'
 import { useFetched } from '../feed'
-import { go } from '../route'
-import { Alert, Field, Missing, Nothing, Panes, useAction } from '../ui'
-import { lines } from './access'
-import { Button, Row, Section, Sheet, Submit, Tag, To } from './parts'
+import { Pencil, Trash2 } from 'lucide-react'
+import { Page } from '../shell'
+import { Alert, buttonCls, Card, Chip, CollapsibleCard, EmptyHint, Field, Missing, useAction } from '../ui'
+import { groups, lines } from './access'
+import { Submit, To } from './parts'
 import type { Place } from './place'
-import { Preview, Rules, Usable } from './rules'
+import { Preview, Rules } from './rules'
 
-const ALL: Place = { kind: 'roles' }
-
-export function Roles({ at, changes }: { at: Extract<Place, { kind: 'roles' | 'newRole' | 'role' }>; changes: number }) {
+/** 角色把工具与资源的权限打包分给 agent。内置角色（base、admin）不能删，只能改说明和规则；自建的可增删改。 */
+export function Roles({ changes }: { at: Extract<Place, { kind: 'roles' | 'newRole' | 'role' }>; changes: number }) {
   const { value, error } = useFetched('roles', changes, api.roles)
-  const shown = at.kind === 'role' ? at.name : null
-  const role = value?.find((r) => r.name === shown)
-  const list = (
-    <>
-      <div className="flex items-center justify-end px-4 py-3">
-        <To at={{ kind: 'newRole' }} className="button button--primary button--sm">
-          新建
-        </To>
-      </div>
-      {error !== null && <Alert>角色没有更新：{error}</Alert>}
-      <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
-        {value?.map((r) => (
-          <li key={r.name}>
-            <Row at={{ kind: 'role', name: r.name }} active={r.name === shown} title={r.name} tag={r.builtin ? '内置' : `${r.users.length} 个在用`} about={r.description} />
-          </li>
-        ))}
-      </ul>
-    </>
-  )
+  // 建好一个后换一份空表单
+  const [generation, setGeneration] = useState(0)
   return (
-    <Panes label="角色" list={list} open={at.kind !== 'roles'}>
-      {at.kind === 'roles' && <Nothing>角色是一组规则，给 agent 就有了这些权限</Nothing>}
-      {at.kind === 'newRole' && <Form before={null} done={(name) => go({ page: 'manage', at: name === null ? ALL : { kind: 'role', name } }, 'replace')} />}
-      {at.kind === 'role' &&
-        (role !== undefined ? <Detail key={role.name} role={role} /> : value === null ? <Missing error={error} /> : <Nothing>没有这个角色，可能已经删除了</Nothing>)}
-    </Panes>
+    <Page title="角色">
+      <p className="text-sm text-muted">
+        角色把工具与 AI 资源（skill、MCP、secret、记忆）的权限打包分给 agent：写 动作:种类:名字（动作 use 用、write 改，可用通配符），禁止优先。base 每个 agent 都有，收录进 base
+        的人人可用；其余角色在 agent 配置里勾选，从它的下一次运行起生效。新规则至少要匹配一个现有的工具或资源。
+      </p>
+      <CollapsibleCard title="新建角色">
+        <Form key={generation} before={null} done={() => setGeneration(generation + 1)} />
+      </CollapsibleCard>
+      {error !== null && value !== null && <Alert title="重新加载失败，显示的是之前的内容">{error}</Alert>}
+      {value === null ? (
+        <Missing error={error} />
+      ) : (
+        <div className="flex flex-col gap-2">
+          {value.length === 0 && <EmptyHint>没有角色</EmptyHint>}
+          {value.map((r) => (
+            <RoleCard key={r.name} role={r} />
+          ))}
+        </div>
+      )}
+    </Page>
   )
 }
 
-function Detail({ role }: { role: RoleDetail }) {
+function Mono({ tone = 'default', look = 'secondary', children }: { tone?: 'default' | 'danger'; look?: 'soft' | 'secondary'; children: string }) {
+  return (
+    <Chip tone={tone} look={look} className="font-mono">
+      {children}
+    </Chip>
+  )
+}
+
+function RoleCard({ role }: { role: RoleDetail }) {
   const { name, description, allow, deny, builtin, users, access } = role
-  const [editing, edit] = useState(false)
+  const [editing, setEditing] = useState(false)
   const { busy, error, run } = useAction()
-  if (editing) return <Form before={role} done={() => edit(false)} />
+  const matched = groups(access).usable.flatMap((g) => g.sources.flatMap((s) => s.names.map((n) => `${g.kind}:${n}`)))
   const remove = () => {
-    if (!confirm(`删除角色「${name}」？`)) return
-    void run(async () => {
-      await api.actOnRole(name, { kind: 'delete' })
-      go({ page: 'manage', at: ALL }, 'replace')
-    })
+    if (!confirm(`删除角色「${name}」？\n删掉的角色也从各 agent 身上去掉，它们从下一次运行起失去这些权限。`)) return
+    void run(() => api.actOnRole(name, { kind: 'delete' }))
   }
   return (
-    <Sheet
-      back={ALL}
-      title={name}
-      tags={builtin && <Tag>内置</Tag>}
-      error={error}
-      actions={
-        <>
-          <Button look="secondary" disabled={busy} onClick={() => edit(true)}>
-            编辑
-          </Button>
-          {!builtin && (
-            <Button look="danger-soft" disabled={busy} onClick={remove}>
-              删除
-            </Button>
+    <Card>
+      <div className="card__header">
+        <div className="card__title flex flex-wrap items-center gap-2">
+          <span className="font-mono">{name}</span>
+          {builtin && <Mono>内置</Mono>}
+        </div>
+        <p className="card__description">{description}</p>
+      </div>
+      <div className="card__content flex flex-col gap-3">
+        <div className="flex flex-col gap-1 text-sm">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted">收录</span>
+            {allow.length === 0 ? <span className="text-muted">—</span> : allow.map((a) => <Mono key={a}>{a}</Mono>)}
+          </div>
+          {matched.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-muted">匹配到（{matched.length}）</span>
+              {matched.map((m) => (
+                <Mono key={m} look="soft">
+                  {m}
+                </Mono>
+              ))}
+            </div>
           )}
-        </>
-      }
-    >
-      <p className="text-sm break-words whitespace-pre-wrap">{description}</p>
-      <Section title="允许">{allow.length === 0 ? <p className="text-sm text-muted">没有另外列出的</p> : <pre className="overflow-x-auto text-sm">{allow.join('\n')}</pre>}</Section>
-      {deny.length > 0 && (
-        <Section title="禁止">
-          <pre className="overflow-x-auto text-sm">{deny.join('\n')}</pre>
-        </Section>
-      )}
-      <Section title="它给了什么">
-        <Usable access={access} />
-      </Section>
-      <Section title="谁有这个角色">
-        {name === 'base' ? (
-          <p className="text-sm">全部 agent</p>
-        ) : users.length === 0 ? (
-          <p className="text-sm text-muted">还没有</p>
-        ) : (
-          <ul className="flex flex-wrap gap-2">
-            {users.map((u) => (
-              <li key={u.agent}>
-                <To at={{ kind: 'agent', id: u.agent ?? '' }} className="text-sm underline">
-                  {u.name}
+          {deny.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-muted">禁止</span>
+              {deny.map((d) => (
+                <Mono key={d} tone="danger" look="soft">
+                  {d}
+                </Mono>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted">分给</span>
+            {name === 'base' ? (
+              <span className="text-muted">每个 agent</span>
+            ) : users.length === 0 ? (
+              <span className="text-muted">还没有 agent（在 agent 配置里勾选）</span>
+            ) : (
+              users.map((u) => (
+                <To key={u.agent} at={{ kind: 'agent', id: u.agent ?? '' }} className="contents">
+                  <Chip tone="accent">{u.name}</Chip>
                 </To>
-              </li>
-            ))}
-          </ul>
+              ))
+            )}
+          </div>
+        </div>
+        {editing && (
+          <div className="flex flex-col gap-3 border-t border-separator pt-3">
+            <Form before={role} done={() => setEditing(false)} />
+          </div>
         )}
-      </Section>
-    </Sheet>
+        {error !== null && <Alert>{error}</Alert>}
+      </div>
+      <div className="card__footer flex gap-2">
+        <button type="button" onClick={() => setEditing(!editing)} className={buttonCls('ghost', 'sm')}>
+          <Pencil className="size-4" aria-hidden />
+          {editing ? '取消' : '编辑'}
+        </button>
+        {!builtin && (
+          <button type="button" disabled={busy} onClick={remove} className={buttonCls('ghost', 'sm')}>
+            <Trash2 className="size-4" aria-hidden />
+            删除
+          </button>
+        )}
+      </div>
+    </Card>
   )
 }
 
@@ -129,22 +154,19 @@ function Form({ before: latest, done }: { before: RoleDetail | null; done: (name
     })
   }
   return (
-    <div className="h-full overflow-y-auto">
-      <form onSubmit={submit} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
-        <h1 className="text-lg font-medium">{before === null ? '新建角色' : `编辑 ${before.name}`}</h1>
+    <form onSubmit={submit} className="flex flex-col gap-3">
         {before === null && (
-          <Field label="名字" hint="字母、数字、- 和 _。建好后不能改">
-            <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="off" spellCheck={false} className="input input--primary w-full" />
+          <Field label="名称" hint="小写字母、数字、- 和 _。建好后不能改">
+            <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width font-mono" />
           </Field>
         )}
-        <Field label="描述" hint="给谁用、管什么">
-          <textarea rows={2} value={now.description} onChange={(e) => set({ description: e.target.value })} className="textarea textarea--primary w-full" />
+        <Field label="说明" hint="给谁用、管什么">
+          <textarea rows={2} value={now.description} onChange={(e) => set({ description: e.target.value })} className="textarea textarea--secondary textarea--full-width" />
         </Field>
-        <Rules label="允许" hint="一行一条，动作:种类:名字，名字可以用通配，如 use:skill:deploy-*" value={now.allow} items={items} onChange={(allow) => set({ allow })} />
-        <Rules label="禁止" hint="优先于一切允许" value={now.deny} items={items} onChange={(deny) => set({ deny })} />
+        <Rules label="收录（允许）" hint="一行一条，动作:种类:名字，可用通配符，如 use:skill:deploy-*、use:secret:RELAY_*" value={now.allow} items={items} onChange={(allow) => set({ allow })} />
+        <Rules label="禁止" hint="优先于所有允许（包括别的角色给的）" value={now.deny} items={items} onChange={(deny) => set({ deny })} />
         <Preview draft={whole} load={api.previewRole} />
-        <Submit label={before === null ? '新建' : '保存'} ready={!busy && now.name.trim() !== ''} error={error} cancel={() => done(before === null ? null : before.name)} />
-      </form>
-    </div>
+        <Submit label="保存" ready={!busy && now.name.trim() !== ''} error={error} cancel={() => done(before === null ? null : before.name)} />
+    </form>
   )
 }

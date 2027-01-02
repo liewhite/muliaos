@@ -41,7 +41,7 @@ export function History({ agent = null, changes }: { agent?: string | null; chan
           placeholder="搜标题、摘要、引用"
           value={text}
           onChange={(e) => reset(setText)(e.target.value)}
-          className={`input input--primary w-full ${agent === null ? 'col-span-2 sm:col-span-1' : ''}`}
+          className={`input input--secondary input--full-width ${agent === null ? 'col-span-2 sm:col-span-1' : ''}`}
         />
         {agent === null && <Select value={chosen} options={agents} onChange={reset(choose)} />}
         <Select value={importance} options={IMPORTANCE} onChange={reset(setImportance)} />

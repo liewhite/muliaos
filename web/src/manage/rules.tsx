@@ -9,13 +9,13 @@ export function Rules({ label, hint, value, items, onChange }: { label: string; 
   return (
     <div className="flex flex-col gap-1">
       <Field label={label} hint={hint}>
-        <textarea rows={3} spellCheck={false} autoCapitalize="off" value={value} onChange={(e) => onChange(e.target.value)} className="textarea textarea--primary w-full font-mono" />
+        <textarea rows={3} spellCheck={false} autoCapitalize="off" value={value} onChange={(e) => onChange(e.target.value)} className="textarea textarea--secondary textarea--full-width font-mono" />
       </Field>
       <select
         aria-label={`给「${label}」加一条`}
         value=""
         onChange={(e) => onChange([value.trimEnd(), e.target.value].filter((text) => text !== '').join('\n'))}
-        className="input input--primary w-full"
+        className="input input--secondary input--full-width"
       >
         <option value="">从现有的里加一条…</option>
         {suggestions(items).map((rule) => (

@@ -193,7 +193,7 @@ function Form({ agents, before, done }: { agents: Agent[]; before: McpServer | n
         <h1 className="text-lg font-medium break-all">{before === null ? '新建 MCP server' : `编辑 ${before.name}`}</h1>
         {before === null && (
           <Field label="名字" hint="小写字母、数字和 -，以后不能改">
-            <input {...text('name')} autoCapitalize="none" className="input input--primary w-full font-mono" />
+            <input {...text('name')} autoCapitalize="none" className="input input--secondary input--full-width font-mono" />
           </Field>
         )}
         <Field label="归谁" hint="平台的要在 agent 的权限里加 use:mcp:名字 才能用">
@@ -212,22 +212,22 @@ function Form({ agents, before, done }: { agents: Agent[]; before: McpServer | n
         {now.kind === 'stdio' ? (
           <>
             <Field label="命令">
-              <input {...text('command')} placeholder="npx" autoCapitalize="none" className="input input--primary w-full font-mono" />
+              <input {...text('command')} placeholder="npx" autoCapitalize="none" className="input input--secondary input--full-width font-mono" />
             </Field>
             <Field label="参数" hint="一行一个">
-              <textarea rows={4} {...text('args')} className="textarea textarea--primary w-full font-mono" />
+              <textarea rows={4} {...text('args')} className="textarea textarea--secondary textarea--full-width font-mono" />
             </Field>
             <Field label="环境变量" hint={SECRET}>
-              <textarea rows={3} {...text('env')} placeholder="TOKEN=${vault:TOKEN}" className="textarea textarea--primary w-full font-mono" />
+              <textarea rows={3} {...text('env')} placeholder="TOKEN=${vault:TOKEN}" className="textarea textarea--secondary textarea--full-width font-mono" />
             </Field>
           </>
         ) : (
           <>
             <Field label="地址">
-              <input {...text('url')} type="url" placeholder="https://example.com/mcp" className="input input--primary w-full font-mono" />
+              <input {...text('url')} type="url" placeholder="https://example.com/mcp" className="input input--secondary input--full-width font-mono" />
             </Field>
             <Field label="请求头" hint={SECRET}>
-              <textarea rows={3} {...text('headers')} placeholder="Authorization=Bearer ${vault:TOKEN}" className="textarea textarea--primary w-full font-mono" />
+              <textarea rows={3} {...text('headers')} placeholder="Authorization=Bearer ${vault:TOKEN}" className="textarea textarea--secondary textarea--full-width font-mono" />
             </Field>
           </>
         )}

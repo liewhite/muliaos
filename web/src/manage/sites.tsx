@@ -112,7 +112,7 @@ function Share({ agent, name }: { agent: string; name: string }) {
       {error !== null && <Alert>{error}</Alert>}
       {url !== null && (
         <div className="flex items-center gap-2">
-          <input ref={box} readOnly aria-label="链接" value={url} onFocus={(e) => e.target.select()} className="input input--primary min-w-0 flex-1" />
+          <input ref={box} readOnly aria-label="链接" value={url} onFocus={(e) => e.target.select()} className="input input--secondary min-w-0 flex-1" />
           <Button look="secondary" onClick={() => void copy()}>
             {copied ? '已复制' : '复制'}
           </Button>

@@ -5,147 +5,226 @@ import { ModelPicker } from '../model-picker'
 import type { AgentAction, AgentChoices, AgentDetail, AgentEdit, AgentSummary } from '../api/types'
 import { useFetched } from '../feed'
 import { go } from '../route'
-import { Alert, Field, Missing, Nothing, Panes, Select, useAction } from '../ui'
+import { Archive, ArchiveRestore, FolderOpen, MessageSquarePlus, Plus, Star, Trash2 } from 'lucide-react'
+import { Page } from '../shell'
+import { Alert, buttonCls, Card, Code, EmptyHint, Field, GroupSection, Link, Missing, Panes, SearchBox, Select, Tabs, useAction } from '../ui'
 import { lines } from './access'
 import { MemoryBox } from './memory'
-import { Button, Row, Section, Sheet, Submit, Tag, To } from './parts'
+import { Row, Submit, Tag, To } from './parts'
 import type { Place } from './place'
 import { Preview, Rules, Usable } from './rules'
 
 export function Agents({ at, changes }: { at: Extract<Place, { kind: 'agents' | 'newAgent' | 'agent' }>; changes: number }) {
-  const { value, error } = useFetched('agents', changes, api.agents)
   const shown = at.kind === 'agent' ? at.id : null
-  const list = (
-    <>
-      <div className="flex items-center justify-end px-4 py-3">
-        <To at={{ kind: 'newAgent' }} className="button button--primary button--sm">
-          新建
-        </To>
-      </div>
-      {error !== null && <Alert>agent 没有更新：{error}</Alert>}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
-        {value === null && error === null && <Missing error={null} />}
-        <List agents={value?.filter((a) => !a.archived) ?? []} shown={shown} />
-        {value?.length === 0 && <p className="p-4 text-center text-sm text-muted">还没有 agent</p>}
-        {value?.some((a) => a.archived) === true && (
-          <details open={value.some((a) => a.archived && a.id === shown) || undefined}>
-            <summary className="cursor-pointer px-2.5 py-2 text-xs text-muted">已归档</summary>
-            <List agents={value.filter((a) => a.archived)} shown={shown} />
-          </details>
-        )}
-      </div>
-    </>
-  )
   return (
-    <Panes label="agent" list={list} open={at.kind !== 'agents'}>
-      {at.kind === 'agents' && <Nothing>选一个 agent，或新建一个</Nothing>}
+    <Panes label="agent" list={<AgentList changes={changes} shown={shown} />} open={at.kind !== 'agents'} empty="选择一个 agent">
       {at.kind === 'newAgent' && <New changes={changes} />}
       {at.kind === 'agent' && <Detail key={at.id} id={at.id} changes={changes} />}
     </Panes>
   )
 }
 
-function List({ agents, shown }: { agents: AgentSummary[]; shown: string | null }) {
-  return (
-    <ul>
+/** 列表：不分组的平铺在前，每个分组一段（默认展开），归档的放最后一段（默认折叠）；有搜索词时平铺搜索结果。 */
+function AgentList({ changes, shown }: { changes: number; shown: string | null }) {
+  const { value, error } = useFetched('agents', changes, api.agents)
+  const [query, setQuery] = useState('')
+  const q = query.trim().toLowerCase()
+  const all = value ?? []
+  const found = all.filter((a) => a.name.toLowerCase().includes(q) || a.description.toLowerCase().includes(q))
+  const live = all.filter((a) => !a.archived)
+  const teams = [...new Set(live.flatMap((a) => (a.team === null ? [] : [a.team])))].sort()
+  const cards = (agents: AgentSummary[]) => (
+    <div className="flex flex-col gap-2">
       {agents.map((a) => (
-        <li key={a.id}>
-          <Row at={{ kind: 'agent', id: a.id }} active={a.id === shown} title={a.name} tag={a.default ? '默认' : (a.team ?? undefined)} about={a.description} />
-        </li>
+        <Row
+          key={a.id}
+          at={{ kind: 'agent', id: a.id }}
+          active={a.id === shown}
+          title={a.name}
+          about={a.description}
+          chips={
+            (a.default || a.archived) && (
+              <>
+                {a.default && <Tag>默认</Tag>}
+                {a.archived && <Tag tone="warning">已归档</Tag>}
+              </>
+            )
+          }
+        />
       ))}
-    </ul>
+    </div>
+  )
+  return (
+    <Page title="Agents" actions={<To at={{ kind: 'newAgent' }} className={buttonCls('primary', 'sm')}><Plus className="size-4" aria-hidden />新建</To>}>
+      {value === null ? (
+        <Missing error={error} />
+      ) : (
+        <div className="flex flex-col gap-4">
+          {error !== null && <Alert title="重新加载失败，显示的是之前的内容">{error}</Alert>}
+          <SearchBox label="搜索 agent" value={query} placeholder="搜索名称或描述" onChange={setQuery} />
+          {all.length === 0 && <EmptyHint>还没有 agent</EmptyHint>}
+          {q !== '' ? (
+            found.length === 0 ? <EmptyHint>没有匹配的 agent</EmptyHint> : cards(found)
+          ) : (
+            <>
+              {cards(live.filter((a) => a.team === null))}
+              {teams.map((t) => {
+                const members = live.filter((a) => a.team === t)
+                return (
+                  <GroupSection key={t} name={t} count={members.length}>
+                    {cards(members)}
+                  </GroupSection>
+                )
+              })}
+              {all.some((a) => a.archived) && (
+                <GroupSection name="已归档" count={all.filter((a) => a.archived).length} defaultOpen={all.some((a) => a.archived && a.id === shown)}>
+                  {cards(all.filter((a) => a.archived))}
+                </GroupSection>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </Page>
   )
 }
 
+type Tab = 'config' | 'grants' | 'memory' | 'history'
+const TABS: [Tab, string][] = [
+  ['config', '配置'],
+  ['grants', '资源'],
+  ['memory', '记忆'],
+  ['history', '历史'],
+]
+
+/** 一个 agent：配置、最终能用的工具与资源、记忆、工作历史；工作目录另开一页。 */
 function Detail({ id, changes }: { id: string; changes: number }) {
   const { value, error } = useFetched(`agent:${id}`, changes, () => api.agent(id))
-  const [editing, edit] = useState(false)
+  const [tab, setTab] = useState<Tab>('config')
+  // 打开过的标签页一直挂着（切走再回来，正在改的表单还在）
+  const [visited, setVisited] = useState<Set<Tab>>(new Set(['config']))
+  if (value === null)
+    return (
+      <Page title={id} back={{ page: 'manage', at: { kind: 'agents' } }}>
+        <Missing error={error} />
+      </Page>
+    )
+  const { summary } = value
+  return (
+    <Page
+      title={summary.name}
+      back={{ page: 'manage', at: { kind: 'agents' } }}
+      actions={
+        <>
+          <To at={{ kind: 'folder', agent: id, path: '' }} className={buttonCls('secondary', 'sm')}>
+            <FolderOpen className="size-4" aria-hidden />
+            文件
+          </To>
+          {!summary.archived && (
+            <Link to={{ page: 'new', agent: id }} className={buttonCls('secondary', 'sm')}>
+              <MessageSquarePlus className="size-4" aria-hidden />
+              对话
+            </Link>
+          )}
+        </>
+      }
+    >
+      {error !== null && <Alert title="重新加载失败，显示的是之前的内容">{error}</Alert>}
+      <Tabs<Tab>
+        label="agent 详情"
+        value={tab}
+        tabs={TABS}
+        onChange={(t) => {
+          setTab(t)
+          setVisited(new Set([...visited, t]))
+        }}
+      />
+      {TABS.map(([t]) =>
+        visited.has(t) ? (
+          <div key={t} role="tabpanel" className={tab === t ? 'flex flex-col gap-3' : 'hidden'}>
+            {t === 'config' && <Config detail={value} changes={changes} />}
+            {t === 'grants' && (
+              <>
+                <p className="text-sm text-muted">它运行时能用的工具与资源，以及凭哪条规则。改分发在「配置」，改内容在 AI 资产。</p>
+                <Usable access={value.access} />
+              </>
+            )}
+            {t === 'memory' && (
+              <>
+                <MemoryBox at={`memory/@${id}`} changes={changes} />
+                <p className="text-sm text-muted">agent 每次运行都会看到它能用的全部记忆，也会自行修改。全局与共享记忆在 AI 资产 · 记忆 里改。</p>
+              </>
+            )}
+            {t === 'history' && <History agent={id} changes={changes} />}
+          </div>
+        ) : null,
+      )}
+    </Page>
+  )
+}
+
+function Config({ detail, changes }: { detail: AgentDetail; changes: number }) {
+  const { summary, client, workspace } = detail
+  const id = summary.id
+  // 保存或取消后从最新的值重新开始
+  const [reset, setReset] = useState(0)
   const action = useAction()
-  if (value === null) return <Missing error={error} />
-  if (editing) return <Edit before={value} changes={changes} done={() => edit(false)} />
-  const { summary, model, client, workspace, roles, allow, deny, access } = value
   const act = (what: AgentAction) => void action.run(() => api.actOnAgent(id, what))
+  const archive = () => {
+    const on = !summary.archived
+    if (on && !confirm(`归档 agent「${summary.name}」？\n归档后不能对话、委派、指派 issue，它的触发器不触发；会话、记忆等数据都保留，取消归档即恢复。`)) return
+    act({ kind: 'archive', archived: on })
+  }
   const remove = () => {
-    if (!confirm(`删除 agent「${summary.name}」？它的会话、触发器、记忆和别人没在用的资源一起删掉，不能恢复。工作目录里的文件不动。`)) return
+    if (!confirm(`删除 agent「${summary.name}」？\n它的会话、触发器、记忆和别人没在用的资源一起删掉，不能恢复。工作目录里的文件不动。`)) return
     void action.run(async () => {
       await api.actOnAgent(id, { kind: 'delete' })
       go({ page: 'manage', at: { kind: 'agents' } }, 'replace')
     })
   }
   return (
-    <Sheet
-      back={{ kind: 'agents' }}
-      title={summary.name}
-      tags={
-        <>
-          {summary.default && <Tag>默认</Tag>}
-          {summary.archived && <Tag>已归档</Tag>}
-        </>
-      }
-      error={action.error ?? error}
-      actions={
-        <>
-          <Button look="secondary" disabled={action.busy} onClick={() => edit(true)}>
-            编辑
-          </Button>
-          <To at={{ kind: 'folder', agent: id, path: '' }} className="button button--secondary button--sm">
-            工作目录
-          </To>
+    <>
+      <Card>
+        <div className="card__content flex flex-col gap-2 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted">编号</span>
+            <Code className="select-all">{id}</Code>
+          </div>
+          <div className="text-xs break-all text-muted">
+            工作目录 <span className="font-mono">{workspace}</span>
+            {client !== null ? `（客户端 ${client}）` : <span className="text-danger">（客户端已经移除，先换一个工作目录）</span>}
+          </div>
           {!summary.archived && (
-            <Button disabled={action.busy} onClick={() => act({ kind: 'default', default: !summary.default })}>
-              {summary.default ? '不再默认' : '设为默认'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-muted">{summary.default ? '系统默认 agent：新会话默认选中它' : '不是默认 agent'}</span>
+              <button type="button" disabled={action.busy} onClick={() => act({ kind: 'default', default: !summary.default })} className={buttonCls('ghost', 'sm')}>
+                <Star className="size-4" aria-hidden />
+                {summary.default ? '取消默认' : '设为默认'}
+              </button>
+            </div>
           )}
-          <Button disabled={action.busy} onClick={() => act({ kind: 'archive', archived: !summary.archived })}>
-            {summary.archived ? '取消归档' : '归档'}
-          </Button>
-          <Button look="danger-soft" disabled={action.busy} onClick={remove}>
-            删除
-          </Button>
-        </>
-      }
-    >
-      <p className="text-sm break-words whitespace-pre-wrap">{summary.description}</p>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dd]:min-w-0 [&_dd]:break-words [&_dt]:text-muted">
-        <dt>模型</dt>
-        <dd>{model ?? '默认的'}</dd>
-        {summary.team !== null && (
-          <>
-            <dt>分组</dt>
-            <dd>{summary.team}</dd>
-          </>
-        )}
-        <dt>客户端</dt>
-        <dd>{client ?? <span className="text-danger">已经移除，先换一个工作目录</span>}</dd>
-        <dt>工作目录</dt>
-        <dd>
-          <code>{workspace}</code>
-        </dd>
-        <dt>角色</dt>
-        <dd>{['base', ...roles].join('、')}</dd>
-        {allow.length > 0 && (
-          <>
-            <dt>额外允许</dt>
-            <dd className="font-mono whitespace-pre-wrap">{allow.join('\n')}</dd>
-          </>
-        )}
-        {deny.length > 0 && (
-          <>
-            <dt>禁止</dt>
-            <dd className="font-mono whitespace-pre-wrap">{deny.join('\n')}</dd>
-          </>
-        )}
-      </dl>
-      <Section title="最终能用的">
-        <Usable access={access} />
-      </Section>
-      <Section title="记忆">
-        <MemoryBox at={`memory/@${id}`} changes={changes} />
-      </Section>
-      <Section title="工作历史">
-        <History agent={id} changes={changes} />
-      </Section>
-    </Sheet>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted">{summary.archived ? '已归档：不能对话、委派、指派，触发器不触发' : '未归档'}</span>
+            <button type="button" disabled={action.busy} onClick={archive} className={buttonCls('ghost', 'sm')}>
+              {summary.archived ? <ArchiveRestore className="size-4" aria-hidden /> : <Archive className="size-4" aria-hidden />}
+              {summary.archived ? '取消归档' : '归档'}
+            </button>
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <div className="card__content flex flex-col gap-3">
+          <Edit key={`${detail.version}:${reset}`} before={detail} changes={changes} done={() => setReset(reset + 1)} />
+        </div>
+      </Card>
+      {action.error !== null && <Alert>{action.error}</Alert>}
+      <div>
+        <button type="button" disabled={action.busy} onClick={remove} className={buttonCls('danger-soft')}>
+          <Trash2 className="size-4" aria-hidden />
+          删除 agent
+        </button>
+      </div>
+    </>
   )
 }
 
@@ -168,14 +247,14 @@ function New({ changes }: { changes: number }) {
   if (choices === null) return <Missing error={error} />
   if (choices.clients.length === 0) {
     return (
-      <Nothing>
-        <span>
+      <Page title="新建 agent" back={{ page: 'manage', at: { kind: 'agents' } }}>
+        <EmptyHint>
           agent 要有一台干活的机器，
-          <To at={{ kind: 'clients' }} className="underline">
+          <To at={{ kind: 'clients' }} className="text-accent">
             先加一个客户端
           </To>
-        </span>
-      </Nothing>
+        </EmptyHint>
+      </Page>
     )
   }
   const was = { name: '', description: '', model: '', team: '', client: choices.clients[0] ?? '', workspace: '', roles: [], allow: '', deny: '' }
@@ -186,7 +265,15 @@ function New({ changes }: { changes: number }) {
     const { id } = await api.createAgent(body)
     go({ page: 'manage', at: { kind: 'agent', id } }, 'replace')
   }
-  return <Form title="新建 agent" label="新建" agent={null} was={was} choices={choices} submit={create} cancel={() => go({ page: 'manage', at: { kind: 'agents' } })} />
+  return (
+    <Page title="新建 agent" back={{ page: 'manage', at: { kind: 'agents' } }}>
+      <Card>
+        <div className="card__content">
+          <Form label="创建" agent={null} was={was} choices={choices} submit={create} cancel={() => go({ page: 'manage', at: { kind: 'agents' } })} />
+        </div>
+      </Card>
+    </Page>
+  )
 }
 
 function Edit({ before: latest, changes, done }: { before: AgentDetail; changes: number; done: () => void }) {
@@ -221,11 +308,11 @@ function Edit({ before: latest, changes, done }: { before: AgentDetail; changes:
     if (Object.keys(change).length > 0) await api.actOnAgent(summary.id, { kind: 'edit', version: before.version, change })
     done()
   }
-  return <Form title={`编辑 ${summary.name}`} label="保存" agent={summary.id} was={was} choices={choices} submit={save} cancel={done} />
+  return <Form label="保存" agent={summary.id} was={was} choices={choices} submit={save} cancel={done} />
 }
 
-function Form(props: { title: string; label: string; agent: string | null; was: Draft; choices: AgentChoices; submit: (now: Draft, was: Draft) => Promise<void>; cancel: () => void }) {
-  const { title, label, agent, choices, submit, cancel } = props
+function Form(props: { label: string; agent: string | null; was: Draft; choices: AgentChoices; submit: (now: Draft, was: Draft) => Promise<void>; cancel: () => void }) {
+  const { label, agent, choices, submit, cancel } = props
   const [was] = useState(props.was) // 打开表单时的样子，后来的刷新不动它
   const [now, setNow] = useState(was)
   const { busy, error, run } = useAction()
@@ -233,7 +320,7 @@ function Form(props: { title: string; label: string; agent: string | null; was: 
   const text = (key: 'name' | 'team' | 'workspace') => ({
     value: now[key],
     onChange: (e: { target: { value: string } }) => set({ [key]: e.target.value }),
-    className: 'input input--primary w-full',
+    className: 'input input--secondary input--full-width',
   })
   const send = (e: FormEvent) => {
     e.preventDefault()
@@ -243,14 +330,12 @@ function Form(props: { title: string; label: string; agent: string | null; was: 
   const clients = choices.clients.includes(now.client) ? choices.clients : [now.client, ...choices.clients]
   const toggle = (role: string) => set({ roles: now.roles.includes(role) ? now.roles.filter((r) => r !== role) : [...now.roles, role] })
   return (
-    <div className="h-full overflow-y-auto">
-      <form onSubmit={send} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
-        <h1 className="text-lg font-medium break-words">{title}</h1>
+    <form onSubmit={send} className="flex flex-col gap-4">
         <Field label="名字">
           <input {...text('name')} />
         </Field>
         <Field label="描述" hint="它是干什么的。别的 agent 按它决定把活交给谁">
-          <textarea rows={3} value={now.description} onChange={(e) => set({ description: e.target.value })} className="textarea textarea--primary w-full" />
+          <textarea rows={3} value={now.description} onChange={(e) => set({ description: e.target.value })} className="textarea textarea--secondary textarea--full-width" />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <ModelPicker value={now.model} onChange={(model) => set({ model })} unset={`默认的（${choices.default_model}）`} />
@@ -281,7 +366,6 @@ function Form(props: { title: string; label: string; agent: string | null; was: 
         <Rules label="禁止" hint="优先于一切允许" value={now.deny} items={choices.items} onChange={(deny) => set({ deny })} />
         <Preview draft={{ agent, roles: now.roles, allow: lines(now.allow), deny: lines(now.deny) }} load={api.previewAgent} />
         <Submit label={label} ready={!busy && now.name.trim() !== '' && now.description.trim() !== ''} error={error} cancel={cancel} />
-      </form>
-    </div>
+    </form>
   )
 }

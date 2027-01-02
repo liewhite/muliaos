@@ -170,8 +170,8 @@ function NewMemory() {
     >
       <h1 className="text-lg font-medium">新建共享记忆</h1>
       <p className="text-sm text-muted">给几个 agent 一起看。建好后用规则 use:memory:名字 给谁能看，通常加在一个角色上。</p>
-      <input aria-label="名字" placeholder="名字：小写字母、数字和 -" value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--primary w-full" />
-      <textarea aria-label="内容" placeholder="内容" rows={12} value={text} onChange={(e) => setText(e.target.value)} className="textarea textarea--primary w-full" />
+      <input aria-label="名字" placeholder="名字：小写字母、数字和 -" value={name} onChange={(e) => setName(e.target.value)} autoCapitalize="off" spellCheck={false} className="input input--secondary input--full-width" />
+      <textarea aria-label="内容" placeholder="内容" rows={12} value={text} onChange={(e) => setText(e.target.value)} className="textarea textarea--secondary textarea--full-width" />
       <Submit label="新建" ready={!busy && name.trim() !== ''} error={error} cancel={() => go({ page: 'manage', at: { kind: 'memories' } })} />
     </form>
   )

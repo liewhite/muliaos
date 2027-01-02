@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import type { AccessUser, Agent, Who } from '../api/types'
-import { Alert, Field, Link, Select } from '../ui'
+import { Page } from '../shell'
+import { Alert, buttonCls, Card, Chip, Field, INPUT, Link, LinkCard, Select } from '../ui'
 import { REACH, via } from './access'
 import type { Place } from './place'
 
@@ -12,72 +13,81 @@ export function To({ at, className, current, children }: { at: Place; className:
   )
 }
 
-/** 右边的一页。`back`：窄屏上返回哪里。 */
+/** 右边的一页（旧版的 page：头部有返回、标题和操作，内容居中）。`back`：返回哪里。 */
 export function Sheet({ back, title, tags, actions, error = null, children }: { back: Place; title: string; tags?: ReactNode; actions?: ReactNode; error?: string | null; children: ReactNode }) {
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 py-5">
-        <div className="flex items-center gap-2">
-          <To at={back} className="button button--ghost button--sm md:hidden">
-            ‹ 返回
-          </To>
-          <h1 className="min-w-0 text-lg font-medium break-words">{title}</h1>
+    <Page
+      back={{ page: 'manage', at: back }}
+      title={
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate">{title}</span>
           {tags}
-        </div>
-        {actions !== undefined && <div className="flex flex-wrap gap-2">{actions}</div>}
-        {error !== null && <Alert>{error}</Alert>}
-        {children}
-      </div>
-    </div>
+        </span>
+      }
+    >
+      {actions !== undefined && <div className="flex flex-wrap gap-2">{actions}</div>}
+      {error !== null && <Alert>{error}</Alert>}
+      {children}
+    </Page>
   )
 }
 
-export function Tag({ children }: { children: string }) {
-  return <span className="shrink-0 rounded-full bg-accent/10 px-2 py-0.5 text-xs text-accent">{children}</span>
+export function Tag({ tone = 'accent', children }: { tone?: 'accent' | 'warning' | 'danger' | 'default'; children: string }) {
+  return <Chip tone={tone}>{children}</Chip>
 }
 
 export function Button({ look = 'ghost', disabled = false, onClick, children }: { look?: 'primary' | 'secondary' | 'ghost' | 'danger-soft'; disabled?: boolean; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" disabled={disabled} onClick={onClick} className={`button button--${look} button--sm`}>
+    <button type="button" disabled={disabled} onClick={onClick} className={buttonCls(look, 'sm')}>
       {children}
     </button>
   )
 }
 
-/** 一张表单最后的取消和提交。 */
+/** 一张表单最后的提交和取消。 */
 export function Submit({ label, ready, error, cancel }: { label: string; ready: boolean; error: string | null; cancel: () => void }) {
   return (
     <>
       {error !== null && <Alert>{error}</Alert>}
-      <div className="flex justify-end gap-2">
-        <Button onClick={cancel}>取消</Button>
-        <button type="submit" disabled={!ready} className="button button--primary button--sm">
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={!ready} className={buttonCls()}>
           {label}
+        </button>
+        <button type="button" onClick={cancel} className={buttonCls('ghost')}>
+          取消
         </button>
       </div>
     </>
   )
 }
 
+/** 一块：卡片，标题在上。 */
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-2">
-      <h2 className="text-sm font-medium text-muted">{title}</h2>
-      {children}
-    </section>
+    <Card>
+      <div className="card__header">
+        <h2 className="card__title text-sm">{title}</h2>
+      </div>
+      <div className="card__content flex flex-col gap-2">{children}</div>
+    </Card>
   )
 }
 
-/** 列表里的一行。 */
-export function Row({ at, active, title, tag, about }: { at: Place; active: boolean; title: string; tag?: string | undefined; about: string }) {
+/** 列表里的一张卡片：标题、说明（一行），`tag`：右上的小字。 */
+export function Row({ at, active, title, tag, about, chips }: { at: Place; active: boolean; title: string; tag?: string | undefined; about: string; chips?: ReactNode }) {
   return (
-    <To at={at} className={`block rounded-xl px-2.5 py-2 ${active ? 'bg-accent/10' : 'hover:bg-surface-hover'}`}>
-      <span className="flex items-baseline gap-2">
-        <span className="truncate text-sm font-medium">{title}</span>
-        {tag !== undefined && <span className="ml-auto shrink-0 text-xs text-muted">{tag}</span>}
-      </span>
-      <span className="block truncate text-xs text-muted">{about}</span>
-    </To>
+    <LinkCard to={{ page: 'manage', at }} active={active}>
+      <div className="card__header">
+        <div className="flex items-baseline gap-2">
+          <h3 className="card__title min-w-0 truncate">{title}</h3>
+          {tag !== undefined && <span className="ml-auto shrink-0 text-xs text-muted">{tag}</span>}
+        </div>
+        <p className="card__description truncate" title={about}>
+          {about}
+        </p>
+      </div>
+      {chips !== undefined && <div className="card__footer flex flex-wrap gap-2">{chips}</div>}
+    </LinkCard>
   )
 }
 
@@ -106,7 +116,7 @@ export function Give({ agents, owner, busy, give }: { agents: Agent[]; owner: Wh
           const to = e.target.selectedOptions[0]?.text ?? ''
           if (confirm(`转给${to}？原来的主人要有规则才能继续用。`)) give(e.target.value === PLATFORM ? null : e.target.value)
         }}
-        className="input input--primary min-w-0 flex-1 sm:max-w-60"
+        className={`${INPUT} min-w-0 flex-1 sm:max-w-60`}
       >
         <option value={PLATFORM}>平台</option>
         {!known && <option value={now}>{owner?.name}</option>}
@@ -142,7 +152,7 @@ export function Users({ users }: { users: AccessUser[] }) {
 
 /** 存着的原文。 */
 export function Text({ children }: { children: string }) {
-  return <pre className="overflow-x-auto rounded-2xl bg-surface px-4 py-3 font-sans text-sm break-words whitespace-pre-wrap shadow-sm">{children}</pre>
+  return <pre className="card card--default overflow-x-auto font-sans text-sm break-words whitespace-pre-wrap">{children}</pre>
 }
 
 export function size(bytes: number): string {

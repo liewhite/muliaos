@@ -115,7 +115,7 @@ function Questions({ questions, busy, reply }: { questions: Question[] } & Reply
               placeholder="其他（自己写）"
               value={mine.other}
               onChange={(e) => set(i, { chosen: q.multi_select ? mine.chosen : [], other: e.target.value })}
-              className="input input--primary w-full"
+              className="input input--secondary input--full-width"
             />
           </fieldset>
         )
@@ -143,7 +143,7 @@ function Approval({ title, what, busy, reply }: { title: string; what: string } 
     <>
       <div className="text-sm font-medium">{title}</div>
       <pre className="max-h-72 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap">{what}</pre>
-      <input aria-label="不同意的理由" placeholder="不同意的话，可以说为什么" value={why} onChange={(e) => setWhy(e.target.value)} className="input input--primary w-full" />
+      <input aria-label="不同意的理由" placeholder="不同意的话，可以说为什么" value={why} onChange={(e) => setWhy(e.target.value)} className="input input--secondary input--full-width" />
       <div className="flex flex-wrap justify-end gap-2">
         <button type="button" disabled={busy} onClick={() => reply({ kind: 'declined', reason: why })} className="button button--danger-soft button--sm">
           不同意

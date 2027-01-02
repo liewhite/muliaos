@@ -101,7 +101,7 @@ function New() {
   return (
     <form onSubmit={create} className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
-        <input aria-label="新客户端的名字" placeholder="新客户端的名字" value={name} onChange={(e) => setName(e.target.value)} className="input input--primary min-w-0 flex-1" />
+        <input aria-label="新客户端的名字" placeholder="新客户端的名字" value={name} onChange={(e) => setName(e.target.value)} className="input input--secondary min-w-0 flex-1" />
         <button type="submit" disabled={busy || name.trim() === ''} className="button button--primary button--sm shrink-0">
           新增
         </button>

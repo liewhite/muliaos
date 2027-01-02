@@ -239,7 +239,7 @@ function About({ secret, done }: { secret: SecretAbout; done: () => void }) {
 function Describe({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
     <Field label="说明" hint="是什么、在哪里用。agent 看得到">
-      <textarea rows={2} value={value} onChange={(e) => onChange(e.target.value)} className="textarea textarea--primary w-full" />
+      <textarea rows={2} value={value} onChange={(e) => onChange(e.target.value)} className="textarea textarea--secondary textarea--full-width" />
     </Field>
   )
 }
@@ -264,7 +264,7 @@ export function NewSecret({ agents }: { agents: Agent[] }) {
       <form onSubmit={submit} className="mx-auto flex max-w-2xl flex-col gap-4 px-4 py-6">
         <h1 className="text-lg font-medium">新建 secret</h1>
         <Field label="名字" hint="也是环境变量名：大写字母、数字和下划线">
-          <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="characters" autoComplete="off" spellCheck={false} className="input input--primary w-full font-mono" />
+          <input value={now.name} onChange={(e) => set({ name: e.target.value })} autoCapitalize="characters" autoComplete="off" spellCheck={false} className="input input--secondary input--full-width font-mono" />
         </Field>
         <Describe value={now.description} onChange={(description) => set({ description })} />
         <ValueFields now={now} known={known} onChange={set} />
