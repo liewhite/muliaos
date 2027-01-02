@@ -42,7 +42,7 @@ back() {
     if [ -n "$failed" ]; then
       # 挪完了的话，放回的备份可能已被旧镜像打开过，挪进 failed 目录；挪走的都搬回原位
       $SSH "$k scale deploy/muliao --replicas=0" && gone muliao &&
-        $SSH "cd $dir && sudo sh -ec 'rm -f muliao.db.restoring
+        $SSH "sudo sh -ec 'cd $dir; rm -f muliao.db.restoring
           if [ -e $failed/muliao.db ]; then
             rm -f continue-backup muliao.db-wal muliao.db-shm
             [ ! -e muliao.db ] || mv muliao.db $failed/restored.db
@@ -77,7 +77,7 @@ back() {
     # 先拷好备份再挪走现在的库。.muliao.db-litestream 记的是现在这份的同步进度，一起挪走；
     # 没有它 Litestream 见远端已有备份会拒绝启动，所以放一个 continue-backup 放行（用一次就删）
     failed=failed-$(date +%Y%m%d-%H%M%S)
-    $SSH "cd $dir && sudo sh -ec 'cp $copy muliao.db.restoring; chown 65532:65532 muliao.db.restoring; mkdir $failed
+    $SSH "sudo sh -ec 'cd $dir; cp $copy muliao.db.restoring; chown 65532:65532 muliao.db.restoring; mkdir $failed
       for f in $files; do [ ! -e \$f ] || mv \$f $failed/; done
       mv muliao.db.restoring muliao.db
       [ -z \"$lite\" ] || { touch continue-backup; chown 65532:65532 continue-backup; }'" ||
