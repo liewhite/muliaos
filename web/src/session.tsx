@@ -92,7 +92,8 @@ export function Session({ id, conversation: c, overview }: { id: string; convers
             className={buttonCls('secondary', 'sm')}
           >
             {compaction.busy ? <Spinner /> : <Archive className="size-4" aria-hidden />}
-            压缩
+            {/* 手机上只留图标，给标题腾地方 */}
+            <span className="sr-only sm:not-sr-only">压缩</span>
           </button>
           <IconBtn Icon={Trash2} label="删除会话" iconCls="size-4" disabled={!resting || action.busy} onClick={remove} />
         </>

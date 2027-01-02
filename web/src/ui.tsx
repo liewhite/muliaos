@@ -584,8 +584,10 @@ export function useDraft() {
 
 export type Draft = ReturnType<typeof useDraft>
 
-/** 写正文的框，下面是传好的附件、出错原因和一排按钮（附件按钮在最前，`children` 接在后面）。⌘↩ 提交。 */
-export function DraftBox({ draft, label, rows, placeholder, autoFocus = false, submit, children }: { draft: Draft; label: string; rows: number; placeholder?: string; autoFocus?: boolean; submit?: () => void; children?: ReactNode }) {
+/** 写正文的框，下面是传好的附件、出错原因和一排按钮（附件按钮在最前，`children` 接在后面）。⌘↩ 提交，`verb` 是提交叫什么；
+ * 提示只在有键盘的设备上显示。 */
+export function DraftBox({ draft, label, rows, verb, autoFocus = false, submit, children }: { draft: Draft; label: string; rows: number; verb?: string; autoFocus?: boolean; submit?: () => void; children?: ReactNode }) {
+  const keyboard = matchMedia('(pointer: fine)').matches
   return (
     <div className="flex flex-col gap-2" {...draft.dropZone}>
       <Field label={label}>
@@ -602,7 +604,7 @@ export function DraftBox({ draft, label, rows, placeholder, autoFocus = false, s
             }
           }}
           onPaste={draft.paste}
-          placeholder={placeholder}
+          placeholder={submit !== undefined && verb !== undefined && keyboard ? `⌘↩ ${verb}` : undefined}
           className={TEXTAREA}
         />
       </Field>

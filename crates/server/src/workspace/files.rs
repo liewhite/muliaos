@@ -106,7 +106,7 @@ pub fn read_file() -> Tool {
                 };
                 let listing = match content {
                     Ok(text) => text::list(&text, offset.unwrap_or(1), limit.unwrap_or(2000), budget),
-                    Err(Problem::Rejected(why)) => Err(why),
+                    Err(Problem::Rejected(why) | Problem::Declined(why)) => Err(why),
                     Err(internal @ Problem::Internal(_)) => return Err(internal),
                 };
                 blocks.push(match listing {
@@ -170,7 +170,7 @@ fn content<'a>(context: &'a Context, path: &'a str) -> impl Stream<Item = anyhow
                 let next = offset + chunk.len() as u64;
                 Ok(Some((chunk, next)))
             }
-            Err(Problem::Rejected(why)) => Err(Refused(why).into()),
+            Err(Problem::Rejected(why) | Problem::Declined(why)) => Err(Refused(why).into()),
             Err(Problem::Internal(e)) => Err(e),
         }
     })

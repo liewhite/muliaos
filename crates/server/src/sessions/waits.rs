@@ -230,7 +230,7 @@ impl Sessions {
         let asked = self.answer_askers(tx, done, output)?;
         let tell = |wait: Wait| match &wait.what {
             What::Thread { agent, name, .. } => {
-                let text = match output.is_error {
+                let text = match output.ending.is_error() {
                     true => format!("agent {agent} 的 thread「{name}」没有做完：{}", output.text),
                     false => format!("agent {agent} 的 thread「{name}」做完了，回答：\n{}", output.text),
                 };

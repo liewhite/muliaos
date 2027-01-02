@@ -11,7 +11,7 @@ use common::world::World;
 use muliao_server::execution::SecretSource;
 use muliao_server::sessions::{self, SessionId, Snapshot};
 use muliao_server::signing::{Algorithm, Key};
-use muliao_server::tools::Output;
+use muliao_server::tools::{Ending, Output};
 use muliao_server::vault::Purpose;
 use serde_json::{Value, json};
 
@@ -117,8 +117,13 @@ fn the_user_fills_in_and_unlocks_secrets() {
         out[2].text.contains(&rev("open unlocked-value")) && out[3].text.contains(&rev("unlocked-value")),
         "{out:?}"
     );
-    assert!(out[4].text.contains("没有") && !out[5].is_error, "{out:?}");
-    assert!(out[6].is_error && out[6].text.contains("passkey") && out[7].is_error && out[7].text.contains("只能签名"));
+    assert!(out[4].text.contains("没有") && !out[5].ending.is_error(), "{out:?}");
+    assert!(
+        out[6].ending.is_error()
+            && out[6].text.contains("passkey")
+            && out[7].ending.is_error()
+            && out[7].text.contains("只能签名")
+    );
     never_stored(&w, &["filled-value", "unlocked-value", vectors()["ethKey"].as_str().unwrap()]);
     let seen = page.get(&format!("sessions?q={}", "given-in-chat"));
     assert!(!seen.to_string().contains("given-in-chat") || seen["sessions"] == json!([]), "{seen}");
@@ -221,9 +226,9 @@ fn keys_sign_without_leaving() {
         "{out:?}"
     );
     assert!(out[0].text.contains(signature) && out[5].text.contains(signature), "{out:?}");
-    assert!(out[1].is_error && out[4].is_error && out[4].text.contains("账户@主机"), "{out:?}");
+    assert!(out[1].ending.is_error() && out[4].ending.is_error() && out[4].text.contains("账户@主机"), "{out:?}");
     for done in [&out[3], &out[6]] {
-        assert!(!done.is_error && done.text.contains("证书已签好"), "{done:?}");
+        assert!(!done.ending.is_error() && done.text.contains("证书已签好"), "{done:?}");
         let path = done.text.split("钥匙：").nth(1).unwrap().split('（').next().unwrap();
         let seen = std::process::Command::new("ssh-keygen").args(["-L", "-f", &format!("{path}-cert.pub")]).output();
         assert!(String::from_utf8_lossy(&seen.unwrap().stdout).contains("user certificate"));
@@ -264,7 +269,7 @@ fn the_user_approves_scripts() {
     reply(&w, &page, id, json!({ "kind": "declined", "reason": "别" })).unwrap();
     let out = outputs(&w.rest(id));
     assert!(out[3..6].iter().all(|o| o.text.contains("ran a")), "{out:?}");
-    assert!(out[6].is_error && out[6].text.contains('别'));
+    assert!(out[6].ending == Ending::Declined && out[6].text.contains('别'), "{out:?}");
     let grants = page.get("skills/ops")["grants"].clone();
     assert_eq!(
         (&grants[0]["script"], &grants[0]["current"], grants.as_array().unwrap().len()),

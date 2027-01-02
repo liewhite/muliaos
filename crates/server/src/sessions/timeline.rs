@@ -51,7 +51,7 @@ pub fn first_progress(reply: &Reply) -> Vec<Progress> {
     let begin = match &reply.end {
         End::Model { stop: Stop::ToolUse, .. } => Progress::Waiting,
         End::Model { stop: Stop::Finished | Stop::Cut(_), .. } | End::Halted => Progress::Done {
-            output: Output::error("[没有执行：这条回复没有写完就断了，参数可能不完整。需要的话重新调用。]"),
+            output: Output::interrupted("[没有执行：这条回复没有写完就断了，参数可能不完整。需要的话重新调用。]"),
         },
     };
     calls(reply).map(|_| begin.clone()).collect()
@@ -117,10 +117,10 @@ pub fn messages(visible: &[Entry], ready: &Pictures) -> Vec<Message> {
             Body::Reply(reply) => {
                 messages.push(Message::Assistant(reply.turn.clone()));
                 let results = calls(reply).zip(progress).filter_map(|(call, progress)| match progress {
-                    Progress::Done { output: Output { text, is_error, pictures, .. } } => Some(UserPart::ToolResult {
+                    Progress::Done { output: Output { text, ending, pictures, .. } } => Some(UserPart::ToolResult {
                         call: call.id.clone(),
                         text: text.clone(),
-                        is_error: *is_error,
+                        is_error: ending.is_error(),
                         pictures: pictures.iter().filter_map(see).collect(),
                     }),
                     Progress::Waiting
@@ -208,6 +208,7 @@ const MOST_PICTURE_BYTES: usize = 20 << 20;
 mod tests {
     use super::*;
     use crate::models::{Turn, Usage};
+    use crate::tools::Ending;
 
     fn entry(body: Body, calls: Vec<Progress>) -> Entry {
         Entry { id: 0, at: 0, body, calls }
@@ -269,7 +270,9 @@ mod tests {
             let progress = first_progress(&reply(&["a", "b"], stop, 1));
             assert!(
                 progress.len() == 2
-                    && progress.iter().all(|p| matches!(p, Progress::Done { output } if output.is_error))
+                    && progress
+                        .iter()
+                        .all(|p| matches!(p, Progress::Done { output } if output.ending == Ending::Interrupted))
             );
         }
     }

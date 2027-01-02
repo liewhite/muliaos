@@ -10,7 +10,7 @@ use common::until;
 use common::world::World;
 use muliao_server::refused::Refused;
 use muliao_server::sessions::{self, Body, Mail, Progress, SessionError, SessionId, Snapshot, State};
-use muliao_server::tools::{CardReply, Output};
+use muliao_server::tools::{CardReply, Ending, Output};
 use serde_json::{Value, json};
 
 fn outputs(snapshot: &Snapshot) -> Vec<Output> {
@@ -63,9 +63,9 @@ fn a_skill_script_can_run_in_the_background() {
     fs::write(w.file("go"), "").unwrap();
     let done = w.rest(id);
     let out = outputs(&done);
-    assert!(out[3].is_error && out[3].text.contains("timeout"), "{out:?}");
-    assert!(out[4].is_error && out[4].text.contains("后台"), "{out:?}");
-    assert!(!out[5].is_error, "{out:?}");
+    assert!(out[3].ending.is_error() && out[3].text.contains("timeout"), "{out:?}");
+    assert!(out[4].ending.is_error() && out[4].text.contains("后台"), "{out:?}");
+    assert!(!out[5].ending.is_error(), "{out:?}");
     let report = mails(&done).into_iter().find(|m| m.contains("exit_code")).expect("it reports back");
     assert!(report.contains("exit_code: 0") && report.contains("helper a b") && report.contains("done"), "{report}");
     assert!(report.contains("skill tool 的 run.sh"), "{report}");
@@ -90,7 +90,7 @@ fn a_background_command_reports_back_across_a_restart() {
     let done = w.rest(id);
     assert_eq!(done.state, State::Idle);
     let out = outputs(&done);
-    assert!(out[1].text.contains("还在跑") && out[2].is_error, "{out:?}");
+    assert!(out[1].text.contains("还在跑") && out[2].ending.is_error(), "{out:?}");
     let report = &mails(&done)[1];
     assert!(report.contains("exit_code: 4") && report.contains("begun") && report.contains("oops"), "{report}");
     let log = report.split("~/").nth(1).unwrap().split(['\n', '"']).next().unwrap();
@@ -192,7 +192,7 @@ fn hands_work_to_other_agents() {
                 .entries
                 .iter()
                 .flat_map(|e| &e.calls)
-                .any(|p| matches!(p, Progress::Done { output } if output.is_error && output.text.contains("没在等")))
+                .any(|p| matches!(p, Progress::Done { output } if output.ending.is_error() && output.text.contains("没在等")))
         })
     });
     w.stop(thinking().unwrap());
@@ -203,8 +203,8 @@ fn hands_work_to_other_agents() {
     let done = w.see(id);
     let out = outputs(&done);
     assert_eq!((out[0].text.as_str(), out[2].text.as_str()), ("第一次", "第二次"), "the same thread goes on");
-    assert!(out[1].is_error && out[1].text.contains("停止"), "{out:?}");
-    assert!(out[3].is_error && out[3].text.contains("没这人"), "{out:?}");
+    assert!(out[1].ending == Ending::Interrupted && out[1].text.contains("停止"), "{out:?}");
+    assert!(out[3].ending.is_error() && out[3].text.contains("没这人"), "{out:?}");
     let back = mails(&done)[1..].join("\n");
     assert!(back.contains("「交回」做完了，回答：\n第一次") && back.contains("「失败」没有做完"), "{back}");
     assert_eq!(done.threads.len(), 5);
@@ -237,7 +237,7 @@ fn wakes_up_and_checks_on_time() {
     until("it wakes up", || mails(&w.see(id)).len() == 2);
     let done = w.rest(id);
     assert!(mails(&done)[1].contains("该看了") && done.waits.is_empty());
-    assert!(outputs(&done)[3].is_error);
+    assert!(outputs(&done)[3].ending.is_error());
 }
 
 fn png(seed: u8) -> Vec<u8> {
@@ -275,7 +275,7 @@ fn files_go_both_ways_and_pictures_are_seen() {
     let mail = Mail { attachments, ..Mail::user("看看") };
     let id = w.server.block(w.server.sessions.create(w.agent, None, mail)).unwrap();
     let out = outputs(&w.rest(id));
-    let errors: Vec<bool> = out.iter().map(|o| o.is_error).collect();
+    let errors: Vec<bool> = out.iter().map(|o| o.ending.is_error()).collect();
     assert_eq!(errors, [false, false, true, false, false, false, true], "{out:?}");
     assert!(fs::read(w.file("in/it's big.bin")).unwrap() == big && out[3].text.contains('2'), "{out:?}");
     assert!(out[4].pictures.len() == 1 && out[4].text.contains("plain"));

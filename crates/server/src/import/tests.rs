@@ -8,6 +8,7 @@ use super::*;
 use crate::library::{self, Spot};
 use crate::models::Part;
 use crate::sessions::{self, Body, Progress, SessionId, Source};
+use crate::tools::Ending;
 
 const CLIENT: &str = "11111111-2222-4333-8444-555555555555";
 /// 旧系统的表，只留搬的时候要读的列。
@@ -153,7 +154,7 @@ async fn moves_everything_and_starts_nothing() {
         let Body::Reply(reply) = &entries[2].body else { panic!() };
         assert_eq!(reply.model.to_string(), "claude:claude-x", "history keeps the old name");
         assert!(matches!(&reply.turn.parts[..], [Part::Opaque { .. }, Part::ToolCall(call)] if call.name == "mcp_x"));
-        let failed: Vec<_> = entries[3].calls.iter().map(|c| matches!(c, Progress::Done { output } if output.is_error)).collect();
+        let failed: Vec<_> = entries[3].calls.iter().map(|c| matches!(c, Progress::Done { output } if output.ending == Ending::Interrupted)).collect();
         assert_eq!(failed, [true, true], "one was running, one never began");
         assert!(matches!(&entries[4].body, Body::Mail(mail) if mail.text == "还在吗"));
         assert!(matches!(&entries[5].body, Body::Notice { .. }));

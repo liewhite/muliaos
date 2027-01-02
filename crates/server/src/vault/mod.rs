@@ -584,7 +584,7 @@ fn mismatch<T>() -> Result<T> {
 }
 
 fn declined(reason: &str) -> Problem {
-    rejected(match reason.trim() {
+    Problem::Declined(match reason.trim() {
         "" => "用户没有同意，没有做。别换个办法绕过去。".to_string(),
         reason => format!("用户没有同意，没有做：{reason}"),
     })

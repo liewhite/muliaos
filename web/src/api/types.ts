@@ -233,7 +233,8 @@ export type CallProgress = { "kind": "waiting" } | { "kind": "asking_user", card
 /**
  * 答复时带上，见 [`AnswerCard`]
  */
-mark: string, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, is_error: boolean, files: Array<File>, };
+mark: string, } | { "kind": "asking_thread", session: string, agent: string, name: string, } | { "kind": "acting" } | { "kind": "done", text: string, ending: Ending, files: Array<File>, };
+export type Ending = "done" | "refused" | "interrupted" | "declined";
 export type Live = { doing: Doing, 
 /**
  * 出了什么错，在等着重试

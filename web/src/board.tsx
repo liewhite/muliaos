@@ -945,7 +945,7 @@ function CommentBox({ act }: { act: (a: IssueAction) => Promise<unknown> }) {
   return (
     <Card>
       <div className="card__content">
-        <DraftBox draft={draft} label="评论" rows={3} placeholder="⌘↩ 发送" submit={post}>
+        <DraftBox draft={draft} label="评论" rows={3} verb="发送" submit={post}>
           <button type="button" disabled={!ready} onClick={post} className={buttonCls()}>
             {draft.busy && <Spinner />}
             发表评论

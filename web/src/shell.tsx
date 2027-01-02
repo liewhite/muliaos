@@ -288,7 +288,8 @@ export function PageHeader({ title, back, actions }: { title: ReactNode; back?: 
       {/* 手机上每个页面左上角都有管理菜单（二级页面也是，在返回前）；桌面端左侧栏已有同一个按钮 */}
       <IconBtn Icon={Menu} label="管理菜单" className="md:hidden" onClick={() => setDrawer(true)} />
       {back !== undefined && <IconBtn Icon={ChevronLeft} label="返回" to={back} />}
-      <h1 className="min-w-0 flex-1 truncate text-lg font-semibold">{title}</h1>
+      {/* 手机上窄，标题可以折成两行 */}
+      <h1 className="line-clamp-2 min-w-0 flex-1 text-base leading-snug font-semibold break-words md:line-clamp-1 md:text-lg">{title}</h1>
       <div className="flex items-center gap-2">{actions}</div>
     </header>
   )

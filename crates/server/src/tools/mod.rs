@@ -147,6 +147,8 @@ impl Plan {
 pub enum Problem {
     /// 参数不对、文件不存在等：告诉模型，由它改了再来
     Rejected(String),
+    /// 用户没同意：告诉模型，不要绕过去
+    Declined(String),
     /// 平台自己出了错：运行失败，让用户看见
     Internal(anyhow::Error),
 }
@@ -160,6 +162,7 @@ impl Problem {
     pub fn during(self, doing: impl std::fmt::Display) -> Self {
         match self {
             Self::Rejected(why) => Self::Rejected(format!("{doing}：{why}")),
+            Self::Declined(why) => Self::Declined(format!("{doing}：{why}")),
             Self::Internal(e) => Self::Internal(e),
         }
     }
@@ -348,11 +351,35 @@ pub enum Submitted {
     Refused(Output),
 }
 
+/// 一次调用怎么结束的。存库，改写法时要加一步迁移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    /// 做完了
+    Done,
+    /// 工具说不行：参数不对、没有权限、做不成
+    Refused,
+    /// 没做完就被打断：停止、重启、客户端中途退出、回复没写完
+    Interrupted,
+    /// 用户没同意
+    Declined,
+}
+
+impl Ending {
+    /// 对模型来说是不是出错。
+    pub fn is_error(self) -> bool {
+        match self {
+            Self::Done => false,
+            Self::Refused | Self::Interrupted | Self::Declined => true,
+        }
+    }
+}
+
 /// 给模型的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     pub text: String,
-    pub is_error: bool,
+    pub ending: Ending,
     /// 模型和用户都看的图片
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<File>,
@@ -363,11 +390,19 @@ pub struct Output {
 
 impl Output {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: false, pictures: vec![], shared: vec![] }
+        Self::ended(Ending::Done, text)
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self { is_error: true, ..Self::ok(text) }
+        Self::ended(Ending::Refused, text)
+    }
+
+    pub fn interrupted(text: impl Into<String>) -> Self {
+        Self::ended(Ending::Interrupted, text)
+    }
+
+    pub fn ended(ending: Ending, text: impl Into<String>) -> Self {
+        Self { text: text.into(), ending, pictures: vec![], shared: vec![] }
     }
 }
 
@@ -480,7 +515,14 @@ pub fn printed(Collected { head, omitted, tail }: &Collected) -> String {
 
 /// 一条命令的结局怎么说给模型。
 pub fn shell_output(settled: Settled<ShellDone>) -> Output {
-    done(settled).map_or_else(|not| not, |ran| Output::ok(describe(&ran)))
+    let ran = |ran: ShellDone| {
+        let ending = match ran.end {
+            ShellEnd::Exited { .. } | ShellEnd::Signaled { .. } | ShellEnd::TimedOut => Ending::Done,
+            ShellEnd::Canceled => Ending::Interrupted,
+        };
+        Output::ended(ending, describe(&ran))
+    };
+    done(settled).map_or_else(|not| not, ran)
 }
 
 fn write_output(settled: Settled<<WriteFiles as Primitive>::Done>, text: &str) -> Output {
@@ -527,22 +569,28 @@ fn mcp_output(settled: Settled<McpSaid>) -> McpOutput {
             McpPart::Image { media, data } => format!("[图片（{media}，{} 字节），这种格式看不了]", data.0.len()),
         });
     }
-    McpOutput { output: Output { is_error, ..Output::ok(lines.join("\n")) }, pictures }
+    let ending = if is_error { Ending::Refused } else { Ending::Done };
+    McpOutput { output: Output::ended(ending, lines.join("\n")), pictures }
 }
 
 /// 做成了的结果；没做成的给出说法。
 pub fn done<T>(settled: Settled<T>) -> Result<T, Output> {
-    let why = match settled {
+    let (ending, why) = match settled {
         Settled::Done(value) => return Ok(value),
-        Settled::Failed(Failure { effect, message }) => match effect {
-            Effect::Nothing => format!("没有做，什么都没改：{message}"),
-            Effect::Wrote(files) => format!("只写好了 {}，其余没动：{message}", files.join("、")),
-            Effect::Unknown => format!("已经动手但没做完，改了什么不知道，先核实：{message}"),
-        },
+        Settled::Failed(Failure { effect, message }) => (
+            Ending::Refused,
+            match effect {
+                Effect::Nothing => format!("没有做，什么都没改：{message}"),
+                Effect::Wrote(files) => format!("只写好了 {}，其余没动：{message}", files.join("、")),
+                Effect::Unknown => format!("已经动手但没做完，改了什么不知道，先核实：{message}"),
+            },
+        ),
         Settled::NotExecuted(why) => match why {
-            WhyNot::Canceled => "没有执行：开始之前就取消了。".into(),
-            WhyNot::SecretDenied(why) => format!("没有执行：{why}"),
-            WhyNot::Unreadable(why) => format!("没有执行：存下的请求读不出来（{why}）。需要的话重新调用。"),
+            WhyNot::Canceled => (Ending::Interrupted, "没有执行：开始之前就取消了。".into()),
+            WhyNot::SecretDenied(why) => (Ending::Refused, format!("没有执行：{why}")),
+            WhyNot::Unreadable(why) => {
+                (Ending::Refused, format!("没有执行：存下的请求读不出来（{why}）。需要的话重新调用。"))
+            }
         },
         Settled::Unknown(why) => {
             let why = match why {
@@ -552,10 +600,12 @@ pub fn done<T>(settled: Settled<T>) -> Result<T, Output> {
                 WhyUnknown::ServerRestarted => "平台中途重启过",
                 WhyUnknown::Abandoned => "已经要求结束，没有等它的结果",
             };
-            format!("不知道做成了没有：{why}。没有重新执行；它可能已经生效，甚至还在跑，先核实再决定要不要重做。")
+            let why =
+                format!("不知道做成了没有：{why}。没有重新执行；它可能已经生效，甚至还在跑，先核实再决定要不要重做。");
+            (Ending::Interrupted, why)
         }
     };
-    Err(Output::error(format!("[{why}]")))
+    Err(Output::ended(ending, format!("[{why}]")))
 }
 
 #[cfg(test)]

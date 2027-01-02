@@ -13,7 +13,7 @@ use crate::files::File;
 use crate::models::{ModelRef, Part, Stop, ToolCall, Turn, Usage};
 use crate::sessions::import::{self as sessions, Past, PastEntry};
 use crate::sessions::{Body, End, Mail, Reply, SessionId};
-use crate::tools::Output;
+use crate::tools::{Ending, Output};
 
 const LOST: &str = "[搬到新系统时这个调用还没做完，没有重新执行；它的副作用可能已经发生，先核实再决定要不要重做。]";
 const UNSTARTED: &str = "[没有执行：这条回复没有写完就断了，参数可能不完整。需要的话重新调用。]";
@@ -210,9 +210,9 @@ impl Converter<'_> {
                 Some(Call { state, result: None }) => {
                     let what = format!("会话 {session}：工具调用 {}（{state}）没有做完", call.name);
                     self.report.note(Section::Stopped, what);
-                    Ok(Output::error(LOST))
+                    Ok(Output::interrupted(LOST))
                 }
-                None => Ok(Output::error(UNSTARTED)),
+                None => Ok(Output::interrupted(UNSTARTED)),
             })
             .collect()
     }
@@ -242,7 +242,8 @@ impl Converter<'_> {
             }
             _ => Vec::new(),
         };
-        Ok(Output { text, is_error, pictures, shared })
+        let ending = if is_error { Ending::Refused } else { Ending::Done };
+        Ok(Output { text, ending, pictures, shared })
     }
 }
 

@@ -6,6 +6,7 @@ import { setBadge } from './device'
 import { useFetched } from './feed'
 import { type Route, routeOf, targetOf, url } from './route'
 import { CheckCheck, ChevronRight } from 'lucide-react'
+import { Markdown } from './markdown'
 import { Page } from './shell'
 import { Alert, buttonCls, Card, CenteredSpinner, EmptyHint, Link, time, useAction } from './ui'
 
@@ -87,7 +88,10 @@ function Item({ notice: { title, body, at, target, unread } }: { notice: Notice 
             )}
             <span className="truncate">{title}</span>
           </div>
-          <div className="mt-1 line-clamp-6 text-sm break-words whitespace-pre-wrap text-muted">{body}</div>
+          {/* 正文常写成 Markdown；整张卡是链接时里面的链接点不了，点哪都去卡指的地方 */}
+          <div className={`mt-1 max-h-40 overflow-hidden text-muted ${linked ? 'pointer-events-none' : ''}`}>
+            <Markdown text={body} />
+          </div>
           <div className="mt-1 text-xs text-muted">{time(at)}</div>
         </div>
         {linked && <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted" aria-hidden />}

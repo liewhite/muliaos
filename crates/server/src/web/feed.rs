@@ -17,8 +17,8 @@ use crate::tools::shown_args;
 const PACE: Duration = Duration::from_millis(80);
 /// 多久看一次在跑的命令的输出。
 const LOOK: Duration = Duration::from_secs(1);
-/// 列表变了，两次之间至少隔多久说：页面每次都要整个重新取。
-const LISTS: Duration = Duration::from_millis(400);
+/// 列表变了，两次之间至少隔多久说：页面每次都要整个重新取，agent 忙时库每秒变好几次。
+const LISTS: Duration = Duration::from_secs(2);
 
 pub type Sent = mpsc::Sender<Result<sse::Event, Infallible>>;
 

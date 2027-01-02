@@ -18,7 +18,7 @@ fn outputs(snapshot: &Snapshot) -> Vec<(String, bool)> {
     let calls = snapshot.entries.iter().flat_map(|e| &e.calls);
     calls
         .map(|progress| match progress {
-            Progress::Done { output } => (output.text.clone(), output.is_error),
+            Progress::Done { output } => (output.text.clone(), output.ending.is_error()),
             other => panic!("{other:?}"),
         })
         .collect()

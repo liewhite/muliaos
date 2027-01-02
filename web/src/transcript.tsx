@@ -1,6 +1,6 @@
 import { BellDot, CircleStop, GitBranch, Hourglass, Info } from 'lucide-react'
 import { memo, type ReactNode, useMemo, useState } from 'react'
-import type { CallProgress, File as Stored, Item, Piece, Running, Sender } from './api/types'
+import type { CallProgress, Ending, File as Stored, Item, Piece, Running, Sender } from './api/types'
 import { AskCard } from './card'
 import type { Now } from './conversation'
 import { Files } from './files'
@@ -214,16 +214,22 @@ function statusOf(p: CallProgress | null): Status {
     case 'waiting':
       return { label: '待执行', moving: false, pressing: 3 }
     case 'done':
-      return p.is_error ? { label: '被退回', moving: false, pressing: 9 } : { label: '完成', moving: false, pressing: 9 }
+      return { label: ENDED[p.ending], moving: false, pressing: 9 }
   }
 }
+
+const ENDED: Record<Ending, string> = { done: '完成', refused: '被退回', interrupted: '被打断', declined: '没批准' }
 
 /** 连续的工具调用收成一组，默认折叠；标题汇总步骤数与状态。交给用户的文件、在等的 thread 是成果，显示在组下方。 */
 function Process({ steps }: { steps: Step[] }) {
   const statuses = steps.map((s) => ({ s, st: statusOf(s.progress) }))
   const pressing = statuses.filter(({ st }) => st.pressing < 9).sort((a, b) => a.st.pressing - b.st.pressing)[0]
-  const rejected = statuses.filter(({ st }) => st.label === '被退回').length
-  const summary = pressing !== undefined ? `${pressing.st.label}：${pressing.s.name}` : ['完成', ...(rejected > 0 ? [`${rejected} 次被退回`] : [])].join(' · ')
+  const endings = steps.flatMap((s) => (s.progress.kind === 'done' && s.progress.ending !== 'done' ? [s.progress.ending] : []))
+  const counted = (['refused', 'interrupted', 'declined'] as const).flatMap((e) => {
+    const n = endings.filter((x) => x === e).length
+    return n > 0 ? [`${n} 次${ENDED[e]}`] : []
+  })
+  const summary = pressing !== undefined ? `${pressing.st.label}：${pressing.s.name}` : ['完成', ...counted].join(' · ')
   const files = steps.flatMap((s) => (s.progress.kind === 'done' ? s.progress.files : []))
   return (
     <div className="flex flex-col gap-1.5 self-stretch">
@@ -287,7 +293,7 @@ function Call({ name, args, progress, output }: { name: string; args: string; pr
 function ToolDetail({ args, progress, output }: { args: string; progress: CallProgress | null; output: string | undefined }) {
   const [raw, setRaw] = useState(false)
   const parsed = json(args)
-  const failed = progress?.kind === 'done' && progress.is_error
+  const failed = progress?.kind === 'done' && progress.ending !== 'done'
   const result = progress?.kind === 'done' ? progress.text : output
   const fields = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
   const command = typeof fields?.['command'] === 'string' ? fields['command'] : null

@@ -25,7 +25,7 @@ use crate::db::After;
 use crate::mcp::Offers;
 use crate::models::{self, ModelError, ModelRef, Part, Stop, ToolCall, Turn};
 use crate::refused::{self, Refused};
-use crate::tools::{Ask, Background, Context, Order, Output, Plan, Problem, Submitted, Tool};
+use crate::tools::{Ask, Background, Context, Ending, Order, Output, Plan, Problem, Submitted, Tool};
 
 /// 一时的失败，第一次等多久再试，以后翻倍。
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -423,6 +423,9 @@ impl Sessions {
                     Err(Problem::Rejected(why)) => {
                         return self.save(id, move |tx| finish(tx, Output::error(why))).await;
                     }
+                    Err(Problem::Declined(why)) => {
+                        return self.save(id, move |tx| finish(tx, Output::ended(Ending::Declined, why))).await;
+                    }
                     Err(Problem::Internal(e)) => return Err(e.context(format!("工具 {name}"))),
                 };
                 let execution = self.engine().execution.clone();
@@ -505,9 +508,9 @@ impl Sessions {
                     let output = match progress {
                         Progress::Done { .. } => continue,
                         Progress::Waiting | Progress::Answered { .. } => {
-                            Output::error("[没有执行：这次运行被停止了。]")
+                            Output::interrupted("[没有执行：这次运行被停止了。]")
                         }
-                        Progress::Asking { .. } => Output::error("[没有等到答复：这次运行被停止了。]"),
+                        Progress::Asking { .. } => Output::interrupted("[没有等到答复：这次运行被停止了。]"),
                         Progress::Acting { running } => {
                             let (output, notice) = running.abandon(&me.engine().execution, tx)?;
                             after = after.and(notice.into());
@@ -526,7 +529,7 @@ impl Sessions {
             store::set_state(tx, id, &Stored::Idle)?;
             store::set_compact(tx, id, false)?;
             store::set_awaited(tx, id, false)?;
-            let told = me.answer_waiters(tx, id, &Output::error("它被停止了，没有做完。"))?;
+            let told = me.answer_waiters(tx, id, &Output::interrupted("它被停止了，没有做完。"))?;
             let settled = After::new(move || {
                 me.lives().remove(&id);
                 me.tell(id, Changed::Saved);

@@ -10,7 +10,7 @@ use crate::files;
 use crate::models::{Part, Stop};
 use crate::notices::Target;
 use crate::sessions::{self, Body, End, Entry, Mail, Origin, Progress, Snapshot, Source, Wait, What};
-use crate::tools::{Answer, Ask, Card, Output, shown_args};
+use crate::tools::{Answer, Ask, Card, Ending, Output, shown_args};
 use crate::vault;
 
 #[derive(Debug, Serialize, TS)]
@@ -367,7 +367,7 @@ pub enum CallProgress {
     /// `files`：给用户看的图片和文件
     Done {
         text: String,
-        is_error: bool,
+        ending: Ending,
         files: Vec<File>,
     },
 }
@@ -436,8 +436,8 @@ impl From<Progress> for CallProgress {
                 Self::AskingThread { session: session.to_string(), agent, name }
             }
             Progress::Acting { .. } => Self::Acting,
-            Progress::Done { output: Output { text, is_error, pictures, shared } } => {
-                Self::Done { text, is_error, files: shown(pictures.into_iter().chain(shared).collect()) }
+            Progress::Done { output: Output { text, ending, pictures, shared } } => {
+                Self::Done { text, ending, files: shown(pictures.into_iter().chain(shared).collect()) }
             }
         }
     }
@@ -560,6 +560,7 @@ mod tests {
             ReplyEnd,
             Piece,
             CallProgress,
+            Ending,
             Live,
             Doing,
             Grown,

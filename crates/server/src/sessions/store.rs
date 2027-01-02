@@ -23,6 +23,7 @@ pub const SCHEMA: crate::db::Schema = crate::db::Schema {
         include_str!("past_usage.sql"),
         include_str!("mcp.sql"),
         include_str!("origin.sql"),
+        include_str!("ending.sql"),
     ],
 };
 
@@ -540,6 +541,7 @@ mod tests {
     use super::*;
     use crate::db::{Db, Schema};
     use crate::models::{Stop, Turn};
+    use crate::tools::{Answer, Ending};
 
     #[tokio::test]
     async fn the_size_counts_the_context_since_the_last_summary_and_all_usage() {
@@ -588,7 +590,7 @@ mod tests {
     async fn an_unknown_source_stops_the_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
-        let steps = SCHEMA.steps.len() - 1;
+        let steps = before(include_str!("origin.sql"));
         let old =
             Db::migrate(&path, &[usage::SCHEMA, Schema { domain: "sessions", steps: &SCHEMA.steps[..steps] }]).unwrap();
         let (agent, id) = (AgentId::new(), SessionId(uuid::Uuid::new_v4()));
@@ -611,7 +613,7 @@ mod tests {
     async fn old_mails_learn_where_they_came_from() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
-        let steps = SCHEMA.steps.len() - 1;
+        let steps = before(include_str!("origin.sql"));
         let old =
             Db::migrate(&path, &[usage::SCHEMA, Schema { domain: "sessions", steps: &SCHEMA.steps[..steps] }]).unwrap();
         let labels = [
@@ -662,11 +664,76 @@ mod tests {
             .iter()
             .map(|e| match &e.body {
                 Body::Mail(mail) => origin(&mail.source),
-                _ => None,
+                Body::Context { .. } | Body::Reply(_) | Body::Summary { .. } | Body::Notice { .. } => None,
             })
             .collect();
         assert_eq!(seen, labels.map(|(_, o)| Some(o)));
         assert_eq!(queued.iter().map(|m| origin(&m.source)).collect::<Vec<_>>(), [Some(Origin::Issue), None]);
+    }
+
+    /// 这一步之前有几步。
+    fn before(step: &str) -> usize {
+        SCHEMA.steps.iter().position(|s| *s == step).unwrap()
+    }
+
+    #[tokio::test]
+    async fn old_calls_learn_how_they_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let steps = before(include_str!("ending.sql"));
+        let old =
+            Db::migrate(&path, &[usage::SCHEMA, Schema { domain: "sessions", steps: &SCHEMA.steps[..steps] }]).unwrap();
+        let said = [
+            ("exit_code: 0", false, Ending::Done),
+            ("killed: canceled\nx", false, Ending::Interrupted),
+            ("没有这个文件", true, Ending::Refused),
+            ("[没有执行：这次运行被停止了。]", true, Ending::Interrupted),
+            ("[不知道做成了没有：平台中途重启过。]", true, Ending::Interrupted),
+            ("[没有执行：这条回复没有写完就断了，参数可能不完整。]", true, Ending::Interrupted),
+            ("跑脚本：用户没有同意，没有做：别", true, Ending::Declined),
+        ];
+        let (agent, id) = (AgentId::new(), SessionId(uuid::Uuid::new_v4()));
+        old.write(move |tx| {
+            create(tx, id, agent, None)?;
+            let reply = serde_json::json!({ "kind": "notice", "text": "n" });
+            tx.execute(
+                "INSERT INTO entry (session_id, body, summary, created_at) VALUES (?1, ?2, FALSE, 7)",
+                (id.to_string(), reply.to_string()),
+            )?;
+            let entry = tx.last_insert_rowid();
+            for (position, (text, is_error, _)) in said.iter().enumerate() {
+                let done = serde_json::json!({ "kind": "done", "output": { "text": text, "is_error": is_error } });
+                tx.execute(
+                    "INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, 0)",
+                    (entry, position, done.to_string()),
+                )?;
+            }
+            let output = serde_json::json!({ "text": "它被停止了，没有做完。", "is_error": true });
+            let answered = serde_json::json!({ "kind": "answered", "answer": { "kind": "thread", "output": output } });
+            tx.execute(
+                "INSERT INTO tool_call (entry_id, position, progress, open) VALUES (?1, ?2, ?3, 1)",
+                (entry, said.len(), answered.to_string()),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(old);
+        let new = Db::migrate(&path, &[usage::SCHEMA, SCHEMA]).unwrap();
+        let calls = new.read(move |tx| Ok(entries(tx, id, 0)?.remove(0).calls)).await.unwrap();
+        let endings: Vec<_> = calls
+            .iter()
+            .map(|p| match p {
+                Progress::Done { output } => output.ending,
+                Progress::Answered { answer: Answer::Thread { output } } => output.ending,
+                other @ (Progress::Waiting
+                | Progress::Asking { .. }
+                | Progress::Answered { .. }
+                | Progress::Acting { .. }) => panic!("{other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = said.iter().map(|(.., e)| *e).chain([Ending::Interrupted]).collect();
+        assert_eq!(endings, expected);
     }
 
     #[tokio::test]

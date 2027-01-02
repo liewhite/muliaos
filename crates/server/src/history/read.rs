@@ -94,8 +94,8 @@ fn split(Entry { at, body, calls, .. }: Entry) -> Vec<Item> {
                 let about = Some(call.name);
                 items.push(Item { at, kind: Kind::Call, about: about.clone(), text });
                 match calls.next() {
-                    Some(Progress::Done { output: Output { text, is_error, .. } }) => {
-                        let kind = if is_error { Kind::Error } else { Kind::Result };
+                    Some(Progress::Done { output: Output { text, ending, .. } }) => {
+                        let kind = if ending.is_error() { Kind::Error } else { Kind::Result };
                         items.push(Item { at, kind, about, text });
                     }
                     Some(

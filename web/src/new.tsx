@@ -43,7 +43,7 @@ export function New({ agents, agent: asked }: { agents: Agent[]; agent?: string 
           <form onSubmit={start} className="card__content flex flex-col gap-4">
             <AgentPicker label="Agent" value={agent.id} onChange={choose} agents={agents} keyOf={(a) => a.id} />
             <ModelChoice model={model} setModel={setModel} />
-            <DraftBox draft={draft} label="消息" rows={6} autoFocus placeholder="⌘↩ 开始" submit={start}>
+            <DraftBox draft={draft} label="消息" rows={6} autoFocus verb="开始" submit={start}>
               <Voice onText={(said) => draft.setText((was) => (was.trim() === '' ? said : `${was.trimEnd()} ${said}`))} />
               <button type="submit" disabled={!ready} className={buttonCls()}>
                 {draft.busy && <Spinner />}

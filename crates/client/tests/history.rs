@@ -33,7 +33,7 @@ fn call(w: &World, agent: AgentId, tool: &str, args: Value) -> (String, bool) {
     let done = w.rest(w.open_with(agent, &format!("{tool}{args}")));
     let progress = done.entries.iter().flat_map(|e| &e.calls).next().expect("it called the tool").clone();
     let Progress::Done { output } = progress else { panic!("{progress:?}") };
-    (output.text, output.is_error)
+    (output.text, output.ending.is_error())
 }
 
 fn ok(w: &World, tool: &str, args: Value) -> String {
