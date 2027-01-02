@@ -309,7 +309,8 @@ pub fn edit_file() -> Tool {
         "改文件的一部分。每处修改用 old_text 定位（逐字一致、恰好出现一次，除非 replace_all），\
          或用 start_line + end_line + anchor 定位整行（anchor 是第 start_line 行的全文，防止按过时的行号改错）。\
          可以一次改多处、多个文件：按顺序执行，old_text 在前面的修改之后的内容里找，行号和 anchor 总是指这次调用之前的文件。\
-         任何一处失败，所有文件都不写。成功后回显每个文件改动处及上下文（`cat -n` 格式）。",
+         任何一处失败，所有文件都不写。成功后回显每个文件改动处及上下文（`cat -n` 格式）。\
+         删或换一整块时，先用 read_file 拿到行号，再按 start_line + end_line + anchor 定位，不用把整块原文抄进 old_text。",
         Order::InTurn,
         |EditArgs { edits }, context| async move {
             if edits.is_empty() {

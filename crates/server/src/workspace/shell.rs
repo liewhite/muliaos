@@ -61,7 +61,8 @@ pub fn run_shell(vault: Vault) -> Tool {
          要跑很久或想边跑边做别的，用 background=true：立即返回任务号，没有时限，全部输出写进日志文件，结束时退出码和最后的输出\
          作为消息回到这个会话，期间会话处于等待中；用 job_status 看进度、job_kill 结束。\
          同一条回复里相邻的几个 run_shell 会同时执行，有先后依赖的写在一条命令里，或分几次调用。\
-         secrets 里的名字作为同名环境变量注入，输出里出现的值会被打码。",
+         secrets 里的名字作为同名环境变量注入，输出里出现的值会被打码。\
+         heredoc 的内容里本身含有结束标记（如 EOF）时换一个不会出现的标记，否则内容会在那一行被截断。",
         Order::Concurrent,
         move |Args { command, timeout, background, heartbeat_seconds, secrets }, context| {
             let vault = vault.clone();
