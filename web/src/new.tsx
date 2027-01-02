@@ -7,8 +7,8 @@ import { Avatar, Composer, Link } from './ui'
 
 const LAST = 'muliao.agent'
 
-export function New({ agents }: { agents: Agent[] }) {
-  const [chosen, choose] = useState<string | null>(null)
+export function New({ agents, agent: asked }: { agents: Agent[]; agent?: string | undefined }) {
+  const [chosen, choose] = useState<string | null>(asked ?? null)
   const [last] = useState(() => localStorage.getItem(LAST))
   const [model, setModel] = useState('')
   // 自己选的，默认的，上次用的，第一个

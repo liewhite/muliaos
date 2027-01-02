@@ -1,6 +1,7 @@
-import { type FormEvent, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ChevronDown, CircleAlert, type LucideIcon, Plus, Search } from 'lucide-react'
+import { createContext, type FormEvent, type KeyboardEvent, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { reason, upload } from './api/client'
-import type { File as Stored, Say } from './api/types'
+import type { Agent, File as Stored, Say } from './api/types'
 import { go, type Route, url } from './route'
 import { Voice } from './voice'
 
@@ -23,69 +24,435 @@ export function useAction() {
   return { busy, error, run }
 }
 
-export function Alert({ children }: { children: ReactNode }) {
+// ---- 按钮、卡片、标签：HeroUI 的类，写法同旧版 ----
+
+export type Variant = 'primary' | 'secondary' | 'tertiary' | 'outline' | 'ghost' | 'danger' | 'danger-soft'
+export type Size = 'sm' | 'md' | 'lg'
+export type Tone = 'default' | 'accent' | 'success' | 'warning' | 'danger'
+
+export const buttonCls = (variant: Variant = 'primary', size: Size = 'md', iconOnly = false) =>
+  `button button--${size} button--${variant}${iconOnly ? ' button--icon-only' : ''}`
+
+/** 代码/日志块的统一样式。 */
+export const CODE_BLOCK = 'my-1 max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-secondary p-2 font-mono text-xs text-foreground'
+
+/** 只有图标的按钮；给了 `to` 就是站内链接。 */
+export function IconBtn({
+  Icon,
+  label,
+  variant = 'ghost',
+  size = 'sm',
+  iconCls = 'size-5',
+  className = '',
+  disabled = false,
+  to,
+  onClick,
+}: {
+  Icon: LucideIcon
+  label: string
+  variant?: Variant
+  size?: Size
+  iconCls?: string
+  className?: string
+  disabled?: boolean
+  to?: Route
+  onClick?: () => void
+}) {
+  const cls = `${buttonCls(variant, size, true)} ${className}`
+  const icon = <Icon className={iconCls} aria-hidden />
+  if (to !== undefined)
+    return (
+      <Link to={to} label={label} className={cls}>
+        {icon}
+      </Link>
+    )
   return (
-    <div role="alert" className="alert alert--danger">
-      <div className="alert__content min-w-0 whitespace-pre-wrap break-words">{children}</div>
+    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className={cls}>
+      {icon}
+    </button>
+  )
+}
+
+export function Card({ className = '', children }: { className?: string; children: ReactNode }) {
+  return <div className={`card card--default ${className}`}>{children}</div>
+}
+
+/** 整张可点、打开详情的列表卡片；`active`（右侧正打开的就是它）时加强调色环。 */
+export function LinkCard({ to, active = false, className = '', children }: { to: Route; active?: boolean; className?: string; children: ReactNode }) {
+  return (
+    <Link to={to} current={active} className="block">
+      <Card className={`transition-colors hover:bg-surface-hover ${active ? 'ring-2 ring-accent' : ''} ${className}`}>{children}</Card>
+    </Link>
+  )
+}
+
+export function Chip({ tone = 'default', look = 'soft', size = 'sm', className = '', children }: { tone?: Tone; look?: 'soft' | 'secondary'; size?: Size; className?: string; children: ReactNode }) {
+  return (
+    <span className={`chip chip--${tone} chip--${size} chip--${look} ${className}`}>
+      <span className="chip__label">{children}</span>
+    </span>
+  )
+}
+
+/** 行内的一小段代码（编号、cron、引用）：灰底等宽字。 */
+export function Code({ className = '', children }: { className?: string; children: ReactNode }) {
+  return <code className={`rounded bg-surface-secondary px-1.5 py-0.5 font-mono ${className}`}>{children}</code>
+}
+
+/** 卡片网格：按容器宽度自动排列，宽屏一行 3–4 张。 */
+export function CardGrid({ children }: { children: ReactNode }) {
+  return <div className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">{children}</div>
+}
+
+function Indicator({ expanded, className }: { expanded: boolean; className: string }) {
+  return (
+    <svg className={`disclosure__indicator ${className}`} viewBox="0 0 16 16" fill="none" width="16" height="16" data-expanded={expanded} aria-hidden>
+      <path
+        d="M2.97 5.47a.75.75 0 0 1 1.06 0L8 9.44l3.97-3.97a.75.75 0 1 1 1.06 1.06l-4.5 4.5a.75.75 0 0 1-1.06 0l-4.5-4.5a.75.75 0 0 1 0-1.06"
+        fill="currentColor"
+      />
+    </svg>
+  )
+}
+
+/** 可折叠的一块。内容只在展开时挂上。 */
+export function Disclosure({
+  defaultOpen = false,
+  triggerCls,
+  bodyCls,
+  indicatorCls = 'ml-auto',
+  indicatorFirst = false,
+  trigger,
+  children,
+}: {
+  defaultOpen?: boolean
+  triggerCls: string
+  bodyCls: string
+  indicatorCls?: string
+  indicatorFirst?: boolean
+  trigger: ReactNode
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  const ind = <Indicator expanded={open} className={indicatorCls} />
+  return (
+    <div className="disclosure">
+      <h3 className="disclosure__heading">
+        <button type="button" className={`disclosure__trigger ${triggerCls}`} aria-expanded={open} onClick={() => setOpen(!open)}>
+          {indicatorFirst ? (
+            <>
+              {ind}
+              {trigger}
+            </>
+          ) : (
+            <>
+              {trigger}
+              {ind}
+            </>
+          )}
+        </button>
+      </h3>
+      {open && (
+        <div className="disclosure__content" data-expanded="true" style={{ height: 'auto' }}>
+          <div className={`disclosure__body ${bodyCls}`}>{children}</div>
+        </div>
+      )}
     </div>
   )
 }
 
-export function Spinner() {
-  return <span role="status" aria-label="进行中" className="inline-block size-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent opacity-70" />
+/** 列表里可折叠的一组（一个 agent 的触发器、一个分组的 agent）：组头靠左，强调色竖条 + 加粗大字。 */
+export function GroupSection({ name, count, defaultOpen = true, children }: { name: string; count: number; defaultOpen?: boolean; children: ReactNode }) {
+  return (
+    <Disclosure
+      defaultOpen={defaultOpen}
+      triggerCls="flex w-full items-center gap-2 border-l-4 border-accent py-1 pl-2 text-base font-semibold"
+      bodyCls="pt-2"
+      indicatorCls="ms-0"
+      indicatorFirst
+      trigger={
+        <>
+          <span className="truncate">{name}</span>
+          <Chip>{count}</Chip>
+        </>
+      }
+    >
+      {children}
+    </Disclosure>
+  )
 }
 
-export function Link({ to, className, current = false, children }: { to: Route; className: string; current?: boolean; children: ReactNode }) {
+/** 可折叠的一张卡片（「新建 xxx」表单、「已结束」的列表）：默认收起，内容展开时才挂上。 */
+export function CollapsibleCard({ title, Icon = Plus, children }: { title: string; Icon?: LucideIcon; children: ReactNode }) {
+  return (
+    <Card>
+      <Disclosure
+        triggerCls="flex w-full items-center gap-2 px-1 font-medium"
+        bodyCls="flex flex-col gap-4 pt-4"
+        trigger={
+          <>
+            <Icon className="size-4" aria-hidden />
+            {title}
+          </>
+        }
+      >
+        {children}
+      </Disclosure>
+    </Card>
+  )
+}
+
+/** 虚线框、默认收起的一块（会话里的工具调用、事件）：标题行整行可点，右边的箭头随展开翻转；内容只在展开时挂上。 */
+export function Fold({ title, lead, className = '', defaultOpen = false, children }: { title: ReactNode; lead?: ReactNode; className?: string; defaultOpen?: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <div className={`rounded-xl border border-dashed border-separator px-3 py-1.5 text-sm text-muted ${className}`}>
+      <div className="flex items-center gap-2">
+        {lead}
+        <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {title}
+          <ChevronDown className={`size-4 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
+        </button>
+      </div>
+      {open && <div className="pt-1">{children}</div>}
+    </div>
+  )
+}
+
+// ---- 状态展示 ----
+
+/** 提示框：图标、标题、说明。 */
+export function Notice({ tone, Icon, title, className = '', children }: { tone: Tone; Icon: LucideIcon; title?: ReactNode; className?: string; children?: ReactNode }) {
+  return (
+    <div role="alert" className={`alert alert--${tone} ${className}`}>
+      <div className="alert__indicator">
+        <Icon className="size-5" aria-hidden />
+      </div>
+      <div className="alert__content min-w-0">
+        {title !== undefined && <div className="alert__title">{title}</div>}
+        {children !== undefined && <div className="alert__description whitespace-pre-wrap break-words">{children}</div>}
+      </div>
+    </div>
+  )
+}
+
+/** 出错：红色提示框。 */
+export function Alert({ title = '出错了', children }: { title?: string; children: ReactNode }) {
+  return (
+    <Notice tone="danger" Icon={CircleAlert} title={title}>
+      {children}
+    </Notice>
+  )
+}
+
+export function Spinner({ size = 'sm', accent = false }: { size?: 'sm' | 'md' | 'lg'; accent?: boolean }) {
+  return (
+    <span className={`spinner spinner--${size} ${accent ? 'spinner--accent' : 'spinner--current'}`} role="status" aria-label="加载中">
+      <svg className="size-full" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" opacity="0.25" />
+        <path d="M22 12a10 10 0 0 1-10 10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+      </svg>
+    </span>
+  )
+}
+
+export function EmptyHint({ children }: { children: ReactNode }) {
+  return <p className="py-10 text-center text-sm text-muted">{children}</p>
+}
+
+export function CenteredSpinner() {
+  return (
+    <div className="flex justify-center py-10">
+      <Spinner size="md" />
+    </div>
+  )
+}
+
+export function Link({
+  to,
+  className,
+  current = false,
+  label,
+  onClick,
+  children,
+}: {
+  to: Route
+  className: string
+  current?: boolean
+  label?: string
+  onClick?: () => void
+  children: ReactNode
+}) {
   const follow = (e: React.MouseEvent) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
     e.preventDefault()
+    onClick?.()
     go(to)
   }
   return (
-    <a href={url(to)} onClick={follow} aria-current={current ? 'page' : undefined} className={className}>
+    <a href={url(to)} onClick={follow} aria-current={current ? 'page' : undefined} aria-label={label} title={label} className={className}>
       {children}
     </a>
   )
 }
 
-export function Avatar({ name }: { name: string }) {
+// ---- agent 头像与配色 ----
+
+/** 全站的 agent 列表（按创建顺序），头像和负责项目的颜色按它取。 */
+export const AgentsContext = createContext<Agent[]>([])
+
+/** 相邻两个 agent 的色相间隔：黄金角，每加一个 agent 都落在已有色相间较大的空隙里。 */
+const GOLDEN_ANGLE = 137.508
+
+/** 色相（0–360）：按 agent 在列表里的位置依次取黄金角；不在列表里（已删除）时为 null（不着色）。 */
+export function hueOf(agents: Agent[], who: string): number | null {
+  const rank = agents.findIndex((a) => a.id === who || a.name === who)
+  return rank < 0 ? null : Math.round((rank * GOLDEN_ANGLE) % 360)
+}
+
+/** 配合 owner-color 类（styles.css）得到 --owner-fg / --owner-bg。 */
+export function ownerStyle(hue: number | null): React.CSSProperties | undefined {
+  return hue === null ? undefined : ({ '--owner-hue': hue } as React.CSSProperties)
+}
+
+export function useHue(who: string): number | null {
+  return hueOf(useContext(AgentsContext), who)
+}
+
+/** 名字的第一个字（按码点取，emoji 不被截半；拉丁字母转大写）。 */
+export const initial = (name: string) => ([...name][0] ?? '?').toUpperCase()
+
+/** agent 头像：名字首字，底色是这个 agent 的颜色。`who`：agent 的编号或名字。 */
+export function Avatar({ name, who = name, className = 'size-9' }: { name: string; who?: string; className?: string }) {
+  const hue = useHue(who)
   return (
-    <span aria-hidden className="flex size-9 shrink-0 items-center justify-center rounded-full bg-accent/10 font-medium text-accent">
-      {[...name][0] ?? '?'}
+    <span
+      aria-hidden
+      style={ownerStyle(hue)}
+      className={`owner-color relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-(--owner-bg) font-semibold text-(--owner-fg) select-none ${className}`}
+    >
+      {initial(name)}
     </span>
   )
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+// ---- 表单 ----
+
+/** 表单字段。表单都放在卡片或底部栏（surface 背景）上，统一用 secondary 变体。 */
+export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
-    <label className="flex flex-col gap-1 text-sm">
-      <span className="font-medium">{label}</span>
+    <label className="flex w-full flex-col gap-1">
+      <span className="label">{label}</span>
       {children}
-      {hint !== undefined && <span className="text-xs text-muted">{hint}</span>}
+      {hint !== undefined && <span className="description">{hint}</span>}
     </label>
   )
 }
 
-export function Select<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (value: T) => void }) {
+export const INPUT = 'input input--secondary input--full-width'
+export const TEXTAREA = 'textarea textarea--secondary textarea--full-width'
+
+/** 搜索框：左边放大镜，没有可见标签（`label` 是读屏名称）。 */
+export function SearchBox({ label, value, placeholder, onChange, autoFocus = false }: { label: string; value: string; placeholder: string; onChange: (v: string) => void; autoFocus?: boolean }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value as T)} className="input input--primary w-full">
-      {options.map(([value, label]) => (
-        <option key={value} value={value}>
-          {label}
-        </option>
-      ))}
-    </select>
+    <div className="relative">
+      <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted" aria-hidden />
+      <input type="search" aria-label={label} placeholder={placeholder} value={value} autoFocus={autoFocus} onChange={(e) => onChange(e.target.value)} className={`${INPUT} pl-9`} />
+    </div>
   )
 }
 
-/** 左边列表、右边内容；窄屏只显示一个。`open`：右边开着东西。 */
-export function Panes({ label, list, open, children }: { label: string; list: ReactNode; open: boolean; children: ReactNode }) {
+export function Select<T extends string>({ value, options, onChange, label }: { value: T; options: [T, string][]; onChange: (value: T) => void; label?: string }) {
   return (
-    <div className="flex min-h-0 flex-1">
-      <nav aria-label={label} className={`w-full flex-col md:flex md:w-80 md:shrink-0 md:border-r md:border-separator ${open ? 'hidden' : 'flex'}`}>
+    <div className="relative">
+      <select value={value} aria-label={label} onChange={(e) => onChange(e.target.value as T)} className={`${INPUT} appearance-none pr-9`}>
+        {options.map(([value, label]) => (
+          <option key={value} value={value}>
+            {label}
+          </option>
+        ))}
+      </select>
+      <ChevronDown className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-muted" aria-hidden />
+    </div>
+  )
+}
+
+/** 单选切换（列表筛选等）。 */
+export function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: [T, ReactNode][]; onChange: (v: T) => void }) {
+  return (
+    <div className="toggle-button-group toggle-button-group--horizontal" role="radiogroup" aria-label={label}>
+      {options.map(([id, text]) => (
+        <button
+          key={id}
+          type="button"
+          role="radio"
+          aria-checked={value === id}
+          data-selected={value === id}
+          onClick={() => onChange(id)}
+          className="toggle-button toggle-button--default toggle-button--sm"
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** 标签页（HeroUI Tabs 的 secondary 外观）。只画标签栏；面板由调用方按选中值显示。 */
+export function Tabs<T extends string>({ label, value, tabs, onChange }: { label: string; value: T; tabs: [T, ReactNode][]; onChange: (v: T) => void }) {
+  return (
+    <div className="tabs tabs--secondary" data-orientation="horizontal">
+      <div className="tabs__list-container overflow-x-auto">
+        <div className="tabs__list" role="tablist" aria-label={label} data-orientation="horizontal">
+          {tabs.map(([id, text]) => (
+            <div
+              key={id}
+              role="tab"
+              tabIndex={value === id ? 0 : -1}
+              aria-selected={value === id}
+              data-selected={value === id}
+              onClick={() => onChange(id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  onChange(id)
+                }
+              }}
+              className="tabs__tab whitespace-nowrap"
+            >
+              {text}
+              {value === id && <div className="tabs__indicator" />}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 开关。`label` 描述它控制什么（读屏名称），状态由开关本身表达。 */
+export function Switch({ label, checked, onChange, disabled = false, showLabel = false }: { label: string; checked: boolean; onChange: (on: boolean) => void; disabled?: boolean; showLabel?: boolean }) {
+  return (
+    <div className="switch switch--sm" data-selected={checked}>
+      <label className="switch__content">
+        <input type="checkbox" role="switch" className="sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+        <span className="switch__control" data-selected={checked}>
+          <span className="switch__thumb" data-selected={checked} />
+        </span>
+        <span className={showLabel ? 'label text-sm' : 'label sr-only'}>{label}</span>
+      </label>
+    </div>
+  )
+}
+
+/** 左边列表、右边内容：宽屏左列表右详情；窄屏只显示其一，打开详情时列表隐藏。`listWidth`：宽屏时列表的宽度。 */
+export function Panes({ label, list, open, empty, listWidth = 'xl:w-96', children }: { label: string; list: ReactNode; open: boolean; empty?: string; listWidth?: string; children?: ReactNode }) {
+  return (
+    <div className="flex h-full">
+      <nav aria-label={label} className={`h-full min-w-0 flex-col xl:flex ${listWidth} xl:flex-none xl:border-r xl:border-separator ${open ? 'hidden' : 'flex flex-1'}`}>
         {list}
       </nav>
-      <main className={`min-w-0 flex-1 ${open ? '' : 'hidden md:block'}`}>{children}</main>
+      {open ? <div className="h-full min-w-0 flex-1">{children}</div> : <div className="hidden flex-1 items-center justify-center text-sm text-muted xl:flex">{empty}</div>}
     </div>
   )
 }
@@ -96,7 +463,7 @@ export function Nothing({ children }: { children: ReactNode }) {
 
 /** 还没取到，或取不到。 */
 export function Missing({ error }: { error: string | null }) {
-  return <Nothing>{error ?? <Spinner />}</Nothing>
+  return error === null ? <CenteredSpinner /> : <div className="p-4"><Alert title="加载失败">{error}</Alert></div>
 }
 
 const DAY = 86_400_000
@@ -106,6 +473,15 @@ export function time(at: number): string {
   const clock = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
   if (date.toDateString() === new Date().toDateString()) return clock
   return Date.now() - at < 300 * DAY ? `${date.getMonth() + 1}/${date.getDate()} ${clock}` : date.toLocaleDateString('zh-CN')
+}
+
+/** 一天内的写成「刚刚」「5 分钟前」「3 小时前」，更早的写月日时分。 */
+export function relative(at: number): string {
+  const diff = (Date.now() - at) / 1000
+  if (diff < 60) return '刚刚'
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
 /** 写消息。可以粘贴、拖入或选附件。发成功了才清空。`children`：按钮左边放什么。 */

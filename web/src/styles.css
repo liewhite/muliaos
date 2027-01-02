@@ -18,3 +18,26 @@ input,
 textarea {
   font-size: max(16px, 1em);
 }
+
+select {
+  font-size: max(16px, 1em);
+}
+
+/* iOS 主屏 PWA 里 html 的 100% 高度少算了顶部安全区，底部会空出一条；补上。只对 iOS 生效 */
+@supports (-webkit-touch-callout: none) {
+  html {
+    height: calc(100% + env(safe-area-inset-top));
+  }
+}
+
+/* agent 的颜色：色相由 --owner-hue 给出（按 agent 创建顺序取黄金角），这里按亮/暗主题定亮度与彩度。
+   用 oklch：各色相亮度一致，黄、绿也和蓝、紫一样对比度够 */
+.owner-color {
+  --owner-fg: oklch(0.5 0.13 var(--owner-hue));
+  --owner-bg: oklch(0.95 0.04 var(--owner-hue));
+}
+
+.dark .owner-color {
+  --owner-fg: oklch(0.8 0.12 var(--owner-hue));
+  --owner-bg: oklch(0.3 0.06 var(--owner-hue));
+}
