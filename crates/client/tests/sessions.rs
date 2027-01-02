@@ -362,7 +362,7 @@ fn overwriting_needs_the_version_that_was_read() {
 #[test]
 fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
     let head = "---\ndescription: 部署时\napproval: [danger.sh]\n---\n";
-    let script = "#!/bin/sh\ncat \"$SKILL_DIR/lib/data\"; pwd; for a in \"$@\"; do echo \"<$a>\"; done; echo \"$ONLY_SCRIPTS\" | tr a-z A-Z; echo \"$ONLY_SCRIPTS\"\n";
+    let script = "#!/bin/sh\ncat \"$SKILL_DIR/lib/data\"; [ -x \"$SKILL_DIR/danger.sh\" ] && [ ! -x \"$SKILL_DIR/lib/data\" ] && echo 同伴可执行; pwd; for a in \"$@\"; do echo \"<$a>\"; done; echo \"$ONLY_SCRIPTS\" | tr a-z A-Z; echo \"$ONLY_SCRIPTS\"\n";
     let run = |script: &str, secrets: Value| {
         (
             "skill_run",
@@ -402,7 +402,7 @@ fn a_skill_script_runs_in_the_workspace_with_its_secrets() {
     assert!(out[..5].iter().all(|(_, e)| !e), "{out:?}");
     let ran = &out[5].0;
     assert!(
-        ran.starts_with(&format!("exit_code: 0\n数据\n{}\n<a b>\n<it's $HOME>\nHUNTER-ONLY_SCRIPTS\n", work.display())),
+        ran.starts_with(&format!("exit_code: 0\n数据\n同伴可执行\n{}\n<a b>\n<it's $HOME>\nHUNTER-ONLY_SCRIPTS\n", work.display())),
         "{ran}"
     );
     assert!(out[6].1 && out[6].0.contains("shebang") && out[7].1);

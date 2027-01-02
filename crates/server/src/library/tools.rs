@@ -244,6 +244,12 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 // 目录名由内容决定，所以重放多少次都一样，正在用它的脚本也不会被换掉
                 let content: String = grants::digest(&files).to_string().chars().take(12).collect();
                 let dir = format!(".cache/muliao/skills/{skill}-{content}");
+                // 带 shebang 的文件都给执行权限：脚本里常直接调同一 skill 的另一个脚本
+                let runnable: String = files
+                    .iter()
+                    .filter(|(_, content)| content.starts_with(b"#!"))
+                    .map(|(path, _)| format!(" \"$SKILL_DIR\"/{}", quote(path)))
+                    .collect();
                 let file = |(path, content): (String, Vec<u8>)| WriteFile {
                     path: format!("~/{dir}/{path}"),
                     content: Bytes(content),
@@ -253,7 +259,7 @@ fn skill_run(db: Db, vault: Vault) -> Tool {
                 context.repeat(copy).await.map_err(|e| e.during("把 skill 放到工作目录那台机器上时出错"))?;
                 let args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
                 let command = format!(
-                    "export SKILL_DIR=\"$HOME/{dir}\"; script=\"$SKILL_DIR\"/{}; chmod +x \"$script\" && exec \"$script\"{args}",
+                    "export SKILL_DIR=\"$HOME/{dir}\"; script=\"$SKILL_DIR\"/{}; chmod +x{runnable} && exec \"$script\"{args}",
                     quote(&script)
                 );
                 Ok(workspace::shell::plan(&context.workspace, command, timeout, secrets))
